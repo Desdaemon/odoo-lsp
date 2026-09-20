@@ -39,7 +39,7 @@ fn init_tracing() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(10))]
-async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
+async fn fixture_test(#[files("fixtures/*")] #[dirs] root: PathBuf) -> ExitCode {
 	std::env::set_current_dir(&root).unwrap();
 	let mut server = server::setup_lsp_server(Some(2));
 	init_tracing();
