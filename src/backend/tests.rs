@@ -248,7 +248,7 @@ fn test_damage_zone() {
 		text: String::from(""),
 		range_length: None,
 	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_some());
 }
 
@@ -268,7 +268,7 @@ fn test_damage_zone_cases() {
 		text: String::from(""),
 		range_length: None,
 	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_some(), "Single delta should produce a zone");
 
 	// Multiple deltas
@@ -290,12 +290,12 @@ fn test_damage_zone_cases() {
 			range_length: None,
 		},
 	]);
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_some(), "Multiple deltas should produce a zone");
 
 	// Full variant
 	let delta = Text::Full("abcdefghij".to_string());
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_none(), "Full variant should return None");
 
 	// Delta with None range
@@ -304,7 +304,7 @@ fn test_damage_zone_cases() {
 		text: String::from(""),
 		range_length: None,
 	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_none(), "Delta with None range should return None");
 
 	// Delta with seed
@@ -317,12 +317,12 @@ fn test_damage_zone_cases() {
 		range_length: None,
 	}]);
 	let seed = Some(2..5); // ByteRange
-	let zone = delta.damage_zone(rope.slice(..), seed.map(|r| r.map_unit(crate::utils::ByteOffset)));
+	let zone = delta.damage_zone(Some(&rope), seed.map(|r| r.map_unit(crate::utils::ByteOffset)));
 	assert!(zone.is_some(), "Delta with seed should produce a zone");
 
 	// Empty deltas
 	let delta = Text::Delta(vec![]);
-	let zone = delta.damage_zone(rope.slice(..), None);
+	let zone = delta.damage_zone(Some(&rope), None);
 	assert!(zone.is_none(), "Empty deltas should return None");
 }
 
@@ -494,6 +494,29 @@ fn reparses_an_import_extended_in_place() {
 	let reparsed = parser.parse(after, Some(&ast)).unwrap();
 	let fresh = parser.parse(after, None).unwrap();
 	assert_eq!(reparsed.root_node().to_sexp(), fresh.root_node().to_sexp());
+}
+
+#[test]
+fn damages_the_zone_of_a_completion_that_adds_an_import() {
+	let before = "from odoo import models\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typin\n";
+	let after = "from odoo import models\nimport typing\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typing\n";
+	let delta = Text::Delta(vec![
+		content_change(
+			Position { line: 7, character: 15 },
+			Position { line: 7, character: 20 },
+			"typing",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import typing\n",
+		),
+	]);
+
+	let zone = delta.damage_zone(Some(&Rope::from_str(before)), None).unwrap();
+
+	assert_eq!(zone.start.0, after.find("import typing").unwrap());
+	assert_eq!(zone.end.0, after.trim_end_matches('\n').len());
 }
 
 fn content_change(start: Position, end: Position, text: &str) -> TextDocumentContentChangeEvent {

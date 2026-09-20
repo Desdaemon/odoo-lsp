@@ -321,17 +321,18 @@ impl Backend {
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
 				let mut document = self.documents.get_mut(params.uri.path().as_str()).unwrap();
+				let old_rope = params.old_rope.clone();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
 					let file_path = params.uri.to_file_path().unwrap();
 					self.diagnose_python(
 						file_path.to_str().unwrap(),
 						slice,
-						params.text.damage_zone(slice, None),
+						params.text.damage_zone(old_rope.as_ref(), None),
 						&mut document.diagnostics_cache,
 					);
 				} else {
-					document.damage_zone = params.text.damage_zone(slice, document.damage_zone.take());
+					document.damage_zone = params.text.damage_zone(old_rope.as_ref(), document.damage_zone.take());
 				}
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
@@ -1465,25 +1466,25 @@ impl Index {
 }
 
 impl Text {
-	/// Returns None if not a delta, the resulting range is empty, or if conversion of any range fails.
-	fn damage_zone(&self, rope: RopeSlice<'_>, seed: Option<ByteRange>) -> Option<ByteRange> {
-		let deltas = match self {
-			Self::Full(_) => return None,
-			Self::Delta(deltas) => deltas,
-		};
-		#[allow(clippy::reversed_empty_ranges)]
-		const NULL_RANGE: core::ops::Range<usize> = usize::MAX..usize::MIN;
-		let mut out = seed.clone().unwrap_or_else(|| NULL_RANGE.map_unit(ByteOffset)).erase();
-		for delta in deltas {
-			let Some(range) = delta.range else {
-				out = NULL_RANGE;
-				continue;
+	/// Returns None if not a delta, the resulting range is empty, or if any change cannot be mapped.
+	fn damage_zone(&self, old_rope: Option<&Rope>, seed: Option<ByteRange>) -> Option<ByteRange> {
+		let Self::Delta(deltas) = self else { return None };
+		let edits = input_edits(old_rope?.clone(), deltas).ok()?;
+		let mut damaged = (seed.clone().map(|zone| zone.erase()).into_iter()).collect::<Vec<_>>();
+		for edit in edits {
+			let moved = |at: usize| match at >= edit.old_end_byte {
+				true => at + edit.new_end_byte - edit.old_end_byte,
+				false => at.min(edit.new_end_byte),
 			};
-			let range: ByteRange = rope_conv(range, rope);
-			out = out.start.min(range.start.0)..out.end.max(range.end.0);
+			for zone in &mut damaged {
+				*zone = moved(zone.start)..moved(zone.end);
+			}
+			damaged.push(edit.start_byte..edit.new_end_byte.max(edit.old_end_byte));
 		}
-		debug!("(damage_zone)\nseed={seed:?}\n out={out:?}");
-		(!out.is_empty()).then(|| out.map_unit(ByteOffset))
+		let start = damaged.iter().map(|zone| zone.start).min()?;
+		let end = damaged.iter().map(|zone| zone.end).max()?;
+		debug!("(damage_zone)\nseed={seed:?}\n out={start}..{end}");
+		(start < end).then(|| (start..end).map_unit(ByteOffset))
 	}
 }
 
