@@ -469,10 +469,43 @@ async fn completes_a_module_member_after_typing_the_dot() {
 }
 
 #[rstest]
-#[case::offers_the_module_itself("oven.py", 7, 21, "typing", CompletionItemKind::MODULE)]
-#[case::offers_a_member_of_the_module("timer.py", 7, 29, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
-#[case::offers_every_member_on_the_dot("kettle.py", 7, 18, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
-#[case::offers_every_member_before_another_statement("boiler.py", 7, 18, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
+#[case::offers_the_module_itself("oven.py", 7, 21, "typing", CompletionItemKind::MODULE, "import typing", 1)]
+#[case::offers_a_member_of_the_module(
+	"timer.py",
+	7,
+	29,
+	"TYPE_CHECKING",
+	CompletionItemKind::VARIABLE,
+	"import typing",
+	1
+)]
+#[case::offers_every_member_on_the_dot(
+	"kettle.py",
+	7,
+	18,
+	"TYPE_CHECKING",
+	CompletionItemKind::VARIABLE,
+	"import typing",
+	1
+)]
+#[case::offers_every_member_before_another_statement(
+	"boiler.py",
+	7,
+	18,
+	"TYPE_CHECKING",
+	CompletionItemKind::VARIABLE,
+	"import typing",
+	1
+)]
+#[case::ignores_a_submodule_of_the_same_name(
+	"ramekin.py",
+	8,
+	23,
+	"ABCMeta",
+	CompletionItemKind::CLASS,
+	"import abc",
+	2
+)]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
 async fn completes_an_unimported_module(
@@ -481,6 +514,8 @@ async fn completes_an_unimported_module(
 	#[case] character: u32,
 	#[case] label: &str,
 	#[case] kind: CompletionItemKind,
+	#[case] detail: &str,
+	#[case] import_line: u32,
 ) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -529,20 +564,99 @@ async fn completes_an_unimported_module(
 		)
 	});
 	assert_eq!(offered.kind, Some(kind));
-	assert_eq!(offered.detail.as_deref(), Some("import typing"));
+	assert_eq!(offered.detail.as_deref(), Some(detail));
 	assert_eq!(
 		offered.additional_text_edits.as_deref(),
 		Some(
 			[TextEdit {
 				range: async_lsp::lsp_types::Range {
-					start: Position { line: 1, character: 0 },
-					end: Position { line: 1, character: 0 }
+					start: Position {
+						line: import_line,
+						character: 0
+					},
+					end: Position {
+						line: import_line,
+						character: 0
+					}
 				},
-				new_text: "import typing\n".to_string(),
+				new_text: format!("{detail}\n"),
 			}]
 			.as_slice()
 		)
 	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::through_a_from_import("mixer.py", 8, 20, "Awaitable", "collections.abc", Some("ABCMeta"))]
+#[case::through_an_alias("whisk.py", 9, 25, "OrderedDict", "collections", None)]
+#[case::through_the_head_of_a_dotted_import("tray.py", 9, 22, "getcwd", "os", None)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_a_member_of_an_imported_module(
+	#[case] file: &str,
+	#[case] line: u32,
+	#[case] character: u32,
+	#[case] label: &str,
+	#[case] detail: &str,
+	#[case] absent: Option<&str>,
+) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join(file);
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let labels = || items.iter().map(|item| &item.label).collect::<Vec<_>>();
+	let offered = items
+		.iter()
+		.find(|item| item.label == label)
+		.unwrap_or_else(|| panic!("{label} was not offered, got {:?}", labels()));
+	assert_eq!(offered.detail.as_deref(), Some(detail));
+	assert_eq!(offered.additional_text_edits, None);
+	if let Some(absent) = absent {
+		assert!(
+			!items.iter().any(|item| item.label == absent),
+			"{absent} came from the wrong module, got {:?}",
+			labels()
+		);
+	}
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
@@ -1273,4 +1387,153 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 			}
 		}
 	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_accepted_import_completion() {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server.initialize(server::initialize_params(&root)).await.unwrap();
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join("fresh.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	let text = std::fs::read_to_string(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: text.clone(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line: 7, character: 24 },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.unwrap();
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let item = items.iter().find(|item| item.label == "defaultdict").unwrap();
+	println!("item text_edit: {:?}", item.text_edit);
+	println!("item additional: {:?}", item.additional_text_edits);
+
+	let CompletionTextEdit::Edit(main) = item.text_edit.clone().unwrap() else {
+		panic!()
+	};
+	let extra = item.additional_text_edits.clone().unwrap();
+	let changes = vec![
+		TextDocumentContentChangeEvent {
+			range: Some(main.range),
+			range_length: None,
+			text: "defaultdict()".to_string(),
+		},
+		TextDocumentContentChangeEvent {
+			range: Some(extra[0].range),
+			range_length: None,
+			text: extra[0].new_text.clone(),
+		},
+	];
+	_ = server.did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: 2,
+		},
+		content_changes: changes,
+	});
+
+	let inspected = server
+		.request::<InspectType>(TextDocumentPositionParams {
+			text_document: TextDocumentIdentifier { uri: uri.clone() },
+			position: Position { line: 8, character: 20 },
+		})
+		.await
+		.unwrap();
+	println!("inspected: {inspected:?}");
+
+	let control_uri = Url::from_file_path(root.join("bakery").join("models").join("control.py")).unwrap();
+	let control = text
+		.replace(
+			"from odoo import models\n",
+			"from odoo import models\nfrom collections import defaultdict\n",
+		)
+		.replace("defaultdi\n", "defaultdict()\n")
+		.replace("Cake", "Control")
+		.replace("bakery.cake", "bakery.control");
+	println!("control text: {control:?}");
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: control_uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: control,
+		},
+	});
+	let control_inspect = server
+		.request::<InspectType>(TextDocumentPositionParams {
+			text_document: TextDocumentIdentifier {
+				uri: control_uri.clone(),
+			},
+			position: Position { line: 8, character: 20 },
+		})
+		.await
+		.unwrap();
+	println!("control inspected: {control_inspect:?}");
+	let control_again = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: control_uri },
+				position: Position { line: 8, character: 22 },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.unwrap();
+	let control_labels = match control_again {
+		Some(CompletionResponse::List(list)) => list.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(),
+		Some(CompletionResponse::Array(items)) => items.iter().map(|i| i.label.clone()).collect(),
+		None => vec![],
+	};
+	println!(
+		"control completion: {:?}",
+		&control_labels.iter().take(10).collect::<Vec<_>>()
+	);
+
+	let again = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line: 8, character: 22 },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.unwrap();
+	let labels = match again {
+		Some(CompletionResponse::List(list)) => list.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(),
+		Some(CompletionResponse::Array(items)) => items.iter().map(|i| i.label.clone()).collect(),
+		None => vec![],
+	};
+	println!("second completion: {:?}", &labels.iter().take(10).collect::<Vec<_>>());
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
 }

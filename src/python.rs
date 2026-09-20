@@ -232,8 +232,11 @@ impl Backend {
 		let Some(import_info) = names.import_of(identifier) else {
 			return Ok(None);
 		};
-		let imported_name = import_info.name.as_ref().unwrap_or(&import_info.module);
-		let module_path = &import_info.module;
+		let module_path = match (&import_info.name, &import_info.alias) {
+			(None, None) => import_info.bound_name(),
+			_ => &import_info.module,
+		};
+		let imported_name = import_info.name.as_deref().unwrap_or(module_path);
 
 		// Enhanced debugging with alias information
 		if let Some(alias) = &import_info.alias {

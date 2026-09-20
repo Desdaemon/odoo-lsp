@@ -134,6 +134,14 @@ pub struct Import {
 	pub alias: Option<Arc<str>>,
 }
 
+impl Import {
+	pub fn bound_name(&self) -> &str {
+		(self.alias.as_deref())
+			.or(self.name.as_deref())
+			.unwrap_or_else(|| self.module.split('.').next().unwrap_or(&self.module))
+	}
+}
+
 #[derive(Debug, Default)]
 pub struct StubModule {
 	pub symbols: HashMap<Arc<str>, Symbol>,

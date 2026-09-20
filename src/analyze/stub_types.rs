@@ -44,10 +44,7 @@ impl SourceNames {
 		self.0.symbols.contains_key(name) || self.import_of(name).is_some()
 	}
 	pub fn import_of(&self, name: &str) -> Option<&Import> {
-		self.0
-			.imports
-			.iter()
-			.find(|import| &**import.alias.as_ref().or(import.name.as_ref()).unwrap_or(&import.module) == name)
+		self.0.imports.iter().find(|import| import.bound_name() == name)
 	}
 	pub fn qualified_declaration(&self, name: &str) -> Option<Cow<'_, str>> {
 		if self.0.symbols.contains_key(name) {
@@ -58,18 +55,13 @@ impl SourceNames {
 				.unwrap_or_else(|| Cow::Owned(format!("builtins.{name}"))),
 		)
 	}
-	fn qualified_import(&self, name: &str) -> Option<Cow<'_, str>> {
-		self.0
-			.imports
-			.iter()
-			.find_map(|import| match (&import.name, &import.alias) {
-				(Some(imported), alias) if alias.as_deref().unwrap_or(imported) == name => {
-					Some(Cow::Owned(format!("{}.{imported}", import.module)))
-				}
-				(None, Some(alias)) if &**alias == name => Some(Cow::Borrowed(&*import.module)),
-				(None, None) if import.module.split('.').next() == Some(name) => Some(Cow::Owned(name.to_string())),
-				_ => None,
-			})
+	pub fn qualified_import(&self, name: &str) -> Option<Cow<'_, str>> {
+		let import = self.import_of(name)?;
+		Some(match &import.name {
+			Some(imported) => Cow::Owned(format!("{}.{imported}", import.module)),
+			None if import.alias.is_some() => Cow::Borrowed(&*import.module),
+			None => Cow::Borrowed(import.bound_name()),
+		})
 	}
 }
 

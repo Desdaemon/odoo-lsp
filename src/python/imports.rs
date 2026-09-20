@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use python_stubs::{ExportKind, ExportedName, ExportedNames};
@@ -27,11 +28,14 @@ impl Backend {
 		let bound = SourceNames::of(contents);
 		let prologue = import_prologue(file);
 		let mut items = MaxVec::new(limit);
-		if let Some((module, needle, range)) = module_member_at_offset(offset, file, contents, exports) {
-			let import = match bound.import_of(module) {
-				Some(_) => None,
-				None if bound.binds(module) => return None,
-				None => Some(vec![import_module_edit(&prologue, rope, module)]),
+		if let Some((receiver, needle, range)) = module_member_at_offset(offset, file, contents) {
+			let (module, import) = match bound.qualified_import(receiver) {
+				Some(module) => (module, None),
+				None if bound.binds(receiver) || !exports.has_module(receiver) => return None,
+				None => (
+					Cow::Borrowed(receiver),
+					Some(vec![import_module_edit(&prologue, rope, receiver)]),
+				),
 			};
 			let detail = match &import {
 				Some(_) => format!("import {module}"),
@@ -39,7 +43,7 @@ impl Backend {
 			};
 			let range = rope_conv(range.map_unit(ByteOffset), rope);
 			items.extend(
-				(exports.members_of(module, needle).iter())
+				(exports.members_of(&module, needle).iter())
 					.map(|export| export_item(export, range, detail.clone(), import.clone())),
 			);
 		} else {
@@ -220,14 +224,9 @@ fn module_member_at_offset<'out>(
 	offset: usize,
 	file: Node<'out>,
 	contents: &'out str,
-	exports: &ExportedNames,
 ) -> Option<(&'out str, &'out str, core::ops::Range<usize>)> {
 	let (object, needle, range) = Backend::attribute_node_at_offset(offset, file, contents)?;
-	if object.kind() != "identifier" {
-		return None;
-	}
-	let module = &contents[object.byte_range()];
-	exports.has_module(module).then_some((module, needle, range))
+	(object.kind() == "identifier").then(|| (&contents[object.byte_range()], needle, range))
 }
 
 fn importable_name_at_offset(offset: usize, file: Node<'_>) -> Option<Node<'_>> {
