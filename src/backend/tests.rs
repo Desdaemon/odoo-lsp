@@ -423,3 +423,46 @@ class Foo(models.Model):
 	assert_eq!(insert_text("no_args").as_deref(), Some("no_args()$0"));
 	assert_eq!(insert_text("with_args").as_deref(), Some("with_args(${1:})$0"));
 }
+
+#[test]
+fn reparses_every_edit_of_an_accepted_completion() {
+	let before = "from odoo import models\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typin\n";
+	let deltas = [
+		content_change(Position { line: 7, character: 15 }, Position { line: 7, character: 20 }, "typing"),
+		content_change(Position { line: 1, character: 0 }, Position { line: 1, character: 0 }, "import typing\n"),
+	];
+	let typed = before.find("typin\n").unwrap();
+	let second_line = before.find("\n").unwrap() + 1;
+
+	let edits = input_edits(Rope::from_str(before), &deltas).unwrap();
+
+	assert_eq!(
+		edits,
+		vec![
+			InputEdit {
+				start_byte: typed,
+				old_end_byte: typed + "typin".len(),
+				new_end_byte: typed + "typing".len(),
+				start_position: Point { row: 7, column: 15 },
+				old_end_position: Point { row: 7, column: 20 },
+				new_end_position: Point { row: 7, column: 21 },
+			},
+			InputEdit {
+				start_byte: second_line,
+				old_end_byte: second_line,
+				new_end_byte: second_line + "import typing\n".len(),
+				start_position: Point { row: 1, column: 0 },
+				old_end_position: Point { row: 1, column: 0 },
+				new_end_position: Point { row: 2, column: 0 },
+			},
+		]
+	);
+}
+
+fn content_change(start: Position, end: Position, text: &str) -> TextDocumentContentChangeEvent {
+	TextDocumentContentChangeEvent {
+		range: Some(Range { start, end }),
+		range_length: None,
+		text: text.to_string(),
+	}
+}

@@ -19,7 +19,7 @@ use serde_json::Value;
 use smart_default::SmartDefault;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::*;
-use tree_sitter::{Parser, Tree};
+use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use crate::analyze::{Scope, StubSignature, Type, TypeId, declared_signatures, method_signatures, type_cache};
 use crate::prelude::*;
@@ -407,39 +407,8 @@ impl Backend {
 			(Text::Full(full), _) => parser.parse(full, None),
 			(Text::Delta(delta), Some(mut ast)) => {
 				let old_rope = ok!(old_rope, "delta requires old rope");
-				let old_rope = old_rope.slice(..);
-				for change in delta {
-					// TODO: Handle full text changes in delta
-					let range = ok!(change.range, "delta without range");
-					let start: ByteOffset = rope_conv(range.start, rope);
-					// The old rope is used to calculate the *old* range-end, because
-					// the diff may have caused it to fall out of the new rope's bounds.
-					let end: ByteOffset = rope_conv(range.end, old_rope);
-					let len_new = change.text.len();
-					let start_position = tree_sitter::Point {
-						row: range.start.line as usize,
-						column: range.start.character as usize,
-					};
-					let old_end_position = tree_sitter::Point {
-						row: range.end.line as usize,
-						column: range.end.character as usize,
-					};
-					// calculate new_end_position using rope
-					let new_end_offset = ByteOffset(start.0 + len_new);
-					let new_end_position: Position = rope_conv(new_end_offset, rope);
-					let new_end_position = tree_sitter::Point {
-						row: new_end_position.line as usize,
-						column: new_end_position.character as usize,
-					};
-					// let it rip 🚀
-					ast.edit(&tree_sitter::InputEdit {
-						start_byte: start.0,
-						old_end_byte: end.0,
-						new_end_byte: start.0 + len_new,
-						start_position,
-						old_end_position,
-						new_end_position,
-					});
+				for edit in input_edits(old_rope, delta)? {
+					ast.edit(&edit);
 				}
 				let slice = Cow::from(rope.slice(..));
 				parser.parse(slice.as_bytes(), Some(&ast))
@@ -1515,6 +1484,39 @@ impl Text {
 		}
 		debug!("(damage_zone)\nseed={seed:?}\n out={out:?}");
 		(!out.is_empty()).then(|| out.map_unit(ByteOffset))
+	}
+}
+
+fn input_edits(old_rope: Rope, deltas: &[TextDocumentContentChangeEvent]) -> anyhow::Result<Vec<InputEdit>> {
+	let mut replayed = old_rope;
+	let mut edits = Vec::with_capacity(deltas.len());
+	for change in deltas {
+		let range = ok!(change.range, "delta without range");
+		let chars: CharRange = rope_conv(range, replayed.slice(..));
+		let start = replayed.char_to_byte_idx(chars.start.0);
+		let old_end = replayed.char_to_byte_idx(chars.end.0);
+		let start_position = point_of(replayed.slice(..), start);
+		let old_end_position = point_of(replayed.slice(..), old_end);
+		replayed.remove(chars.erase());
+		replayed.insert(chars.start.0, &change.text);
+		let new_end = start + change.text.len();
+		edits.push(InputEdit {
+			start_byte: start,
+			old_end_byte: old_end,
+			new_end_byte: new_end,
+			start_position,
+			old_end_position,
+			new_end_position: point_of(replayed.slice(..), new_end),
+		});
+	}
+	Ok(edits)
+}
+
+fn point_of(rope: RopeSlice<'_>, byte: usize) -> Point {
+	let row = rope.byte_to_line_idx(byte, LINE_TYPE);
+	Point {
+		row,
+		column: byte - rope.line_to_byte_idx(row, LINE_TYPE),
 	}
 }
 
