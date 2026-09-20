@@ -322,7 +322,10 @@ impl Backend {
 			None => "",
 		};
 		scope.super_ = Some(self_param.into());
-		scope.insert(self_param.to_string(), Type::Model(self_type.into()));
+		scope.insert(
+			self_param.to_string(),
+			type_cache().get_or_intern(Type::Model(self_type.into())),
+		);
 		let scope_end = fn_scope.end_byte();
 		Index::walk_scope(fn_scope, Some(scope), |scope, node| {
 			let entered = (self.index).build_scope(scope, node, scope_end, contents)?;

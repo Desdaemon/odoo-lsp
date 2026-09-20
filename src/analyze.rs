@@ -31,9 +31,18 @@ pub fn type_cache() -> &'static TypeCache {
 	CACHE.get_or_init(TypeCache::default)
 }
 
+macro_rules! _C {
+	($name:expr) => {
+		$crate::analyze::Type::Class($crate::analyze::ClassId::new($name), Box::default())
+	};
+	($name:expr, $($arg:expr),+ $(,)?) => {
+		$crate::analyze::Type::Class($crate::analyze::ClassId::new($name), Box::new([$($arg),+]))
+	};
+}
+
 macro_rules! _T {
 	(@ $builtin:expr) => {
-		$crate::analyze::type_cache().get_or_intern(Type::PyBuiltin($builtin.into()))
+		$crate::analyze::type_cache().get_or_intern(_C!($builtin))
 	};
 	($model:literal) => {
 		$crate::analyze::type_cache().get_or_intern(Type::Model($model.into()))
@@ -52,7 +61,7 @@ macro_rules! _TR {
 pub static FORM_METHODS: phf::Set<&str> = phf::phf_set!("new", "edit", "save");
 
 /// The subset of types that may resolve to a model.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Type {
 	Env,
 	/// \*.env.ref()
@@ -66,47 +75,128 @@ pub enum Type {
 	PythonMethod(TypeId, ImStr),
 	/// `odoo.http.request`
 	HttpRequest,
-	Dict(TypeId, TypeId),
+	Class(ClassId, Box<[TypeId]>),
 	/// A bag of enumerated properties and their types
 	DictBag(Properties),
-	/// Equivalent to Value, but may have a better semantic name
-	PyBuiltin(ImStr),
-	List(ListElement),
 	Tuple(Vec<TypeId>),
-	Iterable(Option<TypeId>),
 	/// Can never be resolved, useful for non-model bindings.
 	Value,
+}
+
+impl Debug for Type {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Type::Env => f.write_str("Env"),
+			Type::RefFn => f.write_str("RefFn"),
+			Type::ModelFn(model) => f.debug_tuple("ModelFn").field(model).finish(),
+			Type::Model(model) => f.debug_tuple("Model").field(model).finish(),
+			Type::Super => f.write_str("Super"),
+			Type::Method(model, method) => f.debug_tuple("Method").field(model).field(method).finish(),
+			Type::PythonMethod(receiver, method) => {
+				f.debug_tuple("PythonMethod").field(receiver).field(method).finish()
+			}
+			Type::HttpRequest => f.write_str("HttpRequest"),
+			Type::Class(class, arguments) if arguments.is_empty() => f.write_str(class.name()),
+			Type::Class(class, arguments) => {
+				f.write_str(class.name())?;
+				f.write_char('[')?;
+				for (index, argument) in arguments.iter().enumerate() {
+					if index > 0 {
+						f.write_str(", ")?;
+					}
+					argument.fmt(f)?;
+				}
+				f.write_char(']')
+			}
+			Type::DictBag(properties) => f.debug_tuple("DictBag").field(properties).finish(),
+			Type::Tuple(items) => f.debug_tuple("Tuple").field(items).finish(),
+			Type::Value => f.write_str("Value"),
+		}
+	}
 }
 
 impl Type {
 	#[inline]
 	fn is_dictlike(&self) -> bool {
-		matches!(self, Type::Dict(..) | Type::DictBag(..))
+		matches!(self, Type::DictBag(..)) || self.arguments_of(class::DICT).is_some()
 	}
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum ListElement {
-	Vacant,
-	Occupied(TypeId),
-}
-
-impl Debug for ListElement {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::Vacant => f.write_str("..."),
-			Self::Occupied(inner) => inner.fmt(f),
-		}
-	}
-}
-
-impl From<ListElement> for Option<TypeId> {
 	#[inline]
-	fn from(value: ListElement) -> Self {
-		match value {
-			ListElement::Vacant => None,
-			ListElement::Occupied(inner) => Some(inner),
+	fn arguments_of(&self, qualified_name: &str) -> Option<&[TypeId]> {
+		match self {
+			Type::Class(class, arguments) if class.is(qualified_name) => Some(arguments),
+			_ => None,
 		}
+	}
+}
+
+pub mod class {
+	pub const STR: &str = "builtins.str";
+	pub const INT: &str = "builtins.int";
+	pub const FLOAT: &str = "builtins.float";
+	pub const BOOL: &str = "builtins.bool";
+	pub const BYTES: &str = "builtins.bytes";
+	pub const LIST: &str = "builtins.list";
+	pub const DICT: &str = "builtins.dict";
+	pub const DATE: &str = "datetime.date";
+	pub const DATETIME: &str = "datetime.datetime";
+	pub const SET: &str = "builtins.set";
+	pub const FROZENSET: &str = "builtins.frozenset";
+	pub const ITERABLE: &str = "typing.Iterable";
+	pub const ID: &str = "odoo.Id";
+
+	pub fn qualify(name: &str) -> Option<&'static str> {
+		Some(match name {
+			"str" => STR,
+			"int" => INT,
+			"float" => FLOAT,
+			"bool" => BOOL,
+			"bytes" => BYTES,
+			"list" => LIST,
+			"dict" => DICT,
+			"set" => SET,
+			"frozenset" => FROZENSET,
+			"date" => DATE,
+			"datetime" => DATETIME,
+			"Iterable" | "Iterator" | "Sequence" => ITERABLE,
+			_ => return None,
+		})
+	}
+}
+
+fn class_of(qualified_name: &str, element: Option<TypeId>) -> Type {
+	match element {
+		Some(element) => _C!(qualified_name, element),
+		None => _C!(qualified_name),
+	}
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClassId(Spur);
+
+impl ClassId {
+	#[inline]
+	pub fn new(qualified_name: &str) -> Self {
+		Self(_I(qualified_name))
+	}
+	#[inline]
+	pub fn qualified_name(self) -> &'static str {
+		_R(self.0)
+	}
+	#[inline]
+	pub fn name(self) -> &'static str {
+		let qualified_name = self.qualified_name();
+		qualified_name.rsplit('.').next().unwrap_or(qualified_name)
+	}
+	#[inline]
+	pub fn is(self, qualified_name: &str) -> bool {
+		self.qualified_name() == qualified_name
+	}
+}
+
+impl Debug for ClassId {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.name())
 	}
 }
 
@@ -193,7 +283,7 @@ impl TypeId {
 	}
 	#[inline]
 	pub fn is_dict(&self) -> bool {
-		matches!(type_cache().resolve(self), Type::Dict(..))
+		type_cache().resolve(self).arguments_of(class::DICT).is_some()
 	}
 	#[inline]
 	pub fn is_dictbag(&self) -> bool {
@@ -323,7 +413,7 @@ impl Index {
 		let mut scope = Scope::default();
 		let self_type = self_type.map(|type_| &contents[type_.byte_range().shrink(1)]);
 		if let Some(self_type) = self_type {
-			scope.insert(self_param.to_string(), Type::Model(self_type.into()));
+			scope.insert(self_param.to_string(), _T!(Type::Model(self_type.into())));
 			scope.super_ = Some(self_param.into());
 		}
 
@@ -379,17 +469,19 @@ impl Index {
 					&& let Some(id) = self.type_of(rhs, scope, contents)
 				{
 					let lhs = &contents[lhs.byte_range()];
-					scope.insert(lhs.to_string(), _TR!(id).clone());
+					scope.insert(lhs.to_string(), id);
 				} else if lhs.kind() == "subscript"
 					&& let Some(map) = dig!(lhs, identifier)
 					&& let Some(key) = dig!(lhs, string[1].string_content[1])
 					&& let Some(rhs) = lhs.python_next_named_sibling()
-					&& let type_ = self.type_of(rhs, scope, contents)
-					&& let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()])
 				{
-					let type_ = type_.unwrap_or_else(|| _T!(Type::Value));
+					let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 					let key = &contents[key.byte_range()];
-					properties.set_key(key.into(), type_);
+					scope.update(&contents[map.byte_range()], |type_| {
+						let Type::DictBag(properties) = type_ else { return false };
+						properties.set_key(key.into(), value);
+						true
+					});
 				} else if lhs.kind() == "pattern_list"
 					&& let Some(rhs) = lhs.python_next_named_sibling()
 					&& let Some(type_) = self.type_of(rhs, scope, contents)
@@ -456,7 +548,7 @@ impl Index {
 						.next()
 						.unwrap();
 					let iter = &contents[iter.byte_range()];
-					scope.insert(iter.to_string(), _TR!(tid).clone());
+					scope.insert(iter.to_string(), tid);
 				}
 			}
 			"call" => {
@@ -470,11 +562,14 @@ impl Index {
 					&& let Some(tid) = self.type_of(value, scope, contents)
 				{
 					if let Some(list) = call.nodes_for_capture_index(PythonBuiltinCall::AppendList as _).next() {
-						if let Some(Type::List(slot @ ListElement::Vacant)) =
-							scope.get_mut(&contents[list.byte_range()])
-						{
-							*slot = ListElement::Occupied(tid);
-						}
+						scope.update(&contents[list.byte_range()], |type_| {
+							let Type::Class(class, arguments) = type_ else { return false };
+							if !class.is(class::LIST) || !arguments.is_empty() {
+								return false;
+							}
+							*arguments = Box::new([tid]);
+							true
+						});
 					} else if let Some(map) = call.nodes_for_capture_index(PythonBuiltinCall::AppendMap as _).next() {
 						let Some(key) = call
 							.nodes_for_capture_index(PythonBuiltinCall::AppendMapKey as _)
@@ -484,25 +579,29 @@ impl Index {
 						};
 						let key = &contents[key.byte_range()];
 
-						if let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()])
-							&& let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
+						scope.update(&contents[map.byte_range()], |type_| {
+							let Type::DictBag(properties) = type_ else { return false };
+							let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
 								DictKey::String(prop) => {
-									prop.as_str() == key && _T!(Type::List(ListElement::Vacant)) == *id
+									prop.as_str() == key && _T!(_C!(class::LIST)) == *id
 								}
 								DictKey::Type(_) => false,
-							}) {
-							*slot = _T!(Type::List(ListElement::Occupied(tid)));
-						}
+							}) else {
+								return false;
+							};
+							*slot = _T!(_C!(class::LIST, tid));
+							true
+						});
 					}
 				} else if let Some(map) = call.nodes_for_capture_index(PythonBuiltinCall::UpdateMap as _).next() {
-					let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()]) else {
+					let Some(Type::DictBag(properties)) = scope.resolve(&contents[map.byte_range()]) else {
 						return ControlFlow::Continue(false);
 					};
 					let Some(args) = call.nodes_for_capture_index(PythonBuiltinCall::UpdateArgs as _).next() else {
 						return ControlFlow::Continue(false);
 					};
 
-					let mut properties = core::mem::take(properties);
+					let mut properties = properties.clone();
 					let mut cursor = args.walk();
 					let mut children = args.named_children(&mut cursor).peekable();
 					if let Some(first) = children.peek()
@@ -527,7 +626,7 @@ impl Index {
 						}
 					}
 
-					scope.insert(contents[map.byte_range()].to_string(), Type::DictBag(properties));
+					scope.insert(contents[map.byte_range()].to_string(), _T!(Type::DictBag(properties)));
 				}
 			}
 			"with_statement" => {
@@ -552,10 +651,10 @@ impl Index {
 						&& let Some(type_) = self.type_of(first_arg, scope, contents)
 					{
 						let alias = &contents[alias.byte_range()];
-						scope.insert(alias.to_string(), _TR!(type_).clone());
+						scope.insert(alias.to_string(), type_);
 					} else if let Some(type_) = self.type_of(value, scope, contents) {
 						let alias = &contents[alias.byte_range()];
-						scope.insert(alias.to_string(), _TR!(type_).clone());
+						scope.insert(alias.to_string(), type_);
 					}
 				}
 			}
@@ -606,10 +705,10 @@ impl Index {
 					}
 					Type::Env => Some(_T!["unknown"]),
 					Type::Model(_) => Some(obj_ty),
-					Type::Dict(key, value) => {
+					Type::Class(class, arguments) if class.is(class::DICT) && arguments.len() == 2 => {
 						let rhs = self.type_of(rhs, scope, contents);
 						// FIXME: We trust that the user makes the correct judgment here and returns the type requested.
-						rhs.is_none_or(|rhs| rhs == *key).then_some(*value)
+						rhs.is_none_or(|rhs| rhs == arguments[0]).then_some(arguments[1])
 					}
 					Type::DictBag(properties) => {
 						// compare by key
@@ -638,7 +737,7 @@ impl Index {
 						None
 					}
 					// FIXME: Again, just trust that the user is doing the right thing.
-					Type::List(ListElement::Occupied(slot)) => Some(*slot),
+					Type::Class(class, arguments) if class.is(class::LIST) => arguments.first().copied(),
 					_ => None,
 				}
 			}
@@ -655,8 +754,8 @@ impl Index {
 				if key == "super" {
 					return Some(_T!(Type::Super));
 				}
-				if let Some(type_) = scope.get(key) {
-					return Some(_T!(type_.clone()));
+				if let Some(tid) = scope.get(key) {
+					return Some(tid);
 				}
 				if key == "request" {
 					return Some(_T!(Type::HttpRequest));
@@ -700,7 +799,7 @@ impl Index {
 					.and_then(|lhs| self.type_of(lhs, pair_scope, contents));
 				if lhs.is_some() || rhs.is_some() {
 					let value_id = _T!(Type::Value);
-					Some(_T!(Type::Dict(lhs.unwrap_or(value_id), rhs.unwrap_or(value_id))))
+					Some(_T!(_C!(class::DICT, lhs.unwrap_or(value_id), rhs.unwrap_or(value_id))))
 				} else {
 					None
 				}
@@ -716,7 +815,7 @@ impl Index {
 						if let Some(lhs) = dig!(lhs, string_content[1]) {
 							key = DictKey::String(ImStr::from(&contents[lhs.byte_range()]));
 						} else if matches!(lhs.kind(), "true" | "false" | "string" | "none" | "float" | "integer") {
-							key = DictKey::Type(_T!( @contents[lhs.byte_range()]));
+							key = DictKey::Type(_T!( @&contents[lhs.byte_range()]));
 						} else if let Some(lhs) = self.type_of(lhs, scope, contents) {
 							key = DictKey::Type(lhs);
 						} else {
@@ -736,14 +835,10 @@ impl Index {
 				Some(_T!(Type::DictBag(properties)))
 			}
 			"list" => {
-				let mut slot = ListElement::Vacant;
-				for child in node.named_children(&mut node.walk()) {
-					if let Some(child) = self.type_of(child, scope, contents) {
-						slot = ListElement::Occupied(child);
-						break;
-					}
-				}
-				Some(_T!(Type::List(slot)))
+				let element = node
+					.named_children(&mut node.walk())
+					.find_map(|child| self.type_of(child, scope, contents));
+				Some(_T!(class_of(class::LIST, element)))
 			}
 			"expression_list" | "tuple" => {
 				let mut cursor = node.walk();
@@ -760,7 +855,7 @@ impl Index {
 				let body = node.python_nth_named_child::<0>()?;
 				let comprehension_scope = self.comprehension_scope(node, scope, contents)?;
 				let body_ty = self.type_of(body, &comprehension_scope, contents);
-				Some(_T!(Type::Iterable(body_ty)))
+				Some(_T!(class_of(class::ITERABLE, body_ty)))
 			}
 			"string" => Some(_T!( @ "str")),
 			"integer" => Some(_T!( @ "int")),
@@ -772,8 +867,14 @@ impl Index {
 	pub(crate) fn type_of_iterable(&self, tid: TypeId) -> Option<TypeId> {
 		match _TR!(tid) {
 			Type::Model(_) => Some(tid),
-			Type::List(inner) => inner.clone().into(),
-			Type::Iterable(inner) => *inner,
+			Type::Class(class, arguments)
+				if matches!(
+					class.qualified_name(),
+					class::LIST | class::SET | class::FROZENSET | class::ITERABLE
+				) =>
+			{
+				arguments.first().copied()
+			}
 			// TODO: tuple -> union
 			_ => None,
 		}
@@ -807,16 +908,16 @@ impl Index {
 						self.type_of_iterable(tid).unwrap_or(value_id)
 					});
 					let tuple = _T!(Type::Tuple(children.collect()));
-					return Some(_T!(Type::Iterable(Some(tuple))));
+					return Some(_T!(_C!(class::ITERABLE, tuple)));
 				}
 				"enumerate" => {
 					let arg = dig!(call, [1].[0]);
 					let arg = arg
 						.and_then(|arg| self.type_of(arg, scope, contents))
 						.unwrap_or_else(|| _T!(Type::Value));
-					let intid = _T!(Type::PyBuiltin("int".into()));
+					let intid = _T!(_C!(class::INT));
 					let tuple = _T!(Type::Tuple(vec![intid, arg]));
-					return Some(_T!(Type::Iterable(Some(tuple))));
+					return Some(_T!(_C!(class::ITERABLE, tuple)));
 				}
 				"tuple" => {
 					let args = call.python_nth_named_child::<1>()?;
@@ -836,26 +937,23 @@ impl Index {
 					if let Type::Tuple(tuple) = _TR!(arg)
 						&& let [lhs, rhs] = &tuple[..]
 					{
-						return Some(_T!(Type::Dict(*lhs, *rhs)));
+						return Some(_T!(_C!(class::DICT, *lhs, *rhs)));
 					}
-					return Some(_T!(Type::Dict(_T!(Type::Value), _T!(Type::Value))));
+					return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
 				}
 				"defaultdict" => {
 					let arg = dig!(call, [1].[0])?;
-					if matches!(&contents[arg.byte_range()], "list" | "dict" | "float" | "int") {
-						// TODO: consider more general functions and type ctors
-						return Some(_T!(Type::Dict(
-							_T!(Type::Value),
-							_T!(Type::PyBuiltin(contents[arg.byte_range()].into()))
-						)));
+					// TODO: consider more general functions and type ctors
+					if let Some(qualified_name) = class::qualify(&contents[arg.byte_range()]) {
+						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(_C!(qualified_name)))));
 					}
 					if arg.kind() != "lambda" {
-						return Some(_T!(Type::Dict(_T!(Type::Value), _T!(Type::Value))));
+						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
 					}
 					// (lambda body: (_))
 					let body = arg.child_by_field_name("body")?;
 					let body_ty = self.type_of(body, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-					return Some(_T!(Type::Dict(_T!(Type::Value), body_ty)));
+					return Some(_T!(_C!(class::DICT, _T!(Type::Value), body_ty)));
 				}
 				"next" => {
 					let arg = dig!(call, generator_expression[1]).or_else(|| dig!(call, [1].[0]))?;
@@ -881,7 +979,7 @@ impl Index {
 			}
 			Type::ModelFn(model) => Some(_T!(Type::Model(model.clone()))),
 			Type::Model(model) => Some(_T!(Type::Model(model.clone()))),
-			Type::Super => Some(_T!(scope.get(scope.super_.as_deref()?).cloned()?)),
+			Type::Super => scope.get(scope.super_.as_deref()?),
 			Type::Method(model, mapped) if mapped.as_str() == "mapped" => {
 				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
 				let mapped = dig!(call, [1].[0])?;
@@ -891,7 +989,7 @@ impl Index {
 						let mut mapped = &contents[mapped.byte_range().shrink(1)];
 						self.models.resolve_mapped(&mut model, &mut mapped, None).ok()?;
 						let type_ = self.type_of_attribute(&Type::Model(_R(model).into()), mapped, scope)?;
-						let type_ = Index::wrap_in_container(type_, |it| Type::List(ListElement::Occupied(_T!(it))));
+						let type_ = Index::wrap_in_container(type_, |it| _C!(class::LIST, _T!(it)));
 						Some(_T!(type_))
 					}
 					"lambda" => {
@@ -899,13 +997,11 @@ impl Index {
 						let mut scope = Scope::new(Some(scope.clone()));
 						if let Some(first_arg) = dig!(mapped, :parameters.identifier) {
 							let first_arg = &contents[first_arg.byte_range()];
-							scope.insert(first_arg.to_string(), Type::Model(_R(model).into()));
+							scope.insert(first_arg.to_string(), _T!(Type::Model(_R(model).into())));
 						}
 						let body = mapped.child_by_field_name(b"body")?;
 						let type_ = self.type_of(body, &scope, contents).unwrap_or_else(|| _T!(Type::Value));
-						let type_ = Index::wrap_in_container(_TR!(type_).clone(), |it| {
-							Type::List(ListElement::Occupied(_T!(it)))
-						});
+						let type_ = Index::wrap_in_container(_TR!(type_).clone(), |it| _C!(class::LIST, _T!(it)));
 						Some(_T!(type_))
 					}
 					_ => None,
@@ -921,18 +1017,18 @@ impl Index {
 						self.models.resolve_mapped(&mut model, &mut grouped, None).ok()?;
 						let model = Type::Model(_R(model).into());
 						let groupby = self.type_of_attribute(&model, grouped, scope)?;
-						Some(_T!(Type::Dict(_T!(groupby), _T!(model))))
+						Some(_T!(_C!(class::DICT, _T!(groupby), _T!(model))))
 					}
 					"lambda" => {
 						let mut scope = Scope::new(Some(scope.clone()));
 						if let Some(first_arg) = dig!(grouped, :parameters.identifier) {
 							let first_arg = &contents[first_arg.byte_range()];
-							scope.insert(first_arg.to_string(), Type::Model(_R(model).into()));
+							scope.insert(first_arg.to_string(), _T!(Type::Model(_R(model).into())));
 						}
 						let body = grouped.child_by_field_name(b"body")?;
 						let groupby = self.type_of(body, &scope, contents).unwrap_or_else(|| _T!(Type::Value));
 						let model = Type::Model(_R(model).into());
-						Some(_T!(Type::Dict(groupby, _T!(model))))
+						Some(_T!(_C!(class::DICT, groupby, _T!(model))))
 					}
 					_ => None,
 				}
@@ -1010,7 +1106,7 @@ impl Index {
 					}
 				});
 				let tuple = _T!(Type::Tuple(aggs.collect()));
-				Some(_T!(Type::List(ListElement::Occupied(tuple))))
+				Some(_T!(_C!(class::LIST, tuple)))
 			}
 			Type::Method(model, read) if read.as_str() == "read" => {
 				let model = Type::Model(_R(model).into());
@@ -1025,7 +1121,7 @@ impl Index {
 						dict.set_key(key.into(), _T!(field_ty));
 					}
 				}
-				Some(_T!(Type::List(ListElement::Occupied(_T!(Type::DictBag(dict))))))
+				Some(_T!(_C!(class::LIST, _T!(Type::DictBag(dict)))))
 			}
 			Type::Method(model, method) => {
 				let method = _G(method)?;
@@ -1049,13 +1145,13 @@ impl Index {
 				}
 			}
 			Type::PythonMethod(dict, method) if dict.is_dict() => {
-				let Type::Dict(lhs, rhs) = _TR!(dict) else {
+				let Some([lhs, rhs]) = _TR!(dict).arguments_of(class::DICT) else {
 					unreachable!()
 				};
 				match method.as_str() {
 					"items" => {
 						let tuple = _T!(Type::Tuple(vec![*lhs, *rhs]));
-						Some(_T!(Type::Iterable(Some(tuple))))
+						Some(_T!(_C!(class::ITERABLE, tuple)))
 					}
 					"get" => Some(*rhs),
 					_ => None,
@@ -1087,11 +1183,8 @@ impl Index {
 			Type::Env
 			| Type::HttpRequest
 			| Type::Value
-			| Type::PyBuiltin(..)
-			| Type::Dict(..)
+			| Type::Class(..)
 			| Type::DictBag(..)
-			| Type::List(..)
-			| Type::Iterable(..)
 			| Type::Tuple(..)
 			| Type::PythonMethod(..) => None,
 		}
@@ -1135,12 +1228,12 @@ impl Index {
 					continue;
 				};
 				args.push(key.into());
-				argtypes.insert(key.to_string(), _TR!(tid).clone());
+				argtypes.insert(key.to_string(), tid);
 			} else if let Some(FunctionParam::Param(argname)) = arguments.get(idx)
 				&& let Some(tid) = self.type_of(arg, scope, contents)
 			{
 				args.push(argname.clone());
-				argtypes.insert(argname.to_string(), _TR!(tid).clone());
+				argtypes.insert(argname.to_string(), tid);
 			} else {
 				continue;
 			}
@@ -1190,11 +1283,11 @@ impl Index {
 					}
 
 					match _R(type_) {
-						"Selection" | "Char" | "Text" | "Html" => Some(Type::PyBuiltin("str".into())),
-						"Integer" => Some(Type::PyBuiltin("int".into())),
-						"Float" | "Monetary" => Some(Type::PyBuiltin("float".into())),
-						"Date" => Some(Type::PyBuiltin("date".into())),
-						"Datetime" => Some(Type::PyBuiltin("datetime".into())),
+						"Selection" | "Char" | "Text" | "Html" => Some(_C!(class::STR)),
+						"Integer" => Some(_C!(class::INT)),
+						"Float" | "Monetary" => Some(_C!(class::FLOAT)),
+						"Date" => Some(_C!(class::DATE)),
+						"Datetime" => Some(_C!(class::DATETIME)),
 						_ => None,
 					}
 				}
@@ -1207,12 +1300,12 @@ impl Index {
 
 			if matches!(type_, Type::Model(..)) {
 				return match attr {
-					"id" => Some(Type::PyBuiltin("Id".into())),
-					"ids" => Some(Type::List(ListElement::Occupied(_T!(Type::PyBuiltin("Id".into()))))),
-					"display_name" => Some(Type::PyBuiltin("str".into())),
-					"create_date" | "write_date" => Some(Type::PyBuiltin("datetime".into())),
+					"id" => Some(_C!(class::ID)),
+					"ids" => Some(_C!(class::LIST, _T!(_C!(class::ID)))),
+					"display_name" => Some(_C!(class::STR)),
+					"create_date" | "write_date" => Some(_C!(class::DATETIME)),
 					"create_uid" | "write_uid" => Some(Type::Model("res.users".into())),
-					"_fields" => Some(Type::Dict(_T!(Type::PyBuiltin("str".into())), _T!["ir.model.fields"])),
+					"_fields" => Some(_C!(class::DICT, _T!(_C!(class::STR)), _T!["ir.model.fields"])),
 					_ => None,
 				};
 			}
@@ -1233,7 +1326,7 @@ impl Index {
 	pub fn try_resolve_model(&self, type_: &Type, scope: &Scope) -> Option<ModelName> {
 		match type_ {
 			Type::Model(model) => Some(_G(model)?.into()),
-			Type::Super => self.try_resolve_model(scope.get(scope.super_.as_deref()?)?, scope),
+			Type::Super => self.try_resolve_model(scope.resolve(scope.super_.as_deref()?)?, scope),
 			_ => None,
 		}
 	}
@@ -1243,13 +1336,6 @@ impl Index {
 	}
 	fn type_display_indent(&self, type_: TypeId, indent: usize) -> Option<String> {
 		match _TR!(type_) {
-			Type::Dict(lhs, rhs) => {
-				let lhs = self.type_display_indent(*lhs, indent);
-				let lhs = lhs.as_deref().unwrap_or("...");
-				let rhs = self.type_display_indent(*rhs, indent);
-				let rhs = rhs.as_deref().unwrap_or("...");
-				Some(fomat! { "dict[" (lhs) ", " (rhs) "]" })
-			}
 			Type::DictBag(properties) => {
 				let preindent = " ".repeat(indent + 2);
 				let empty_properties = properties.is_empty();
@@ -1272,17 +1358,14 @@ impl Index {
 					}
 				})
 			}
-			Type::PyBuiltin(builtin) => Some(builtin.as_str().into()),
-			Type::List(slot) => {
-				let slot = match slot {
-					ListElement::Vacant => None,
-					ListElement::Occupied(slot) => self.type_display_indent(*slot, indent),
-				};
-				Some(match slot {
-					Some(slot) => format!("list[{slot}]"),
-					None => "list".into(),
-				})
-			}
+			Type::Class(class, arguments) if arguments.is_empty() => Some(class.name().to_string()),
+			Type::Class(class, arguments) => Some(fomat! {
+				(class.name()) "["
+				for argument in arguments.iter() {
+					(self.type_display_indent(*argument, indent).as_deref().unwrap_or("..."))
+				} sep { ", " }
+				"]"
+			}),
 			Type::Env => Some("Environment".into()),
 			Type::Model(model) => Some(format!(r#"Model["{model}"]"#)),
 			Type::Tuple(items) => Some(fomat! {
@@ -1292,11 +1375,6 @@ impl Index {
 				} sep { ", " }
 				"]"
 			}),
-			Type::Iterable(output) => {
-				let output = output.and_then(|inner| self.type_display_indent(inner, indent));
-				let output = output.as_deref().unwrap_or("...");
-				Some(format!("Iterable[{output}]"))
-			}
 			Type::Method(..) => unreachable!("Bug: this function should not handle methods"),
 			Type::RefFn | Type::ModelFn(_) | Type::Super | Type::HttpRequest | Type::Value | Type::PythonMethod(..) => {
 				if cfg!(debug_assertions) {
@@ -1374,7 +1452,7 @@ impl Index {
 		let (argnames, mut scope) = parameters.unwrap_or_default();
 		let cache_key = argnames
 			.into_iter()
-			.map(|arg| _T!(scope.get(&*arg).cloned().unwrap_or(Type::Value)))
+			.map(|arg| scope.get(&*arg).unwrap_or_else(|| _T!(Type::Value)))
 			.collect::<Vec<_>>();
 		if let Some(tid) = method_obj.eval_cache.get(&cache_key) {
 			drop(model_entry);
@@ -1439,7 +1517,7 @@ impl Index {
 		let (_, fn_scope, self_param) = determine_scope(ast.root_node(), &contents, end_offset.0)?;
 		let self_model = Type::Model(_R(model).into());
 		scope.super_ = Some(self_param.into());
-		scope.insert(self_param.to_string(), self_model.clone());
+		scope.insert(self_param.to_string(), _T!(self_model.clone()));
 		let offset = fn_scope.end_byte();
 		let type_ = declared_rtype(fn_scope, &contents, &self_model).or_else(|| {
 			Self::walk_scope(fn_scope, Some(scope), |scope, node| {
@@ -1484,7 +1562,7 @@ impl Index {
 	fn destructure_into_patternlist_like(&self, pattern: Node, tid: TypeId, scope: &mut Scope, contents: &str) {
 		if pattern.kind() == "identifier" {
 			let name = &contents[pattern.byte_range()];
-			scope.insert(name.to_string(), _TR!(tid).clone());
+			scope.insert(name.to_string(), tid);
 		} else if matches!(pattern.kind(), "pattern_list" | "tuple_pattern") {
 			if let Type::Tuple(inner) = _TR!(tid) {
 				let mut inner = inner.iter();
@@ -1541,10 +1619,7 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> 
 		"type" => type_from_annotation(annotation.python_nth_named_child::<0>()?, contents, self_model),
 		"identifier" | "attribute" => match contents[annotation.byte_range()].rsplit('.').next()? {
 			"Self" => Some(self_model.clone()),
-			builtin @ ("bool" | "int" | "float" | "str" | "bytes" | "date" | "datetime") => {
-				Some(Type::PyBuiltin(builtin.into()))
-			}
-			_ => None,
+			builtin => class::qualify(builtin).map(|qualified_name| _C!(qualified_name)),
 		},
 		"union_type" | "binary_operator" => annotation
 			.named_children(&mut annotation.walk())
@@ -1565,12 +1640,10 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> 
 				})
 				.unwrap_or_default();
 			match contents[generic.byte_range()].rsplit('.').next()? {
-				"list" | "set" | "frozenset" => Some(Type::List(match arguments.first() {
-					Some(element) => ListElement::Occupied(*element),
-					None => ListElement::Vacant,
-				})),
-				"Iterable" | "Iterator" | "Sequence" => Some(Type::Iterable(arguments.first().copied())),
-				"dict" if arguments.len() == 2 => Some(Type::Dict(arguments[0], arguments[1])),
+				generic @ ("list" | "set" | "frozenset" | "Iterable" | "Iterator" | "Sequence") => {
+					Some(class_of(class::qualify(generic)?, arguments.first().copied()))
+				}
+				"dict" if arguments.len() == 2 => Some(_C!(class::DICT, arguments[0], arguments[1])),
 				"tuple" => Some(Type::Tuple(arguments)),
 				"Optional" => arguments.first().map(|inner| _TR!(*inner).clone()),
 				_ => None,
@@ -1685,11 +1758,35 @@ mod tests {
 	use tower_lsp_server::ls_types::Position;
 	use tree_sitter::Parser;
 
-	use crate::analyze::{DictKey, Type, type_cache};
+	use crate::analyze::{DictKey, Type, class, type_cache};
 	use crate::index::_I;
 
 	use crate::utils::{ByteOffset, rope_conv};
 	use crate::{index::Index, test_utils::cases::foo::prepare_foo_index};
+
+	#[test]
+	fn test_type_display() {
+		let index = Index::default();
+		let display = |type_: Type| index.type_display(_T!(type_));
+
+		assert_eq!(display(_C!(class::STR)).as_deref(), Some("str"));
+		assert_eq!(display(_C!(class::ID)).as_deref(), Some("Id"));
+		assert_eq!(display(_C!(class::LIST)).as_deref(), Some("list"));
+		assert_eq!(display(_C!(class::LIST, _T!(_C!(class::STR)))).as_deref(), Some("list[str]"));
+		assert_eq!(
+			display(_C!(class::DICT, _T!(_C!(class::STR)), _T!(Type::Model("foo".into())))).as_deref(),
+			Some(r#"dict[str, Model["foo"]]"#)
+		);
+		assert_eq!(
+			display(Type::Tuple(vec![_T!(_C!(class::INT)), _T!(_C!(class::STR))])).as_deref(),
+			Some("tuple[int, str]")
+		);
+		assert_eq!(display(_C!(class::ITERABLE)).as_deref(), Some("Iterable"));
+		assert_eq!(
+			display(_C!(class::ITERABLE, _T!(_C!(class::INT)))).as_deref(),
+			Some("Iterable[int]")
+		);
+	}
 
 	#[test]
 	fn test_determine_scope() {
