@@ -1,0 +1,182 @@
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+
+pub mod exports;
+pub mod guards;
+pub mod stub;
+pub mod stubs;
+pub mod typeshed;
+
+pub use exports::{ExportKind, ExportedName, ExportedNames};
+pub use guards::Guards;
+pub use stub::{Class, Function, Import, Parameter, ParameterKind, StubModule, Symbol, TypeExpr};
+pub use stubs::{Ancestor, Declared, Stubs};
+pub use typeshed::{Typeshed, Version, typeshed};
+
+pub(crate) fn module_file<'a>(mut roots: impl Iterator<Item = &'a PathBuf>, dotted_path: &str) -> Option<PathBuf> {
+	let relative = dotted_path.replace('.', "/");
+	roots.find_map(|root| {
+		let base = root.join(&relative);
+		[
+			base.with_added_extension("pyi"),
+			base.join("__init__.pyi"),
+			base.with_added_extension("py"),
+			base.join("__init__.py"),
+		]
+		.into_iter()
+		.find(|candidate| candidate.exists())
+	})
+}
+
+#[cfg(windows)]
+const VENV_PYTHON: &str = "Scripts/python.exe";
+#[cfg(not(windows))]
+const VENV_PYTHON: &str = "bin/python";
+
+const PROBE_SCRIPT: &[u8] = br#"
+import sys, sysconfig, site, json
+print(json.dumps({
+'stdlib':sysconfig.get_path('stdlib'),
+'site':site.getsitepackages(),
+'version':list(sys.version_info[:2]),
+'platform':sys.platform,
+}))"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interpreter {
+	pub executable: PathBuf,
+	pub stdlib: PathBuf,
+	pub site: Vec<PathBuf>,
+	pub version: (u8, u8),
+	pub platform: String,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Discovery<'a> {
+	pub interpreter: Option<&'a Path>,
+	pub venv: Option<&'a Path>,
+	pub root: Option<&'a Path>,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+	stdlib: PathBuf,
+	site: Vec<PathBuf>,
+	version: (u8, u8),
+	platform: String,
+}
+
+impl Interpreter {
+	pub fn discover(discovery: Discovery) -> Option<PathBuf> {
+		let Discovery {
+			interpreter,
+			venv,
+			root,
+		} = discovery;
+		let under_root = |path: &Path| root.map_or_else(|| path.to_path_buf(), |root| root.join(path));
+		if let Some(interpreter) = interpreter {
+			return Some(under_root(interpreter));
+		}
+		if let Some(venv) = venv {
+			return Some(under_root(venv).join(VENV_PYTHON));
+		}
+		std::env::var_os("VIRTUAL_ENV")
+			.map(|venv| PathBuf::from(venv).join(VENV_PYTHON))
+			.into_iter()
+			.chain(root.map(|root| root.join(".venv").join(VENV_PYTHON)))
+			.find(|candidate| candidate.exists())
+	}
+	pub fn probe(executable: &Path) -> io::Result<Self> {
+		let (stream, mut sink) = io::pipe()?;
+		let child = Command::new(executable)
+			.arg("-")
+			.stdin(stream)
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()?;
+		sink.write_all(PROBE_SCRIPT)?;
+		drop(sink);
+		let output = child.wait_with_output()?;
+		let Probe {
+			stdlib,
+			site,
+			version,
+			platform,
+		} = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+		Ok(Self {
+			executable: executable.to_path_buf(),
+			stdlib,
+			site,
+			version,
+			platform,
+		})
+	}
+	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
+		module_file(core::iter::once(&self.stdlib).chain(&self.site), dotted_path)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn probe_reports_a_python_3_interpreter() {
+		let discovery = Discovery {
+			root: Some(Path::new(".")),
+			..Default::default()
+		};
+		let Some(executable) = Interpreter::discover(discovery).or_else(which_python3) else {
+			return;
+		};
+		let interpreter = Interpreter::probe(&executable).unwrap();
+		assert_eq!(interpreter.version.0, 3);
+		assert!(!interpreter.platform.is_empty());
+		assert!(interpreter.stdlib.is_dir(), "{:?}", interpreter.stdlib);
+		assert!(
+			interpreter.resolve_module("collections").is_some(),
+			"collections not found under {:?}",
+			interpreter.stdlib
+		);
+	}
+
+	#[test]
+	fn discovery_resolves_relative_to_the_root() {
+		let root = Path::new("/workspace");
+		let venv = Discovery {
+			venv: Some(Path::new("sub/.venv")),
+			root: Some(root),
+			..Default::default()
+		};
+		assert_eq!(
+			Interpreter::discover(venv).unwrap(),
+			Path::new("/workspace/sub/.venv").join(VENV_PYTHON)
+		);
+
+		let absolute = Discovery {
+			venv: Some(Path::new("/elsewhere/.venv")),
+			root: Some(root),
+			..Default::default()
+		};
+		assert_eq!(
+			Interpreter::discover(absolute).unwrap(),
+			Path::new("/elsewhere/.venv").join(VENV_PYTHON)
+		);
+
+		let both = Discovery {
+			interpreter: Some(Path::new("bin/py")),
+			venv: Some(Path::new("sub/.venv")),
+			root: Some(root),
+		};
+		assert_eq!(Interpreter::discover(both).unwrap(), Path::new("/workspace/bin/py"));
+	}
+
+	fn which_python3() -> Option<PathBuf> {
+		let output = Command::new("sh").args(["-c", "command -v python3"]).output().ok()?;
+		let path = PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim());
+		path.exists().then_some(path)
+	}
+}

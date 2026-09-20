@@ -1,6 +1,10 @@
+use std::path::Path;
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_lsp::MainLoop;
+use async_lsp::lsp_types::{InitializeParams, Url, WorkspaceFolder};
 use tower::ServiceBuilder;
 use tower_lsp_server::{LspService, Server};
 
@@ -35,4 +39,31 @@ pub fn setup_lsp_server(concurrency_level: Option<usize>) -> async_lsp::ServerSo
 	tokio::spawn(ml.run_buffered(client_read, server_write));
 
 	client
+}
+
+pub fn initialize_params(root: &Path) -> InitializeParams {
+	InitializeParams {
+		workspace_folders: Some(vec![WorkspaceFolder {
+			uri: Url::from_file_path(root).expect("root is not an absolute path"),
+			name: root
+				.file_name()
+				.map(|name| name.to_string_lossy().into_owned())
+				.unwrap_or("odoo-lsp".to_string()),
+		}]),
+		initialization_options: runnable_python()
+			.map(|python| serde_json::json!({ "python": { "interpreter": python } })),
+		..Default::default()
+	}
+}
+
+fn runnable_python() -> Option<&'static str> {
+	static FOUND: OnceLock<Option<&str>> = OnceLock::new();
+	*FOUND.get_or_init(|| {
+		["python3", "python"].into_iter().find(|python| {
+			Command::new(python)
+				.args(["-c", "pass"])
+				.status()
+				.is_ok_and(|status| status.success())
+		})
+	})
 }

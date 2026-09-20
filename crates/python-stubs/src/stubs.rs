@@ -1,0 +1,493 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use dashmap::DashMap;
+
+use crate::exports::ExportedNames;
+use crate::stub::{Class, Symbol, TypeExpr};
+use crate::{Guards, Interpreter, StubModule, module_file, typeshed};
+
+pub struct Stubs {
+	interpreter: Interpreter,
+	sources: RwLock<Vec<PathBuf>>,
+	modules: DashMap<Box<str>, Option<Arc<StubModule>>>,
+	members: DashMap<Box<str>, Option<Box<[Ancestor]>>>,
+	exported_names: OnceLock<ExportedNames>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ancestor {
+	pub module: Arc<str>,
+	pub class: Arc<str>,
+	pub base_arguments: Box<[TypeExpr]>,
+}
+
+#[derive(Clone, Copy)]
+enum Stop<'a> {
+	Member(&'a str),
+	Class(&'a str, &'a str),
+}
+
+impl Stop<'_> {
+	fn matches(&self, ancestor: &Ancestor, declared: &Class) -> bool {
+		match self {
+			Stop::Member(name) => declared.members.contains_key(*name),
+			Stop::Class(module, class) => &*ancestor.module == *module && &*ancestor.class == *class,
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Declared {
+	Symbol { module: Arc<str>, name: Arc<str> },
+	Module(Arc<str>),
+}
+
+impl Stubs {
+	pub fn new(interpreter: Interpreter) -> Self {
+		Self {
+			interpreter,
+			sources: RwLock::default(),
+			modules: DashMap::new(),
+			members: DashMap::new(),
+			exported_names: OnceLock::new(),
+		}
+	}
+	pub fn add_source(&self, directory: &Path) {
+		let mut sources = self.sources.write().unwrap();
+		if sources.iter().any(|source| source == directory) {
+			return;
+		}
+		sources.push(directory.to_path_buf());
+		drop(sources);
+		self.modules.retain(|_, parsed| parsed.is_some());
+		self.members.retain(|_, found| found.is_some());
+	}
+	pub fn interpreter(&self) -> &Interpreter {
+		&self.interpreter
+	}
+	pub fn exported_names(&self) -> &ExportedNames {
+		(self.exported_names)
+			.get_or_init(|| ExportedNames::of_typeshed(self.interpreter.version, &self.interpreter.platform))
+	}
+	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
+		if let Some(cached) = self.modules.get(dotted_path) {
+			return cached.clone();
+		}
+		let parsed = self.read_module(dotted_path).map(Arc::new);
+		self.modules.insert(dotted_path.into(), parsed.clone());
+		parsed
+	}
+	fn read_module(&self, dotted_path: &str) -> Option<StubModule> {
+		let version = self.interpreter.version;
+		let from_disk;
+		let (source, is_package) = match typeshed().stub(dotted_path, version) {
+			Some(source) => (source, typeshed().is_package(dotted_path)),
+			None => {
+				let path = self.resolve_module(dotted_path)?;
+				from_disk = std::fs::read_to_string(&path).ok()?;
+				(&*from_disk, path.file_stem().is_some_and(|stem| stem == "__init__"))
+			}
+		};
+		StubModule::parse_in_package(
+			&Guards {
+				source,
+				version: Some(version),
+				platform: Some(&self.interpreter.platform),
+			},
+			package_of(dotted_path, is_package),
+		)
+	}
+	fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
+		(self.interpreter.resolve_module(dotted_path))
+			.or_else(|| module_file(self.sources.read().unwrap().iter(), dotted_path))
+	}
+	pub fn declaration_of(&self, dotted_path: &str, name: &str) -> Option<Declared> {
+		let mut visited = HashSet::new();
+		self.trace_declaration(dotted_path, name, &mut visited)
+			.or_else(|| self.trace_declaration("builtins", name, &mut HashSet::new()))
+	}
+	pub fn member_of(&self, dotted_path: &str, class: &str, name: &str) -> Option<Box<[Ancestor]>> {
+		self.traced_ancestry(
+			dotted_path,
+			class,
+			format!("{dotted_path}.{class}.{name}"),
+			Stop::Member(name),
+		)
+	}
+	pub fn ancestry(&self, dotted_path: &str, class: &str, ancestor: (&str, &str)) -> Option<Box<[Ancestor]>> {
+		let (module, name) = ancestor;
+		let key = format!("{dotted_path}.{class}={module}.{name}");
+		self.traced_ancestry(dotted_path, class, key, Stop::Class(module, name))
+	}
+	fn traced_ancestry(&self, dotted_path: &str, class: &str, key: String, stop: Stop) -> Option<Box<[Ancestor]>> {
+		let key: Box<str> = key.into();
+		if let Some(cached) = self.members.get(&key) {
+			return cached.clone();
+		}
+		let mut mro = vec![];
+		let found = self
+			.trace(dotted_path, class, stop, &mut mro, &mut HashSet::new())
+			.then(|| mro.into_boxed_slice());
+		self.members.insert(key, found.clone());
+		found
+	}
+	pub fn type_parameters(&self, dotted_path: &str, class: &str) -> Box<[Arc<str>]> {
+		let Some(Declared::Symbol { module, name }) = self.declaration_of(dotted_path, class) else {
+			return Box::default();
+		};
+		let Some(stub) = self.module(&module) else {
+			return Box::default();
+		};
+		let Some(Symbol::Class(declared)) = stub.symbols.get(&name) else {
+			return Box::default();
+		};
+		let parameterized = declared.bases.iter().find_map(|base| match base {
+			TypeExpr::Generic(head, arguments) if matches!(last_segment(head), "Generic" | "Protocol") => {
+				Some(arguments)
+			}
+			_ => None,
+		});
+		let mut parameters = vec![];
+		self.collect_type_parameters(
+			&module,
+			parameterized.map_or(&declared.bases, |arguments| arguments),
+			&mut parameters,
+		);
+		parameters.into_boxed_slice()
+	}
+	fn collect_type_parameters(&self, module: &str, arguments: &[TypeExpr], parameters: &mut Vec<Arc<str>>) {
+		for argument in arguments {
+			match argument {
+				TypeExpr::Name(name) if self.declares_type_var(module, name) => {
+					if !parameters.contains(name) {
+						parameters.push(name.clone());
+					}
+				}
+				TypeExpr::Generic(_, arguments) => self.collect_type_parameters(module, arguments, parameters),
+				_ => {}
+			}
+		}
+	}
+	fn declares_type_var(&self, module: &str, name: &str) -> bool {
+		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
+			return false;
+		};
+		self.module(&module)
+			.is_some_and(|stub| matches!(stub.symbols.get(&name), Some(Symbol::TypeVar(_))))
+	}
+	fn trace(
+		&self,
+		dotted_path: &str,
+		class: &str,
+		stop: Stop,
+		mro: &mut Vec<Ancestor>,
+		seen: &mut HashSet<Arc<str>>,
+	) -> bool {
+		let Some(Declared::Symbol { module, name: class }) = self.declaration_of(dotted_path, class) else {
+			return false;
+		};
+		if !seen.insert(qualified_name(&module, &class)) {
+			return false;
+		}
+		let Some(stub) = self.module(&module) else {
+			return false;
+		};
+		let Some(Symbol::Class(declared)) = stub.symbols.get(&class) else {
+			return false;
+		};
+		let depth = mro.len();
+		mro.push(Ancestor {
+			module: module.clone(),
+			class,
+			base_arguments: Box::default(),
+		});
+		if stop.matches(&mro[depth], declared) {
+			return true;
+		}
+		for base in &declared.bases {
+			let (base, arguments) = match base {
+				TypeExpr::Name(base) => (base, [].as_slice()),
+				TypeExpr::Generic(base, arguments) => (base, &arguments[..]),
+				_ => continue,
+			};
+			mro[depth].base_arguments = arguments.into();
+			if self.trace(&module, base, stop, mro, seen) {
+				return true;
+			}
+			mro.truncate(depth + 1);
+		}
+		mro.truncate(depth);
+		false
+	}
+	fn trace_declaration(&self, dotted_path: &str, name: &str, visited: &mut HashSet<Arc<str>>) -> Option<Declared> {
+		if !visited.insert(dotted_path.into()) {
+			return None;
+		}
+		let module = self.module(dotted_path)?;
+		if module.symbols.contains_key(name) {
+			return Some(Declared::Symbol {
+				module: dotted_path.into(),
+				name: name.into(),
+			});
+		}
+		for import in &module.imports {
+			match (&import.name, &import.alias) {
+				(Some(imported), alias) if alias.as_deref().unwrap_or(imported) == name => {
+					return self.trace_declaration(&import.module, imported, visited).or_else(|| {
+						self.module(&qualified_name(&import.module, imported))
+							.map(|_| Declared::Module(qualified_name(&import.module, imported)))
+					});
+				}
+				(None, Some(alias)) if &**alias == name => return Some(Declared::Module(import.module.clone())),
+				(None, None) if import.module.split('.').next() == Some(name) => {
+					return Some(Declared::Module(name.into()));
+				}
+				_ => {}
+			}
+		}
+		for origin in &module.star_imports {
+			if let Some(declared) = self.trace_declaration(origin, name, visited) {
+				return Some(declared);
+			}
+		}
+		None
+	}
+}
+
+pub(crate) fn package_of(dotted_path: &str, is_package: bool) -> Option<&str> {
+	match is_package {
+		true => Some(dotted_path),
+		false => dotted_path.rsplit_once('.').map(|(package, _)| package),
+	}
+}
+
+fn last_segment(name: &str) -> &str {
+	name.rsplit('.').next().unwrap_or(name)
+}
+
+fn qualified_name(module: &str, name: &str) -> Arc<str> {
+	format!("{module}.{name}").into()
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::Path;
+
+	use super::*;
+	use crate::Discovery;
+
+	fn stubs() -> Stubs {
+		let executable = Interpreter::discover(Discovery {
+			root: Some(Path::new(".")),
+			..Default::default()
+		})
+		.or_else(|| {
+			let output = std::process::Command::new("sh")
+				.args(["-c", "command -v python3"])
+				.output()
+				.ok()?;
+			Some(std::path::PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim()))
+		})
+		.expect("no interpreter to probe");
+		Stubs::new(Interpreter::probe(&executable).unwrap())
+	}
+
+	fn symbol(stubs: &Stubs, module: &str, name: &str) -> Option<Arc<str>> {
+		match stubs.declaration_of(module, name)? {
+			Declared::Symbol { module, .. } => Some(module),
+			Declared::Module(module) => panic!("{name} resolved to module {module}"),
+		}
+	}
+
+	#[test]
+	fn follows_an_import_to_the_declaring_module() {
+		let stubs = stubs();
+		assert_eq!(symbol(&stubs, "datetime", "ClassVar").as_deref(), Some("typing"));
+		assert_eq!(symbol(&stubs, "datetime", "struct_time").as_deref(), Some("time"));
+		assert_eq!(symbol(&stubs, "datetime", "datetime").as_deref(), Some("datetime"));
+		assert_eq!(stubs.declaration_of("datetime", "Optional"), None);
+	}
+
+	#[test]
+	fn follows_a_star_import() {
+		let stubs = stubs();
+		assert_eq!(symbol(&stubs, "os.path", "sep").as_deref(), Some("posixpath"));
+		assert_eq!(
+			symbol(&stubs, "collections.abc", "Sequence").as_deref(),
+			Some("typing"),
+			"collections.abc star-imports _collections_abc, which re-exports Sequence from typing"
+		);
+	}
+
+	#[test]
+	fn follows_a_relative_star_import() {
+		let stubs = stubs();
+		assert_eq!(
+			symbol(&stubs, "asyncio", "AbstractEventLoop").as_deref(),
+			Some("asyncio.events"),
+			"asyncio/__init__.pyi re-exports it as `from .events import *`"
+		);
+		assert_eq!(symbol(&stubs, "asyncio", "sleep").as_deref(), Some("asyncio.tasks"));
+		assert_eq!(
+			symbol(&stubs, "asyncio.base_tasks", "Task").as_deref(),
+			Some("_asyncio"),
+			"`from .tasks import Task` resolves against asyncio, which re-exports it from _asyncio"
+		);
+	}
+
+	#[test]
+	fn falls_back_to_builtins() {
+		let stubs = stubs();
+		assert_eq!(symbol(&stubs, "datetime", "int").as_deref(), Some("builtins"));
+		assert_eq!(symbol(&stubs, "posixpath", "str").as_deref(), Some("builtins"));
+	}
+
+	#[test]
+	fn resolves_a_bound_module_as_a_module() {
+		let stubs = stubs();
+		assert_eq!(
+			stubs.declaration_of("datetime", "sys"),
+			Some(Declared::Module("sys".into()))
+		);
+	}
+
+	#[test]
+	fn gives_up_on_an_unknown_name_without_looping() {
+		let stubs = stubs();
+		assert_eq!(stubs.declaration_of("os.path", "definitely_not_declared"), None);
+		assert_eq!(stubs.declaration_of("not_a_module", "anything"), None);
+	}
+
+	fn member(stubs: &Stubs, module: &str, class: &str, name: &str) -> Option<TypeExpr> {
+		let mro = stubs.member_of(module, class, name)?;
+		let ancestor = mro.last().unwrap();
+		let stub = stubs.module(&ancestor.module).unwrap();
+		let Symbol::Class(declared) = stub.symbols.get(&ancestor.class).unwrap() else {
+			panic!("{} is not a class", ancestor.class)
+		};
+		declared.members.get(name).unwrap().declared_type().cloned()
+	}
+
+	fn ancestors(stubs: &Stubs, module: &str, class: &str, name: &str) -> Vec<String> {
+		stubs
+			.member_of(module, class, name)
+			.expect("no such member")
+			.iter()
+			.map(|ancestor| qualified_name(&ancestor.module, &ancestor.class).to_string())
+			.collect()
+	}
+
+	#[test]
+	fn reads_a_member_of_a_class() {
+		let stubs = stubs();
+		assert_eq!(
+			member(&stubs, "datetime", "date", "year"),
+			Some(TypeExpr::Name("int".into()))
+		);
+		assert_eq!(
+			member(&stubs, "datetime", "date", "min"),
+			Some(TypeExpr::Generic(
+				"ClassVar".into(),
+				Box::new([TypeExpr::Name("date".into())])
+			))
+		);
+		assert_eq!(stubs.member_of("datetime", "date", "not_a_member"), None);
+	}
+
+	#[test]
+	fn inherits_a_member_from_a_base() {
+		let stubs = stubs();
+		assert_eq!(
+			ancestors(&stubs, "datetime", "datetime", "year"),
+			["datetime.datetime", "datetime.date"],
+			"datetime declares no year; it comes from date"
+		);
+		assert_eq!(
+			member(&stubs, "builtins", "bool", "numerator"),
+			Some(TypeExpr::Name("int".into())),
+			"bool inherits int's numerator property"
+		);
+		assert_eq!(
+			ancestors(&stubs, "builtins", "ValueError", "args"),
+			["builtins.ValueError", "builtins.Exception", "builtins.BaseException"],
+			"ValueError reaches BaseException through an empty Exception body"
+		);
+	}
+
+	#[test]
+	fn carries_each_hop_base_arguments() {
+		let stubs = stubs();
+		let mro = stubs.member_of("collections", "Counter", "get").unwrap();
+		assert_eq!(
+			mro.iter().map(|ancestor| &*ancestor.class).collect::<Vec<_>>(),
+			["Counter", "dict"]
+		);
+		assert_eq!(
+			&*mro[0].base_arguments,
+			[TypeExpr::Name("_T".into()), TypeExpr::Name("int".into())],
+			"Counter extends dict[_T, int]"
+		);
+		assert!(mro[1].base_arguments.is_empty(), "dict declares get itself");
+	}
+
+	#[test]
+	fn walks_to_a_named_ancestor() {
+		let stubs = stubs();
+		let hops = |class, target| {
+			stubs
+				.ancestry("builtins", class, ("typing", target))
+				.expect("no such ancestor")
+				.iter()
+				.map(|ancestor| qualified_name(&ancestor.module, &ancestor.class).to_string())
+				.collect::<Vec<_>>()
+		};
+
+		assert_eq!(
+			stubs
+				.ancestry("builtins", "list", ("builtins", "list"))
+				.map(|mro| mro.len()),
+			Some(1),
+			"a class is its own ancestor"
+		);
+		let iterable = hops("str", "Iterable");
+		assert_eq!(iterable.first().map(|hop| &**hop), Some("builtins.str"));
+		assert_eq!(iterable.last().map(|hop| &**hop), Some("typing.Iterable"));
+		assert!(
+			stubs.ancestry("builtins", "int", ("typing", "Iterable")).is_none(),
+			"an int is not iterable"
+		);
+		assert!(stubs.ancestry("builtins", "list", ("typing", "not_a_class")).is_none());
+	}
+
+	#[test]
+	fn reads_the_type_parameters_of_a_class() {
+		let stubs = stubs();
+		assert_eq!(&*stubs.type_parameters("builtins", "list"), ["_T".into()]);
+		assert_eq!(
+			&*stubs.type_parameters("builtins", "dict"),
+			["_KT".into(), "_VT".into()]
+		);
+		assert_eq!(
+			&*stubs.type_parameters("collections", "Counter"),
+			["_T".into()],
+			"Generic[_T] wins over dict[_T, int]"
+		);
+		assert!(stubs.type_parameters("builtins", "int").is_empty());
+		assert!(stubs.type_parameters("builtins", "not_a_class").is_empty());
+	}
+
+	#[test]
+	fn caches_each_module_once() {
+		let stubs = stubs();
+		assert!(stubs.module("datetime").is_some());
+		assert!(stubs.module("datetime").is_some());
+		assert!(stubs.module("not_a_module").is_none());
+		assert!(stubs.module("not_a_module").is_none());
+		assert_eq!(stubs.modules.len(), 2);
+		assert_eq!(stubs.member_of("datetime", "date", "not_a_member"), None);
+		assert_eq!(stubs.member_of("datetime", "date", "not_a_member"), None);
+		assert_eq!(stubs.members.len(), 1);
+	}
+}

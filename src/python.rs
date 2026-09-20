@@ -11,16 +11,15 @@ use ts_macros::query;
 
 use crate::prelude::*;
 
-use crate::analyze::{Type, type_cache};
+use crate::analyze::{SourceNames, StubSignature, Type, TypeId, declared_signatures, method_signatures, type_cache};
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType};
 use crate::xml::determine_csv_xmlid_subgroup;
 use crate::{backend::Backend, backend::Text};
 
-use std::collections::HashMap;
-
 mod completions;
 mod diagnostics;
+mod imports;
 
 #[cfg(test)]
 mod tests;
@@ -225,39 +224,29 @@ struct Mapped<'text> {
 	range: ByteRange,
 }
 
-#[derive(Debug, Clone)]
-struct ImportInfo {
-	module_path: String,
-	imported_name: String,
-	alias: Option<String>,
-}
-
-type ImportMap = HashMap<String, ImportInfo>;
-
 /// Python extensions.
 impl Backend {
 	/// Helper function to resolve import-based jump-to-definition requests.
 	/// Returns the location if successful, None if not found, or an error if resolution fails.
-	fn resolve_import_location(&self, imports: &ImportMap, identifier: &str) -> anyhow::Result<Option<Location>> {
-		let Some(import_info) = imports.get(identifier) else {
+	fn resolve_import_location(&self, names: &SourceNames, identifier: &str) -> anyhow::Result<Option<Location>> {
+		let Some(import_info) = names.import_of(identifier) else {
 			return Ok(None);
 		};
+		let imported_name = import_info.name.as_ref().unwrap_or(&import_info.module);
+		let module_path = &import_info.module;
 
 		// Enhanced debugging with alias information
 		if let Some(alias) = &import_info.alias {
 			debug!(
 				"Found aliased import '{}' -> '{}' from module '{}'",
-				alias, import_info.imported_name, import_info.module_path
+				alias, imported_name, module_path
 			);
 		} else {
-			debug!(
-				"Found direct import '{}' from module '{}'",
-				import_info.imported_name, import_info.module_path
-			);
+			debug!("Found direct import '{}' from module '{}'", imported_name, module_path);
 		}
 
-		let Some(file_path) = self.index.resolve_py_module(&import_info.module_path) else {
-			debug!("Failed to resolve module path: {}", import_info.module_path);
+		let Some(file_path) = self.index.resolve_py_module(module_path) else {
+			debug!("Failed to resolve module path: {module_path}");
 			return Ok(None);
 		};
 
@@ -269,7 +258,7 @@ impl Backend {
 			file_path.display(),
 		);
 
-		let class_name = &import_info.imported_name;
+		let class_name = imported_name;
 		if let Some(alias) = &import_info.alias {
 			debug!(
 				"Looking for original class '{}' (aliased as '{}') in target file",
@@ -340,69 +329,6 @@ impl Backend {
 		self.update_ast(text, uri, rope, old_rope, parser)
 	}
 
-	/// Parse import statements from Python content and return a map of imported names to their module paths
-	fn parse_imports(&self, contents: &str) -> anyhow::Result<ImportMap> {
-		let mut parser = Parser::new();
-		parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
-
-		let ast = parser
-			.parse(contents, None)
-			.ok_or_else(|| errloc!("Failed to parse Python AST"))?;
-		let query = PyImports::query();
-		let mut cursor = tree_sitter::QueryCursor::new();
-		let mut imports = ImportMap::new();
-
-		trace!("Parsing imports from {} bytes", contents.len());
-
-		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
-		while let Some(match_) = matches.next() {
-			let mut module_path = None;
-			let mut import_name = None;
-			let mut alias = None;
-
-			trace!("Found import match with {} captures", match_.captures.len());
-
-			for capture in match_.captures {
-				let capture_text = &contents[capture.node.byte_range()];
-				trace!("Capture {}: = '{}'", capture.index, capture_text);
-
-				match PyImports::from(capture.index) {
-					Some(PyImports::ImportModule) => {
-						module_path = Some(capture_text.to_string());
-					}
-					Some(PyImports::ImportName) => {
-						import_name = Some(capture_text.to_string());
-					}
-					Some(PyImports::ImportAlias) => {
-						alias = Some(capture_text.to_string());
-					}
-					_ => {}
-				}
-			}
-
-			if let Some(name) = import_name {
-				let full_module_path = if let Some(module) = module_path {
-					module // For "from module import name", the module path is just the module
-				} else {
-					name.clone() // For "import name", the module path is the name itself
-				};
-
-				let key = alias.as_ref().unwrap_or(&name).clone();
-				trace!("Adding import: {} -> {} (from module {})", key, name, full_module_path);
-				imports.insert(
-					key,
-					ImportInfo {
-						module_path: full_module_path,
-						imported_name: name,
-						alias,
-					},
-				);
-			}
-		}
-
-		trace!("Final imports map: {:?}", imports);
-		Ok(imports)
-	}
 	pub fn update_models(&self, text: Text, path: &Path, root: Spur, rope: Rope) -> anyhow::Result<()> {
 		let text = match text {
 			Text::Full(text) => Cow::from(text),
@@ -600,9 +526,7 @@ impl Backend {
 		let contents = Cow::from(rope);
 		let root_node = ast.root_node();
 
-		// Parse imports from the current file
-		let imports = self.parse_imports(&contents).unwrap_or_default();
-		trace!("Parsed imports: {:?}", imports);
+		let names = SourceNames::of(&contents);
 
 		// Check if cursor is on an imported identifier
 		if let Some(cursor_node) = ast.root_node().descendant_for_byte_range(offset, offset)
@@ -612,7 +536,7 @@ impl Backend {
 			trace!("Checking identifier '{}' at offset {}", identifier, offset);
 
 			// Try to resolve import location
-			if let Some(location) = self.resolve_import_location(&imports, identifier /*, contents_bytes*/)? {
+			if let Some(location) = self.resolve_import_location(&names, identifier)? {
 				return Ok(Some(location));
 			}
 		}
@@ -1260,8 +1184,11 @@ impl Backend {
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());
-		let (type_, scope) =
-			some!((self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents));
+		let Some((type_, scope)) =
+			(self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
+		else {
+			return Ok(self.declared_hover(needle, &contents, lsp_range));
+		};
 		if let Some(model) = self.index.try_resolve_model(type_cache().resolve(type_), &scope) {
 			let model = _R(model);
 			let identifier = (needle.kind() == "identifier").then(|| &contents[needle.byte_range()]);
@@ -1323,13 +1250,15 @@ impl Backend {
 		};
 
 		let callee = some!(args.prev_named_sibling());
+		let arity = args.named_children(&mut args.walk()).count();
 		let Some((tid, _)) =
 			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
 		else {
-			return Ok(None);
+			let overloads = some!(self.declared_at(callee, &contents));
+			return Ok(Some(help_of(overloads, arity, active_parameter)));
 		};
 		let Type::Method(model_key, method) = type_cache().resolve(tid) else {
-			return Ok(None);
+			return Ok(self.stub_signature_help(tid, arity, active_parameter));
 		};
 		let method_key = some!(_G(method));
 		let rtype = (self.index).eval_method_rtype(method_key.into(), **model_key, None);
@@ -1378,6 +1307,40 @@ impl Backend {
 			active_signature: Some(0),
 			active_parameter: None,
 		}))
+	}
+	fn stub_signature_help(
+		&self,
+		callee: TypeId,
+		arity: usize,
+		active_parameter: Option<u32>,
+	) -> Option<SignatureHelp> {
+		let Type::PythonMethod(receiver, method) = type_cache().resolve(callee) else {
+			return None;
+		};
+		let overloads = method_signatures(self.index.stubs.get()?, *receiver, method)?;
+		Some(help_of(overloads, arity, active_parameter))
+	}
+	fn declared_at(&self, needle: Node, contents: &str) -> Option<Vec<StubSignature>> {
+		if needle.kind() != "identifier" {
+			return None;
+		}
+		let names = SourceNames::of(contents);
+		let qualified_name = names.qualified_declaration(&contents[needle.byte_range()])?;
+		declared_signatures(self.index.stubs.get()?, &qualified_name)
+	}
+	fn declared_hover(&self, needle: Node, contents: &str, range: Range) -> Option<Hover> {
+		if needle.kind() != "identifier" {
+			return None;
+		}
+		let names = SourceNames::of(contents);
+		let qualified_name = names.qualified_declaration(&contents[needle.byte_range()])?;
+		Some(Hover {
+			range: Some(range),
+			contents: HoverContents::Markup(MarkupContent {
+				kind: MarkupKind::Markdown,
+				value: self.index.declared_docstring(&qualified_name)?,
+			}),
+		})
 	}
 	pub(crate) fn python_code_action(
 		&self,
@@ -1718,4 +1681,42 @@ fn extract_comodel_name<'tree>(captures: &[QueryCapture<'tree>], contents: &str)
 	}
 
 	None
+}
+
+fn help_of(overloads: Vec<StubSignature>, arity: usize, active_parameter: Option<u32>) -> SignatureHelp {
+	let active_signature = overloads
+		.iter()
+		.position(|overload| overload.parameters.len() == arity)
+		.unwrap_or_default();
+	SignatureHelp {
+		signatures: overloads
+			.into_iter()
+			.map(|overload| signature_of(overload, active_parameter))
+			.collect(),
+		active_signature: Some(active_signature as _),
+		active_parameter: None,
+	}
+}
+
+fn signature_of(overload: StubSignature, active_parameter: Option<u32>) -> SignatureInformation {
+	SignatureInformation {
+		parameters: Some(
+			overload
+				.parameters
+				.iter()
+				.map(|span| ParameterInformation {
+					label: ParameterLabel::LabelOffsets([span.start, span.end]),
+					documentation: None,
+				})
+				.collect(),
+		),
+		documentation: overload.docstring.map(|help| {
+			Documentation::MarkupContent(MarkupContent {
+				kind: MarkupKind::Markdown,
+				value: help.to_string(),
+			})
+		}),
+		label: overload.label,
+		active_parameter,
+	}
 }

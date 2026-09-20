@@ -99,6 +99,19 @@ pub mod index {
 		// Optionally index JS and XML if needed by your backend (add logic here)
 		// e.g. index_js, index_xml, or append to index.components, index.templates, etc.
 	}
+
+	#[cfg(test)]
+	pub fn index_with_embedded_stubs(version: (u8, u8)) -> Index {
+		let index = Index::default();
+		_ = index.stubs.set(python_stubs::Stubs::new(python_stubs::Interpreter {
+			executable: Default::default(),
+			stdlib: Default::default(),
+			site: vec![],
+			version,
+			platform: "linux".into(),
+		}));
+		index
+	}
 }
 
 #[cfg(test)]

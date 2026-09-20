@@ -578,8 +578,9 @@ impl Backend {
 			}
 		}
 
-		// Fallback to regular attribute completion
-		let (model, needle, range) = some!(self.attribute_at_offset(offset, root, &contents));
+		let Some((model, needle, range)) = self.attribute_at_offset(offset, root, &contents) else {
+			return Ok(self.python_importable_completions(offset, ast.root_node(), &contents, rope, completions_limit));
+		};
 		let mut items = MaxVec::new(completions_limit);
 		self.index.complete_property_name(
 			needle,

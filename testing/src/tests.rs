@@ -39,22 +39,17 @@ fn init_tracing() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(10))]
-async fn fixture_test(#[files("fixtures/*")] #[dirs] root: PathBuf) -> ExitCode {
+async fn fixture_test(
+	#[files("fixtures/*")]
+	#[dirs]
+	root: PathBuf,
+) -> ExitCode {
 	std::env::set_current_dir(&root).unwrap();
 	let mut server = server::setup_lsp_server(Some(2));
 	init_tracing();
 
 	_ = server
-		.initialize(InitializeParams {
-			workspace_folders: Some(vec![WorkspaceFolder {
-				uri: Url::from_file_path(&root).unwrap(),
-				name: root
-					.file_name()
-					.map(|ostr| ostr.to_string_lossy().into_owned())
-					.unwrap_or("odoo-lsp".to_string()),
-			}]),
-			..Default::default()
-		})
+		.initialize(server::initialize_params(&root))
 		.await
 		.expect("initialization failed");
 
@@ -115,13 +110,7 @@ async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
 	let mut server = server::setup_lsp_server(Some(2));
 
 	server
-		.initialize(InitializeParams {
-			workspace_folders: Some(vec![WorkspaceFolder {
-				uri: Url::from_file_path(&root).unwrap(),
-				name: fixture.to_string(),
-			}]),
-			..Default::default()
-		})
+		.initialize(server::initialize_params(&root))
 		.await
 		.expect("initialize failed");
 	_ = server.notify::<notification::Initialized>(InitializedParams {});
@@ -176,6 +165,310 @@ async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
 	_ = server.exit(());
 }
 
+#[rstest]
+#[case::inserts_a_new_import("fresh.py", 7, 24, TextEdit {
+	range: async_lsp::lsp_types::Range { start: Position { line: 1, character: 0 }, end: Position { line: 1, character: 0 } },
+	new_text: "from collections import defaultdict\n".to_string(),
+})]
+#[case::completes_a_parameter_default("flavoured.py", 8, 32, TextEdit {
+	range: async_lsp::lsp_types::Range { start: Position { line: 3, character: 0 }, end: Position { line: 3, character: 0 } },
+	new_text: "from collections import defaultdict\n".to_string(),
+})]
+#[case::extends_an_existing_import("stocked.py", 8, 37, TextEdit {
+	range: async_lsp::lsp_types::Range { start: Position { line: 0, character: 35 }, end: Position { line: 0, character: 35 } },
+	new_text: ", defaultdict".to_string(),
+})]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_an_unimported_stdlib_name(
+	#[case] file: &str,
+	#[case] line: u32,
+	#[case] character: u32,
+	#[case] expected: TextEdit,
+) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join(file);
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let offered = items
+		.iter()
+		.find(|item| item.label == "defaultdict")
+		.unwrap_or_else(|| {
+			panic!(
+				"defaultdict was not offered, got {:?}",
+				items.iter().map(|item| &item.label).collect::<Vec<_>>()
+			)
+		});
+	assert_eq!(
+		offered
+			.label_details
+			.as_ref()
+			.and_then(|details| details.description.as_deref()),
+		Some("collections")
+	);
+	assert_eq!(offered.detail.as_deref(), Some("from collections import defaultdict"));
+	assert_eq!(offered.insert_text_format, Some(InsertTextFormat::SNIPPET));
+	assert!(
+		matches!(offered.text_edit.as_ref(), Some(CompletionTextEdit::Edit(edit)) if edit.new_text == "defaultdict($0)"),
+		"expected a call snippet, got {:?}",
+		offered.text_edit
+	);
+	assert_eq!(offered.additional_text_edits.as_deref(), Some([expected].as_slice()));
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn keeps_an_existing_module_import() {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join("pot.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line: 9, character: 18 },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let offered = items
+		.iter()
+		.find(|item| item.label == "TYPE_CHECKING")
+		.unwrap_or_else(|| {
+			panic!(
+				"TYPE_CHECKING was not offered, got {:?}",
+				items.iter().map(|item| &item.label).collect::<Vec<_>>()
+			)
+		});
+	assert_eq!(offered.detail.as_deref(), Some("typing"));
+	assert_eq!(offered.additional_text_edits, None);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_a_module_member_after_typing_the_dot() {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join("boiler.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	let typed = std::fs::read_to_string(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: typed.replacen("        if typing.\n", "", 1),
+		},
+	});
+	for (step, letter) in "        if typing.\n".char_indices() {
+		_ = server.did_change(DidChangeTextDocumentParams {
+			text_document: VersionedTextDocumentIdentifier {
+				uri: uri.clone(),
+				version: step as i32 + 2,
+			},
+			content_changes: vec![TextDocumentContentChangeEvent {
+				range: Some(async_lsp::lsp_types::Range {
+					start: Position { line: 7, character: step as u32 },
+					end: Position { line: 7, character: step as u32 },
+				}),
+				range_length: None,
+				text: letter.to_string(),
+			}],
+		});
+	}
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line: 7, character: 18 },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: Some(CompletionContext {
+				trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+				trigger_character: Some(".".to_string()),
+			}),
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	assert!(
+		items.iter().any(|item| item.label == "TYPE_CHECKING"),
+		"TYPE_CHECKING was not offered, got {:?}",
+		items.iter().map(|item| &item.label).collect::<Vec<_>>()
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::offers_the_module_itself("oven.py", 7, 21, "typing", CompletionItemKind::MODULE)]
+#[case::offers_a_member_of_the_module("timer.py", 7, 29, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
+#[case::offers_every_member_on_the_dot("kettle.py", 7, 18, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
+#[case::offers_every_member_before_another_statement("boiler.py", 7, 18, "TYPE_CHECKING", CompletionItemKind::VARIABLE)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_an_unimported_module(
+	#[case] file: &str,
+	#[case] line: u32,
+	#[case] character: u32,
+	#[case] label: &str,
+	#[case] kind: CompletionItemKind,
+) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join(file);
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let offered = items.iter().find(|item| item.label == label).unwrap_or_else(|| {
+		panic!(
+			"{label} was not offered, got {:?}",
+			items.iter().map(|item| &item.label).collect::<Vec<_>>()
+		)
+	});
+	assert_eq!(offered.kind, Some(kind));
+	assert_eq!(offered.detail.as_deref(), Some("import typing"));
+	assert_eq!(
+		offered.additional_text_edits.as_deref(),
+		Some(
+			[TextEdit {
+				range: async_lsp::lsp_types::Range {
+					start: Position { line: 1, character: 0 },
+					end: Position { line: 1, character: 0 }
+				},
+				new_text: "import typing\n".to_string(),
+			}]
+			.as_slice()
+		)
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
 /// Full-server harness for the "deadlock when opening files" symptom.
 ///
 /// Mimics an editor opening every source file in a project at once on a low-core
@@ -201,13 +494,7 @@ async fn concurrent_open_stays_responsive(#[case] fixture: &str) {
 	let mut server = server::setup_lsp_server(Some(16));
 
 	server
-		.initialize(InitializeParams {
-			workspace_folders: Some(vec![WorkspaceFolder {
-				uri: Url::from_file_path(&root).unwrap(),
-				name: fixture.to_string(),
-			}]),
-			..Default::default()
-		})
+		.initialize(server::initialize_params(&root))
 		.await
 		.expect("initialize failed");
 	_ = server.notify::<notification::Initialized>(InitializedParams {});

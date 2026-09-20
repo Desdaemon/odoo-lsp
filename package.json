@@ -135,6 +135,16 @@
 					"default": true,
 					"markdownDescription": "Enable the built-in RELAX NG (`odoo.rng`) schema assistance — element/attribute completions and hover documentation — provided by the language server for all editors. Disable this to rely solely on an external XML schema provider such as the [RedHat XML extension](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-xml)."
 				},
+				"odoo-lsp.python.venv": {
+					"type": "string",
+					"scope": "resource",
+					"markdownDescription": "Path to the virtualenv whose stdlib and site-packages are searched for stubs, relative to the workspace root. Defaults to `$VIRTUAL_ENV`, then `.venv`, then the interpreter selected by the Python extension. Run `odoo-lsp.restart-lsp` after changing it."
+				},
+				"odoo-lsp.python.interpreter": {
+					"type": "string",
+					"scope": "resource",
+					"markdownDescription": "Path to the Python interpreter itself, relative to the workspace root. Takes precedence over `#odoo-lsp.python.venv#`; prefer that unless the interpreter lives outside a virtualenv layout."
+				},
 				"odoo-lsp.module.roots": {
 					"type": "array",
 					"scope": "resource",

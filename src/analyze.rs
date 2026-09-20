@@ -24,7 +24,9 @@ use crate::{ImStr, dig, format_loc};
 use ts_macros::query;
 
 mod scope;
+mod stub_types;
 pub use scope::Scope;
+pub(crate) use stub_types::{SourceNames, StubSignature, declared_signatures, method_signatures};
 
 pub fn type_cache() -> &'static TypeCache {
 	static CACHE: OnceLock<TypeCache> = OnceLock::new();
@@ -41,9 +43,6 @@ macro_rules! _C {
 }
 
 macro_rules! _T {
-	(@ $builtin:expr) => {
-		$crate::analyze::type_cache().get_or_intern(_C!($builtin))
-	};
 	($model:literal) => {
 		$crate::analyze::type_cache().get_or_intern(Type::Model($model.into()))
 	};
@@ -73,6 +72,8 @@ pub enum Type {
 	Method(ModelName, ImStr),
 	/// To hardcode some methods, such as dict.items()
 	PythonMethod(TypeId, ImStr),
+	/// Anything callable, carrying only what it returns.
+	Callable(TypeId),
 	/// `odoo.http.request`
 	HttpRequest,
 	/// A Python object class reified with its type arguments.
@@ -96,6 +97,7 @@ impl Debug for Type {
 			Type::PythonMethod(receiver, method) => {
 				f.debug_tuple("PythonMethod").field(receiver).field(method).finish()
 			}
+			Type::Callable(returns) => f.debug_tuple("Callable").field(returns).finish(),
 			Type::HttpRequest => f.write_str("HttpRequest"),
 			Type::Class(class, arguments) if arguments.is_empty() => f.write_str(class.name()),
 			Type::Class(class, arguments) => {
@@ -141,6 +143,7 @@ pub mod class {
 	pub const DATE: &str = "datetime.date";
 	pub const DATETIME: &str = "datetime.datetime";
 	pub const SET: &str = "builtins.set";
+	pub const TUPLE: &str = "builtins.tuple";
 	pub const FROZENSET: &str = "builtins.frozenset";
 	pub const ITERABLE: &str = "typing.Iterable";
 	pub const ID: &str = "odoo.Id";
@@ -156,8 +159,6 @@ pub mod class {
 			"dict" => DICT,
 			"set" => SET,
 			"frozenset" => FROZENSET,
-			"date" => DATE,
-			"datetime" => DATETIME,
 			_ => return None,
 		})
 	}
@@ -769,13 +770,19 @@ impl Index {
 			"call" => self.type_of_call_node(node, scope, contents),
 			"binary_operator" | "boolean_operator" => {
 				// (_ left right)
-				if let Some(left) = node.child_by_field_name("left")
-					&& let Some(typ) = self.type_of(left, scope, contents)
-				{
-					Some(typ)
-				} else {
-					self.type_of(node.child_by_field_name("right")?, scope, contents)
-				}
+				let Some(left) = node
+					.child_by_field_name("left")
+					.and_then(|left| self.type_of(left, scope, contents))
+				else {
+					return self.type_of(node.child_by_field_name("right")?, scope, contents);
+				};
+				let operated = || {
+					let dunder = dunder_of(node.child_by_field_name("operator")?.kind())?;
+					let right = self.type_of(node.child_by_field_name("right")?, scope, contents);
+					let returns = stub_types::eval_call_rtype(self.stubs.get()?, left, dunder, &[right])?;
+					Some(_T!(returns))
+				};
+				operated().or(Some(left))
 			}
 			"conditional_expression" => {
 				// a if b else c
@@ -815,7 +822,7 @@ impl Index {
 						if let Some(lhs) = dig!(lhs, string_content[1]) {
 							key = DictKey::String(ImStr::from(&contents[lhs.byte_range()]));
 						} else if matches!(lhs.kind(), "true" | "false" | "string" | "none" | "float" | "integer") {
-							key = DictKey::Type(_T!( @&contents[lhs.byte_range()]));
+							key = DictKey::Type(_T!(_C!(&contents[lhs.byte_range()])));
 						} else if let Some(lhs) = self.type_of(lhs, scope, contents) {
 							key = DictKey::Type(lhs);
 						} else {
@@ -857,10 +864,10 @@ impl Index {
 				let body_ty = self.type_of(body, &comprehension_scope, contents);
 				Some(_T!(class_of(class::ITERABLE, body_ty)))
 			}
-			"string" => Some(_T!( @ "str")),
-			"integer" => Some(_T!( @ "int")),
-			"float" => Some(_T!( @ "float")),
-			"true" | "false" | "comparison_operator" => Some(_T!( @ "bool")),
+			"string" => Some(_T!(_C!(class::STR))),
+			"integer" => Some(_T!(_C!(class::INT))),
+			"float" => Some(_T!(_C!(class::FLOAT))),
+			"true" | "false" | "comparison_operator" => Some(_T!(_C!(class::BOOL))),
 			_ => None,
 		}
 	}
@@ -876,8 +883,14 @@ impl Index {
 				arguments.first().copied()
 			}
 			// TODO: tuple -> union
-			_ => None,
+			_ => self.stub_iterable(tid),
 		}
+	}
+	fn stub_iterable(&self, tid: TypeId) -> Option<TypeId> {
+		let stubs = self.stubs.get()?;
+		let iterator = stub_types::eval_call_rtype(stubs, tid, "__iter__", &[])?;
+		let element = stub_types::eval_call_rtype(stubs, _T!(iterator), "__next__", &[])?;
+		Some(_T!(element))
 	}
 	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
 		let for_in = dig!(node, for_in_clause[1])?;
@@ -895,51 +908,88 @@ impl Index {
 			_ => producer(type_),
 		}
 	}
+	fn argument_types(&self, call: Node<'_>, scope: &Scope, contents: &str) -> Vec<Option<TypeId>> {
+		let Some(arguments) = call.python_nth_named_child::<1>() else {
+			return vec![];
+		};
+		let arguments = arguments
+			.named_children(&mut arguments.walk())
+			.filter(|argument| !argument.is_extra())
+			.collect::<Vec<_>>();
+		let mut types = arguments
+			.iter()
+			.map(|argument| self.type_of(*argument, scope, contents))
+			.collect::<Vec<_>>();
+		let element = types.iter().flatten().find_map(|type_| self.type_of_iterable(*type_));
+		for (argument, type_) in arguments.iter().zip(&mut types) {
+			match type_.map(|type_| _TR!(type_)) {
+				Some(Type::Method(model, method)) => {
+					let returns = self.eval_method_rtype(_I(method).into(), (*model).into(), None);
+					*type_ = Some(_T!(Type::Callable(returns.unwrap_or_else(|| _T!(Type::Value)))));
+				}
+				None => *type_ = self.type_of_callable(*argument, element, scope, contents),
+				Some(_) => {}
+			}
+		}
+		types
+	}
+	fn type_of_callable(
+		&self,
+		argument: Node<'_>,
+		element: Option<TypeId>,
+		scope: &Scope,
+		contents: &str,
+	) -> Option<TypeId> {
+		let argument = match argument.kind() {
+			"keyword_argument" => argument.child_by_field_name("value")?,
+			_ => argument,
+		};
+		if argument.kind() == "lambda" {
+			let mut scope = Scope::new(Some(scope.clone()));
+			if let Some(parameter) = dig!(argument, :parameters.identifier) {
+				scope.insert(contents[parameter.byte_range()].to_string(), element?);
+			}
+			let body = argument.child_by_field_name("body")?;
+			let returns = self.type_of(body, &scope, contents)?;
+			return Some(_T!(Type::Callable(returns)));
+		}
+		if argument.kind() != "identifier" {
+			return None;
+		}
+		let stubs = self.stubs.get()?;
+		let names = SourceNames::of(contents);
+		let qualified_name = names.qualified_declaration(&contents[argument.byte_range()])?;
+		let returns = stub_types::eval_declared_rtype(stubs, &qualified_name, &[element])?;
+		Some(_T!(Type::Callable(_T!(returns))))
+	}
+	fn eval_declared_call(&self, call: Node<'_>, name: &str, scope: &Scope, contents: &str) -> Option<TypeId> {
+		let stubs = self.stubs.get()?;
+		let names = SourceNames::of(contents);
+		let qualified_name = names.qualified_declaration(name)?;
+		let arguments = self.argument_types(call, scope, contents);
+		Some(_T!(stub_types::eval_declared_rtype(
+			stubs,
+			&qualified_name,
+			&arguments
+		)?))
+	}
 	fn type_of_call_node(&self, call: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let func = call.python_nth_named_child::<0>()?;
 		if func.kind() == "identifier" {
 			match &contents[func.byte_range()] {
-				"zip" => {
-					let args = call.python_nth_named_child::<1>()?;
-					let mut cursor = args.walk();
-					let value_id = _T!(Type::Value);
-					let children = args.named_children(&mut cursor).map(|child| {
-						let tid = self.type_of(child, scope, contents).unwrap_or(value_id);
-						self.type_of_iterable(tid).unwrap_or(value_id)
-					});
-					let tuple = _T!(Type::Tuple(children.collect()));
-					return Some(_T!(_C!(class::ITERABLE, tuple)));
-				}
-				"enumerate" => {
-					let arg = dig!(call, [1].[0]);
-					let arg = arg
-						.and_then(|arg| self.type_of(arg, scope, contents))
-						.unwrap_or_else(|| _T!(Type::Value));
-					let intid = _T!(_C!(class::INT));
-					let tuple = _T!(Type::Tuple(vec![intid, arg]));
-					return Some(_T!(_C!(class::ITERABLE, tuple)));
-				}
-				"tuple" => {
-					let args = call.python_nth_named_child::<1>()?;
-					if args.kind() == "argument_list" {
-						let mut cursor = args.walk();
-						let value_id = _T!(Type::Value);
-						let children = args
-							.named_children(&mut cursor)
-							.map(|child| self.type_of(child, scope, contents).unwrap_or(value_id));
-						return Some(_T!(Type::Tuple(children.collect())));
-					}
-				}
 				"dict" => {
-					let arg = dig!(call, [1].[0])?;
-					let arg = self.type_of(arg, scope, contents)?;
-					let arg = self.type_of_iterable(arg)?;
-					if let Type::Tuple(tuple) = _TR!(arg)
-						&& let [lhs, rhs] = &tuple[..]
+					if let Some(pairs) = dig!(call, [1].[0])
+						&& let Some(pairs) = self.type_of(pairs, scope, contents)
+						&& let Some(pair) = self.type_of_iterable(pairs)
 					{
-						return Some(_T!(_C!(class::DICT, *lhs, *rhs)));
+						if let Type::Tuple(pair) = _TR!(pair)
+							&& let [key, value] = &pair[..]
+						{
+							return Some(_T!(_C!(class::DICT, *key, *value)));
+						}
+						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
 					}
-					return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
+					return self.eval_declared_call(call, "dict", scope, contents);
 				}
 				"defaultdict" => {
 					let arg = dig!(call, [1].[0])?;
@@ -962,12 +1012,13 @@ impl Index {
 					return Some(iter);
 				}
 				"super" => {}
-				_ => return None,
+				name => return self.eval_declared_call(call, name, scope, contents),
 			};
 		}
 
 		let func = self.type_of(func, scope, contents)?;
 		match _TR!(func) {
+			Type::Callable(returns) => Some(*returns),
 			Type::RefFn => {
 				let xml_id = dig!(call, [1].[0].string_content[1])?;
 				let record = self.records.get(&_G(&contents[xml_id.byte_range()])?)?;
@@ -1144,7 +1195,7 @@ impl Index {
 					}
 				}
 			}
-			Type::PythonMethod(dict, method) if dict.is_dict() => {
+			Type::PythonMethod(dict, method) if dict.is_dict() && matches!(method.as_str(), "items" | "get") => {
 				let Some([lhs, rhs]) = _TR!(dict).arguments_of(class::DICT) else {
 					unreachable!()
 				};
@@ -1180,13 +1231,12 @@ impl Index {
 					_ => None,
 				}
 			}
-			Type::Env
-			| Type::HttpRequest
-			| Type::Value
-			| Type::Class(..)
-			| Type::DictBag(..)
-			| Type::Tuple(..)
-			| Type::PythonMethod(..) => None,
+			Type::PythonMethod(receiver, method) => {
+				let arguments = self.argument_types(call, scope, contents);
+				let returns = stub_types::eval_call_rtype(self.stubs.get()?, *receiver, method, &arguments)?;
+				Some(_T!(returns))
+			}
+			Type::Env | Type::HttpRequest | Type::Value | Type::Class(..) | Type::DictBag(..) | Type::Tuple(..) => None,
 		}
 	}
 
@@ -1270,7 +1320,9 @@ impl Index {
 	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
-		let model = self.try_resolve_model(type_, scope)?;
+		let Some(model) = self.try_resolve_model(type_, scope) else {
+			return self.stub_attribute(type_, attr);
+		};
 		let model_entry = self.models.populate_properties(model, &[])?;
 		if let Some(attr_key) = _G(attr)
 			&& let Some(attr_kind) = model_entry.prop_kind(attr_key)
@@ -1312,6 +1364,9 @@ impl Index {
 
 			None
 		}
+	}
+	fn stub_attribute(&self, type_: &Type, attr: &str) -> Option<Type> {
+		stub_types::attribute_of(self.stubs.get()?, type_, attr)
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
@@ -1376,7 +1431,13 @@ impl Index {
 				"]"
 			}),
 			Type::Method(..) => unreachable!("Bug: this function should not handle methods"),
-			Type::RefFn | Type::ModelFn(_) | Type::Super | Type::HttpRequest | Type::Value | Type::PythonMethod(..) => {
+			Type::Callable(returns) => Some(fomat! {
+				"Callable[..., " (self.type_display_indent(*returns, indent).as_deref().unwrap_or("Unknown")) "]"
+			}),
+			Type::PythonMethod(receiver, method) => Some(fomat! {
+				(self.type_display_indent(*receiver, indent).as_deref().unwrap_or("Unknown")) "." (method)
+			}),
+			Type::RefFn | Type::ModelFn(_) | Type::Super | Type::HttpRequest | Type::Value => {
 				if cfg!(debug_assertions) {
 					Some(format!("{type_:?}"))
 				} else {
@@ -1597,7 +1658,8 @@ fn declared_rtype(fn_scope: Node, contents: &str, self_model: &Type) -> Option<T
 	if returns_self_decorator(fn_scope, contents) {
 		return Some(self_model.clone());
 	}
-	type_from_annotation(fn_scope.child_by_field_name("return_type")?, contents, self_model)
+	let annotation = fn_scope.child_by_field_name("return_type")?;
+	type_from_annotation(annotation, contents, self_model, &SourceNames::of(contents))
 }
 
 fn returns_self_decorator(fn_scope: Node, contents: &str) -> bool {
@@ -1614,16 +1676,19 @@ fn returns_self_decorator(fn_scope: Node, contents: &str) -> bool {
 		})
 }
 
-fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> Option<Type> {
+fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type, names: &SourceNames) -> Option<Type> {
 	match annotation.kind() {
-		"type" => type_from_annotation(annotation.python_nth_named_child::<0>()?, contents, self_model),
-		"identifier" | "attribute" => match contents[annotation.byte_range()].rsplit('.').next()? {
-			"Self" => Some(self_model.clone()),
-			builtin => class::qualify(builtin).map(|qualified_name| _C!(qualified_name)),
-		},
+		"type" => type_from_annotation(annotation.python_nth_named_child::<0>()?, contents, self_model, names),
+		"identifier" | "attribute" => {
+			let name = &contents[annotation.byte_range()];
+			if name == "Self" {
+				return Some(self_model.clone());
+			}
+			names.qualified_class(name).map(|qualified_name| _C!(&*qualified_name))
+		}
 		"union_type" | "binary_operator" => annotation
 			.named_children(&mut annotation.walk())
-			.find_map(|operand| type_from_annotation(operand, contents, self_model)),
+			.find_map(|operand| type_from_annotation(operand, contents, self_model, names)),
 		"generic_type" => {
 			let generic = annotation.python_nth_named_child::<0>()?;
 			let arguments = annotation
@@ -1632,28 +1697,51 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> 
 				.map(|parameters| {
 					parameters
 						.named_children(&mut parameters.walk())
-						.map(|argument| match type_from_annotation(argument, contents, self_model) {
-							Some(type_) => _T!(type_),
-							None => _T!(Type::Value),
-						})
+						.map(
+							|argument| match type_from_annotation(argument, contents, self_model, names) {
+								Some(type_) => _T!(type_),
+								None => _T!(Type::Value),
+							},
+						)
 						.collect::<Vec<_>>()
 				})
 				.unwrap_or_default();
-			match contents[generic.byte_range()].rsplit('.').next()? {
+			let generic = &contents[generic.byte_range()];
+			match generic.rsplit('.').next()? {
 				generic @ ("list" | "set" | "frozenset") => {
 					Some(class_of(class::qualify(generic)?, arguments.first().copied()))
 				}
-				"Iterable" | "Iterator" | "Sequence" => {
-					Some(class_of(class::ITERABLE, arguments.first().copied()))
-				}
+				"Iterable" | "Iterator" | "Sequence" => Some(class_of(class::ITERABLE, arguments.first().copied())),
 				"dict" if arguments.len() == 2 => Some(_C!(class::DICT, arguments[0], arguments[1])),
 				"tuple" => Some(Type::Tuple(arguments)),
 				"Optional" => arguments.first().map(|inner| _TR!(*inner).clone()),
-				_ => None,
+				_ => Some(Type::Class(
+					ClassId::new(&names.qualified_class(generic)?),
+					arguments.into_boxed_slice(),
+				)),
 			}
 		}
 		_ => None,
 	}
+}
+
+fn dunder_of(operator: &str) -> Option<&'static str> {
+	Some(match operator {
+		"+" => "__add__",
+		"-" => "__sub__",
+		"*" => "__mul__",
+		"/" => "__truediv__",
+		"//" => "__floordiv__",
+		"%" => "__mod__",
+		"**" => "__pow__",
+		"@" => "__matmul__",
+		"&" => "__and__",
+		"|" => "__or__",
+		"^" => "__xor__",
+		"<<" => "__lshift__",
+		">>" => "__rshift__",
+		_ => return None,
+	})
 }
 
 fn is_method_of_class(node: Node) -> bool {
@@ -1761,11 +1849,80 @@ mod tests {
 	use tower_lsp_server::ls_types::Position;
 	use tree_sitter::Parser;
 
-	use crate::analyze::{DictKey, Type, class, type_cache};
+	use crate::analyze::{DictKey, Scope, Type, class, type_cache};
 	use crate::index::_I;
+	use crate::test_utils::index::index_with_embedded_stubs;
 
 	use crate::utils::{ByteOffset, rope_conv};
 	use crate::{index::Index, test_utils::cases::foo::prepare_foo_index};
+
+	#[test]
+	fn test_stub_attribute() {
+		let index = index_with_embedded_stubs((3, 12));
+		let scope = Scope::default();
+		let attribute = |type_: Type, attr: &str| index.type_of_attribute(&type_, attr, &scope);
+
+		assert_eq!(attribute(_C!(class::DATE), "year"), Some(_C!(class::INT)));
+		assert_eq!(attribute(_C!(class::DATETIME), "year"), Some(_C!(class::INT)));
+		assert_eq!(
+			attribute(_C!(class::DATE), "resolution"),
+			Some(_C!("datetime.timedelta"))
+		);
+		assert_eq!(attribute(_C!(class::DATETIME), "min"), Some(_C!(class::DATETIME)));
+		assert_eq!(
+			attribute(_C!("builtins.ValueError"), "__cause__"),
+			Some(_C!("builtins.BaseException"))
+		);
+		assert_eq!(attribute(_C!(class::DATE), "not_a_member"), None);
+		assert_eq!(attribute(Type::Value, "year"), None);
+	}
+
+	fn type_of_expression(index: &Index, contents: &str, scope: &Scope) -> Option<Type> {
+		let mut parser = Parser::new();
+		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+		let ast = parser.parse(contents, None).unwrap();
+		let expression = ast.root_node().child(0)?.child(0)?;
+		index.type_of(expression, scope, contents).map(|it| _TR!(it).clone())
+	}
+
+	#[test]
+	fn test_stub_call() {
+		let index = index_with_embedded_stubs((3, 12));
+		let mut scope = Scope::default();
+		scope.insert("xs".to_string(), _T!(_C!(class::LIST, _T!(_C!(class::STR)))));
+		scope.insert(
+			"counts".to_string(),
+			_T!(_C!("collections.Counter", _T!(_C!(class::STR)))),
+		);
+		scope.insert(
+			"mapping".to_string(),
+			_T!(_C!(class::DICT, _T!(_C!(class::STR)), _T!(_C!(class::INT)))),
+		);
+		let type_of = |source| type_of_expression(&index, source, &scope);
+
+		assert_eq!(type_of("xs.pop()"), Some(_C!(class::STR)));
+		assert_eq!(type_of("xs.pop(0)"), Some(_C!(class::STR)));
+		assert_eq!(
+			type_of("counts.popitem()"),
+			Some(Type::Tuple(vec![_T!(_C!(class::STR)), _T!(_C!(class::INT))]))
+		);
+		assert_eq!(
+			type_of("mapping.pop(key)"),
+			Some(_C!(class::INT)),
+			"the hardcoded dict arm answers items and get only"
+		);
+		assert_eq!(type_of("mapping.get(key)"), Some(_C!(class::INT)));
+		assert_eq!(type_of("xs.not_a_method()"), None);
+	}
+
+	#[test]
+	fn test_stub_attribute_without_an_interpreter() {
+		let index = Index::default();
+		assert_eq!(
+			index.type_of_attribute(&_C!(class::DATE), "year", &Scope::default()),
+			None
+		);
+	}
 
 	#[test]
 	fn test_type_display() {
@@ -1780,12 +1937,24 @@ mod tests {
 			Some("list[str]")
 		);
 		assert_eq!(
+			display(Type::Callable(_T!(_C!(class::INT)))).as_deref(),
+			Some("Callable[..., int]")
+		);
+		assert_eq!(
 			display(_C!(class::DICT, _T!(_C!(class::STR)), _T!(Type::Model("foo".into())))).as_deref(),
 			Some(r#"dict[str, Model["foo"]]"#)
 		);
 		assert_eq!(
 			display(Type::Tuple(vec![_T!(_C!(class::INT)), _T!(_C!(class::STR))])).as_deref(),
 			Some("tuple[int, str]")
+		);
+		assert_eq!(
+			display(Type::PythonMethod(
+				_T!(_C!(class::LIST, _T!(_C!(class::STR)))),
+				"pop".into()
+			))
+			.as_deref(),
+			Some("list[str].pop")
 		);
 		assert_eq!(display(_C!(class::ITERABLE)).as_deref(), Some("Iterable"));
 		assert_eq!(

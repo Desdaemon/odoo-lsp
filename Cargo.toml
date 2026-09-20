@@ -57,6 +57,7 @@ pkg-fmt = "zip"
 [workspace.dependencies]
 tree-sitter = "0.26"
 ts-macros = { version = "0.5.0", path = "crates/ts-macros" }
+python-stubs = { version = "0.1.0", path = "crates/python-stubs" }
 pretty_assertions = "1.4.1"
 tokio = { version = "1.53.1", default-features = false, features = ["macros", "rt-multi-thread", "fs", "io-std", "io-util", "net", "signal"] }
 tower-lsp-server = { version = "0.23.0", features = ["proposed"] }
@@ -102,6 +103,7 @@ tower.workspace = true
 futures.workspace = true
 globwalk.workspace = true
 ts-macros.workspace = true
+python-stubs.workspace = true
 tracing-subscriber.workspace = true
 mini-moka = "0.10.3"
 boxcar = "0.2.14"

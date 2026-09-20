@@ -22,16 +22,7 @@ fn init_and_shutdown(max_concurrency: usize) {
 		let root = root.join("benches/odoo");
 
 		server
-			.initialize(InitializeParams {
-				workspace_folders: Some(vec![WorkspaceFolder {
-					uri: Url::from_file_path(&root).expect("failed to parse uri from root"),
-					name: root
-						.file_name()
-						.map(|ostr| ostr.to_string_lossy().into_owned())
-						.unwrap_or("odoo-lsp".to_string()),
-				}]),
-				..Default::default()
-			})
+			.initialize(odoo_lsp_tests::server::initialize_params(&root))
 			.await
 			.expect("initialization failed");
 

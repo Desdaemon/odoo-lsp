@@ -14,17 +14,18 @@ use dashmap::DashMap;
 use derive_more::{Deref, DerefMut};
 use fomat_macros::fomat;
 use globwalk::FileType;
+use python_stubs::{Discovery, Interpreter};
 use serde_json::Value;
 use smart_default::SmartDefault;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::*;
 use tree_sitter::{Parser, Tree};
 
-use crate::analyze::{Scope, Type, TypeId, type_cache};
+use crate::analyze::{Scope, StubSignature, Type, TypeId, declared_signatures, method_signatures, type_cache};
 use crate::prelude::*;
 
 use crate::component::{Prop, PropDescriptor};
-use crate::config::{CompletionsConfig, Config, ModuleConfig, ReferencesConfig, XmlConfig};
+use crate::config::{CompletionsConfig, Config, ModuleConfig, PythonConfig, ReferencesConfig, XmlConfig};
 use crate::index::{Component, Index, ModuleName, RecordId, Symbol, SymbolSet};
 use crate::model::{Field, FieldKind, Method, ModelEntry, ModelLocation, ModelName, PropertyKind};
 use crate::python::top_level_stmt;
@@ -504,10 +505,14 @@ impl Backend {
 			module,
 			completions,
 			xml,
+			python,
 		} = config;
+		self.resolve_interpreter(python.unwrap_or_default(), root);
 
 		let Some(root) = root else {
-			warn!("TODO: discarding project config for `module`: {:?}", module);
+			if module.is_some() {
+				warn!("TODO: discarding project config for `module`: {:?}", module);
+			}
 			if let Some(limit) = completions.and_then(|c| c.limit) {
 				self.project_config.completions_limit.store(limit, Relaxed);
 			}
@@ -560,6 +565,45 @@ impl Backend {
 			} else if std::fs::exists(&root).unwrap_or(false) {
 				self.workspaces.insert(root.clone(), root_config.clone());
 			}
+		}
+	}
+	fn resolve_interpreter(&self, python: PythonConfig, root: Option<&Path>) {
+		let discovery = Discovery {
+			interpreter: python.interpreter.as_deref().map(Path::new),
+			venv: python.venv.as_deref().map(Path::new),
+			root,
+		};
+		let Some(executable) = Interpreter::discover(discovery) else {
+			if self.index.stubs.get().is_none() {
+				warn!("No Python interpreter found; set python.venv to enable stub analysis");
+			}
+			return;
+		};
+		self.probe_interpreter(&executable);
+	}
+	fn probe_interpreter(&self, executable: &Path) {
+		if let Some(stubs) = self.index.stubs.get() {
+			if stubs.interpreter().executable != executable {
+				warn!(
+					"Ignoring Python interpreter at {}; already probed {}",
+					executable.display(),
+					stubs.interpreter().executable.display()
+				);
+			}
+			return;
+		}
+		match Interpreter::probe(executable) {
+			Ok(interpreter) => {
+				info!(
+					"Python {}.{} on {} at {}",
+					interpreter.version.0,
+					interpreter.version.1,
+					interpreter.platform,
+					executable.display()
+				);
+				self.index.install_stubs(interpreter);
+			}
+			Err(err) => warn!("Could not probe {}: {err}", executable.display()),
 		}
 	}
 	pub fn ensure_nonoverlapping_roots(&self) {
@@ -913,6 +957,14 @@ impl Index {
 
 		Some(())
 	}
+	pub fn stub_docstring(&self, receiver: TypeId, method: &str) -> Option<String> {
+		let overloads = method_signatures(self.stubs.get()?, receiver, method)?;
+		Some(signature_docstring("method", &overloads.into_iter().next()?))
+	}
+	pub fn declared_docstring(&self, qualified_name: &str) -> Option<String> {
+		let overloads = declared_signatures(self.stubs.get()?, qualified_name)?;
+		Some(signature_docstring("function", &overloads.into_iter().next()?))
+	}
 	pub fn method_docstring(&self, name: &str, method: &Method, rtype: Option<&str>) -> String {
 		let origin_fragment = match method.locations.as_slice() {
 			[] => String::new(),
@@ -967,6 +1019,17 @@ impl Index {
 		type_: TypeId,
 		range: Option<Range>,
 	) -> anyhow::Result<Option<Hover>> {
+		if let Type::PythonMethod(receiver, method) = type_cache().resolve(type_)
+			&& let Some(value) = self.stub_docstring(*receiver, method)
+		{
+			return Ok(Some(Hover {
+				range,
+				contents: HoverContents::Markup(MarkupContent {
+					kind: MarkupKind::Markdown,
+					value,
+				}),
+			}));
+		}
 		let type_fragment = match type_cache().resolve(type_) {
 			Type::Method(model, method) => return self.hover_property_name(method, _R(model), range),
 			_ => self.type_display(type_),
@@ -1457,3 +1520,10 @@ impl Text {
 
 #[cfg(test)]
 mod tests;
+
+fn signature_docstring(kind: &str, signature: &StubSignature) -> String {
+	fomat! {
+		"```python\n(" (kind) ") def " (signature.label) "\n```\n"
+		if let Some(help) = &signature.docstring { (help) }
+	}
+}

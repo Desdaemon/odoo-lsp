@@ -28,3 +28,17 @@ report-md:
 _test *args: (ensure_cargo "cargo-nextest")
 	NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1 cargo nextest run --message-format=libtest-json-plus {{args}} \
 		| ./scripts/libtest_to_md.mjs | just report-md
+
+typeshed revision:
+	rm -rf {{justfile_directory()}}/target/typeshed
+	git clone --filter=blob:none --no-checkout -q https://github.com/python/typeshed.git \
+		{{justfile_directory()}}/target/typeshed
+	cd {{justfile_directory()}}/target/typeshed && \
+		git sparse-checkout set --no-cone stdlib && \
+		git checkout -q {{revision}}
+	cd {{justfile_directory()}}/target/typeshed && \
+		tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -cf - --exclude='stdlib/@tests' stdlib \
+		| zstd -19 -q -o {{justfile_directory()}}/crates/python-stubs/typeshed.tar.zst -f
+	cd {{justfile_directory()}}/target/typeshed && git rev-parse HEAD \
+		> {{justfile_directory()}}/crates/python-stubs/typeshed.revision
+	ls -l {{justfile_directory()}}/crates/python-stubs/typeshed.tar.zst

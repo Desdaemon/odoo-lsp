@@ -11,6 +11,8 @@ pub struct Config {
 	pub completions: Option<CompletionsConfig>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub xml: Option<XmlConfig>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub python: Option<PythonConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -41,4 +43,10 @@ pub struct XmlConfig {
 	/// extension in VSCode.
 	#[serde(rename = "schemaCompletions")]
 	pub schema_completions: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PythonConfig {
+	pub interpreter: Option<String>,
+	pub venv: Option<String>,
 }

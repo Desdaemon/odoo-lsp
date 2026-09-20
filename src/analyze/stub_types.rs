@@ -1,0 +1,961 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::ops::Range;
+use std::sync::Arc;
+
+use python_stubs::{
+	Ancestor, Declared, Function, Guards, Import, Parameter, ParameterKind, StubModule, Stubs, Symbol, TypeExpr,
+};
+
+use super::{ClassId, Type, TypeId, class, type_cache};
+
+const DEPTH_BUDGET: u8 = 16;
+
+pub struct SourceNames(StubModule);
+
+impl SourceNames {
+	pub fn of(source: &str) -> Self {
+		Self(
+			StubModule::parse(&Guards {
+				source,
+				version: None,
+				platform: None,
+			})
+			.unwrap_or_default(),
+		)
+	}
+	pub fn qualified_class(&self, name: &str) -> Option<Cow<'_, str>> {
+		let (head, member) = name
+			.split_once('.')
+			.map_or((name, None), |(head, member)| (head, Some(member)));
+		if self.0.symbols.contains_key(head) {
+			return None;
+		}
+		let head = self
+			.qualified_import(head)
+			.or_else(|| class::qualify(head).map(Cow::Borrowed))?;
+		Some(match member {
+			Some(member) => Cow::Owned(format!("{head}.{member}")),
+			None => head,
+		})
+	}
+	pub fn binds(&self, name: &str) -> bool {
+		self.0.symbols.contains_key(name) || self.import_of(name).is_some()
+	}
+	pub fn import_of(&self, name: &str) -> Option<&Import> {
+		self.0
+			.imports
+			.iter()
+			.find(|import| &**import.alias.as_ref().or(import.name.as_ref()).unwrap_or(&import.module) == name)
+	}
+	pub fn qualified_declaration(&self, name: &str) -> Option<Cow<'_, str>> {
+		if self.0.symbols.contains_key(name) {
+			return None;
+		}
+		Some(
+			self.qualified_import(name)
+				.unwrap_or_else(|| Cow::Owned(format!("builtins.{name}"))),
+		)
+	}
+	fn qualified_import(&self, name: &str) -> Option<Cow<'_, str>> {
+		self.0
+			.imports
+			.iter()
+			.find_map(|import| match (&import.name, &import.alias) {
+				(Some(imported), alias) if alias.as_deref().unwrap_or(imported) == name => {
+					Some(Cow::Owned(format!("{}.{imported}", import.module)))
+				}
+				(None, Some(alias)) if &**alias == name => Some(Cow::Borrowed(&*import.module)),
+				(None, None) if import.module.split('.').next() == Some(name) => Some(Cow::Owned(name.to_string())),
+				_ => None,
+			})
+	}
+}
+
+pub type Bindings = HashMap<Arc<str>, Type>;
+
+pub fn type_of_expr(
+	stubs: &Stubs,
+	module: &str,
+	expr: &TypeExpr,
+	receiver: &Type,
+	bindings: &Bindings,
+) -> Option<Type> {
+	StubTypeResolver {
+		stubs,
+		receiver,
+		bindings,
+	}
+	.type_of(module, expr, DEPTH_BUDGET)
+}
+
+pub fn attribute_of(stubs: &Stubs, receiver: &Type, attr: &str) -> Option<Type> {
+	let declaring = DeclaringClass::of(stubs, receiver, attr)?;
+	let member = declaring.member(attr)?;
+	let Some(type_expr) = member.declared_type() else {
+		let receiver = type_cache().get_or_intern(receiver.clone());
+		return matches!(member, Symbol::Functions(_)).then(|| Type::PythonMethod(receiver, attr.into()));
+	};
+	declaring.type_of(stubs, type_expr, receiver, &declaring.bindings(stubs, receiver))
+}
+
+pub fn eval_call_rtype(stubs: &Stubs, receiver: TypeId, method: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
+	let receiver = type_cache().resolve(receiver);
+	let declaring = DeclaringClass::of(stubs, receiver, method)?;
+	let Symbol::Functions(overloads) = declaring.member(method)? else {
+		return None;
+	};
+	let bindings = declaring.bindings(stubs, receiver);
+	let chosen = declaring.chosen_overload(stubs, overloads, arguments, receiver, &bindings)?;
+	let bound = inferred_bindings(
+		stubs,
+		declaring.module()?,
+		bound_parameters(chosen),
+		arguments,
+		bindings,
+	);
+	declaring.type_of(stubs, chosen.returns.as_ref()?, receiver, &bound)
+}
+
+pub struct StubSignature {
+	pub label: String,
+	pub parameters: Box<[Range<u32>]>,
+	pub docstring: Option<Arc<str>>,
+}
+
+pub fn method_signatures(stubs: &Stubs, receiver: TypeId, method: &str) -> Option<Vec<StubSignature>> {
+	let receiver = type_cache().resolve(receiver);
+	let declaring = DeclaringClass::of(stubs, receiver, method)?;
+	let Symbol::Functions(overloads) = declaring.member(method)? else {
+		return None;
+	};
+	Some(rendered_signatures(method, overloads, bound_parameters))
+}
+
+pub fn declared_signatures(stubs: &Stubs, qualified_name: &str) -> Option<Vec<StubSignature>> {
+	let (module, name) = qualified_name.rsplit_once('.')?;
+	let Declared::Symbol { module, name } = stubs.declaration_of(module, name)? else {
+		return None;
+	};
+	match stubs.module(&module)?.symbols.get(&name)? {
+		Symbol::Functions(overloads) => Some(rendered_signatures(&name, overloads, |function| &function.parameters)),
+		Symbol::Class(_) => {
+			let class = class_type(&format!("{module}.{name}"));
+			let (declaring, ctor) = ["__init__", "__new__"]
+				.into_iter()
+				.find_map(|ctor| Some((DeclaringClass::of(stubs, &class, ctor)?, ctor)))?;
+			let Symbol::Functions(overloads) = declaring.member(ctor)? else {
+				return None;
+			};
+			Some(rendered_signatures(&name, overloads, bound_parameters))
+		}
+		Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+	}
+}
+
+fn rendered_signatures(
+	name: &str,
+	overloads: &[Function],
+	parameters: impl for<'a> Fn(&'a Function) -> &'a [Parameter],
+) -> Vec<StubSignature> {
+	overloads
+		.iter()
+		.map(|function| signature_of(name, parameters(function), function))
+		.collect()
+}
+
+fn signature_of(name: &str, parameters: &[Parameter], function: &Function) -> StubSignature {
+	let mut label = format!("{name}(");
+	let mut spans = vec![];
+	for (index, parameter) in parameters.iter().enumerate() {
+		if index > 0 {
+			label.push_str(", ");
+		}
+		let start = label.len() as u32;
+		_ = write!(&mut label, "{parameter}");
+		spans.push(start..label.len() as u32);
+	}
+	label.push(')');
+	match &function.returns {
+		Some(returns) => _ = write!(&mut label, " -> {returns}"),
+		None => label.push_str(" -> ..."),
+	}
+	StubSignature {
+		label,
+		parameters: spans.into(),
+		docstring: function.docstring.clone(),
+	}
+}
+
+pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
+	let (module, name) = qualified_name.rsplit_once('.')?;
+	let Declared::Symbol { module, name } = stubs.declaration_of(module, name)? else {
+		return None;
+	};
+	match stubs.module(&module)?.symbols.get(&name)? {
+		Symbol::Class(_) => eval_ctor_rtype(stubs, &module, &name, arguments),
+		Symbol::Functions(overloads) => {
+			let chosen = overloads
+				.iter()
+				.find(|function| accepts(&function.parameters, arguments.len()) && !refuses_every_argument(function))?;
+			let bound = inferred_bindings(stubs, &module, &chosen.parameters, arguments, Bindings::new());
+			type_of_expr(stubs, &module, chosen.returns.as_ref()?, &Type::Value, &bound)
+		}
+		Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+	}
+}
+
+fn eval_ctor_rtype(stubs: &Stubs, module: &str, name: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
+	let qualified_name = format!("{module}.{name}");
+	let class = class_type(&qualified_name);
+	let Some((declaring, ctor)) = ["__init__", "__new__"]
+		.into_iter()
+		.find_map(|ctor| Some((DeclaringClass::of(stubs, &class, ctor)?, ctor)))
+	else {
+		return Some(class);
+	};
+	let Some(Symbol::Functions(overloads)) = declaring.member(ctor) else {
+		return Some(class);
+	};
+	let Some(chosen) = declaring.chosen_overload(stubs, overloads, arguments, &class, &Bindings::new()) else {
+		return Some(class);
+	};
+	let bound = inferred_bindings(stubs, module, bound_parameters(chosen), arguments, Bindings::new());
+	let declared = (ctor == "__new__")
+		.then_some(chosen.returns.as_ref())
+		.flatten()
+		.and_then(|returns| declaring.type_of(stubs, returns, &class, &bound))
+		.filter(|declared| !names_its_own_class(declared, &qualified_name));
+	Some(
+		declared
+			.or_else(|| parameterized_class(stubs, module, name, &bound))
+			.unwrap_or(class),
+	)
+}
+
+fn names_its_own_class(declared: &Type, qualified_name: &str) -> bool {
+	matches!(declared, Type::Class(class, arguments) if arguments.is_empty() && *class == ClassId::new(qualified_name))
+}
+
+fn parameterized_class(stubs: &Stubs, module: &str, name: &str, bound: &Bindings) -> Option<Type> {
+	let parameters = stubs.type_parameters(module, name);
+	if !parameters.iter().any(|parameter| bound.contains_key(parameter)) {
+		return None;
+	}
+	let arguments = parameters
+		.iter()
+		.map(|parameter| type_cache().get_or_intern(bound.get(parameter).cloned().unwrap_or(Type::Value)))
+		.collect();
+	Some(Type::Class(ClassId::new(&format!("{module}.{name}")), arguments))
+}
+
+fn inferred_bindings(
+	stubs: &Stubs,
+	module: &str,
+	parameters: &[Parameter],
+	arguments: &[Option<TypeId>],
+	mut bound: Bindings,
+) -> Bindings {
+	for (parameter, argument) in parameters.iter().zip(arguments) {
+		let (Some(annotation), Some(argument)) = (parameter.annotation.as_ref(), argument) else {
+			continue;
+		};
+		let argument = type_cache().resolve(*argument).clone();
+		bind_type_parameters(stubs, module, annotation, &argument, &mut bound, DEPTH_BUDGET);
+	}
+	bound
+}
+
+struct DeclaringClass {
+	mro: Box<[Ancestor]>,
+	stub: Arc<StubModule>,
+}
+
+impl DeclaringClass {
+	fn of(stubs: &Stubs, receiver: &Type, name: &str) -> Option<Self> {
+		let Type::Class(class, _) = receiver else {
+			return None;
+		};
+		let (module, class) = class.qualified_name().rsplit_once('.')?;
+		let mro = stubs.member_of(module, class, name)?;
+		let stub = stubs.module(&mro.last()?.module)?;
+		Some(Self { mro, stub })
+	}
+	fn module(&self) -> Option<&str> {
+		Some(&self.mro.last()?.module)
+	}
+	fn member(&self, name: &str) -> Option<&Symbol> {
+		let Symbol::Class(declared) = self.stub.symbols.get(&self.mro.last()?.class)? else {
+			return None;
+		};
+		declared.members.get(name)
+	}
+	fn type_of(&self, stubs: &Stubs, type_expr: &TypeExpr, receiver: &Type, bindings: &Bindings) -> Option<Type> {
+		type_of_expr(stubs, &self.mro.last()?.module, type_expr, receiver, bindings)
+	}
+	fn bindings(&self, stubs: &Stubs, receiver: &Type) -> Bindings {
+		bindings(stubs, &self.mro, receiver)
+	}
+	fn chosen_overload<'a>(
+		&self,
+		stubs: &Stubs,
+		overloads: &'a [Function],
+		arguments: &[Option<TypeId>],
+		receiver: &Type,
+		bindings: &Bindings,
+	) -> Option<&'a Function> {
+		let callable = || {
+			overloads.iter().filter(|function| {
+				accepts(bound_parameters(function), arguments.len()) && !refuses_every_argument(function)
+			})
+		};
+		callable()
+			.find(|function| self.fits(stubs, function, arguments, receiver, bindings))
+			.or_else(|| callable().next())
+	}
+	fn fits(
+		&self,
+		stubs: &Stubs,
+		function: &Function,
+		arguments: &[Option<TypeId>],
+		receiver: &Type,
+		bindings: &Bindings,
+	) -> bool {
+		for (parameter, argument) in bound_parameters(function).iter().zip(arguments) {
+			if matches!(parameter.kind, ParameterKind::Star | ParameterKind::DoubleStar) {
+				break;
+			}
+			let (Some(annotation), Some(argument)) = (parameter.annotation.as_ref(), argument) else {
+				continue;
+			};
+			if self
+				.module()
+				.is_some_and(|module| mentions_unbound_type_parameter(stubs, module, annotation, bindings))
+			{
+				continue;
+			}
+			let Some(declared) = self.type_of(stubs, annotation, receiver, bindings) else {
+				continue;
+			};
+			if type_cache().get_or_intern(declared) != *argument {
+				return false;
+			}
+		}
+		true
+	}
+}
+
+fn bindings(stubs: &Stubs, mro: &[Ancestor], receiver: &Type) -> Bindings {
+	let Type::Class(_, arguments) = receiver else {
+		return Bindings::new();
+	};
+	let Some(mut ancestor) = mro.first() else {
+		return Bindings::new();
+	};
+	let arguments = arguments.iter().map(|argument| type_cache().resolve(*argument).clone());
+	let mut bindings = zip(stubs.type_parameters(&ancestor.module, &ancestor.class), arguments);
+	for next in &mro[1..] {
+		let arguments = ancestor
+			.base_arguments
+			.iter()
+			.map(|argument| type_of_expr(stubs, &ancestor.module, argument, receiver, &bindings).unwrap_or(Type::Value))
+			.collect::<Vec<_>>();
+		bindings = zip(stubs.type_parameters(&next.module, &next.class), arguments);
+		ancestor = next;
+	}
+	bindings
+}
+
+fn bind_type_parameters(
+	stubs: &Stubs,
+	module: &str,
+	annotation: &TypeExpr,
+	argument: &Type,
+	into: &mut Bindings,
+	budget: u8,
+) {
+	if budget == 0 {
+		return;
+	}
+	match annotation {
+		TypeExpr::Name(name) if declares_type_var(stubs, module, name) => {
+			into.entry(name.clone()).or_insert_with(|| argument.clone());
+		}
+		TypeExpr::Generic(head, arguments) if last_segment(head) == "Callable" => {
+			let Type::Callable(returns) = argument else { return };
+			let (Some(declared), Some(returns)) = (arguments.last(), Some(type_cache().resolve(*returns))) else {
+				return;
+			};
+			bind_type_parameters(stubs, module, declared, returns, into, budget - 1);
+		}
+		TypeExpr::Generic(head, arguments) if iterates_itself(argument, head) => {
+			if let Some(element) = arguments.first() {
+				bind_type_parameters(stubs, module, element, argument, into, budget - 1);
+			}
+		}
+		TypeExpr::Generic(head, arguments) => {
+			let Type::Class(class, _) = argument else { return };
+			let Some(Declared::Symbol {
+				module: ancestor_module,
+				name: ancestor_class,
+			}) = stubs.declaration_of(module, head)
+			else {
+				return;
+			};
+			let Some((class_module, class_name)) = class.qualified_name().rsplit_once('.') else {
+				return;
+			};
+			let Some(mro) = stubs.ancestry(class_module, class_name, (&ancestor_module, &ancestor_class)) else {
+				return;
+			};
+			let resolved = bindings(stubs, &mro, argument);
+			let parameters = stubs.type_parameters(&ancestor_module, &ancestor_class);
+			for (nested, parameter) in arguments.iter().zip(parameters) {
+				if let Some(bound) = resolved.get(&parameter) {
+					bind_type_parameters(stubs, module, nested, bound, into, budget - 1);
+				}
+			}
+		}
+		_ => {}
+	}
+}
+
+fn mentions_unbound_type_parameter(stubs: &Stubs, module: &str, expr: &TypeExpr, bindings: &Bindings) -> bool {
+	match expr {
+		TypeExpr::Name(name) => !bindings.contains_key(name) && declares_type_var(stubs, module, name),
+		TypeExpr::Generic(_, arguments) | TypeExpr::Union(arguments) | TypeExpr::Group(arguments) => arguments
+			.iter()
+			.any(|argument| mentions_unbound_type_parameter(stubs, module, argument, bindings)),
+		_ => false,
+	}
+}
+
+fn iterates_itself(argument: &Type, head: &str) -> bool {
+	matches!(argument, Type::Model(_))
+		&& matches!(
+			last_segment(head),
+			"Iterable" | "Iterator" | "Collection" | "Sequence" | "Reversible" | "Container"
+		)
+}
+
+fn declares_type_var(stubs: &Stubs, module: &str, name: &str) -> bool {
+	let Some(Declared::Symbol { module, name }) = stubs.declaration_of(module, name) else {
+		return false;
+	};
+	matches!(
+		stubs
+			.module(&module)
+			.as_deref()
+			.and_then(|stub| stub.symbols.get(&name)),
+		Some(Symbol::TypeVar(_))
+	)
+}
+
+fn zip(parameters: Box<[Arc<str>]>, arguments: impl IntoIterator<Item = Type>) -> Bindings {
+	parameters.into_iter().zip(arguments).collect()
+}
+
+fn refuses_every_argument(function: &Function) -> bool {
+	let Some(TypeExpr::Name(returns)) = &function.returns else {
+		return false;
+	};
+	matches!(returns.rsplit('.').next().unwrap_or(returns), "Never" | "NoReturn")
+}
+
+fn bound_parameters(function: &Function) -> &[Parameter] {
+	let receiver = !function
+		.decorators
+		.iter()
+		.any(|decorator| &**decorator == "staticmethod");
+	function.parameters.get(receiver as usize..).unwrap_or_default()
+}
+
+fn accepts(parameters: &[Parameter], arity: usize) -> bool {
+	let mut required = 0;
+	let mut defaulted = 0;
+	for parameter in parameters {
+		match parameter.kind {
+			ParameterKind::Required => required += 1,
+			ParameterKind::Defaulted => defaulted += 1,
+			ParameterKind::Star | ParameterKind::DoubleStar => return arity >= required,
+		}
+	}
+	(required..=required + defaulted).contains(&arity)
+}
+
+struct StubTypeResolver<'a> {
+	stubs: &'a Stubs,
+	receiver: &'a Type,
+	bindings: &'a Bindings,
+}
+
+impl StubTypeResolver<'_> {
+	fn type_of(&self, module: &str, expr: &TypeExpr, budget: u8) -> Option<Type> {
+		let budget = budget.checked_sub(1)?;
+		match expr {
+			TypeExpr::Name(name) | TypeExpr::Forward(name) => self.type_of_name(module, name, budget),
+			TypeExpr::Generic(head, arguments) => self.generic(module, head, arguments, budget),
+			TypeExpr::Union(arms) => self.union(module, arms, budget),
+			TypeExpr::Literal(value) => Some(literal(value)),
+			TypeExpr::NoneType | TypeExpr::Ellipsis => Some(Type::Value),
+			TypeExpr::Group(_) => None,
+		}
+	}
+	fn type_of_name(&self, module: &str, name: &str, budget: u8) -> Option<Type> {
+		if let Some(bound) = self.bindings.get(name) {
+			return Some(bound.clone());
+		}
+		match name {
+			"Self" => return Some(self.receiver.clone()),
+			"Any" => return Some(Type::Value),
+			_ => {}
+		}
+		if let Some((prefix, last)) = name.rsplit_once('.') {
+			let qualifier = self.module_of(module, prefix)?;
+			return self.type_of_name(&qualifier, last, budget);
+		}
+		let Declared::Symbol { module, name } = self.stubs.declaration_of(module, name)? else {
+			return None;
+		};
+		match self.stubs.module(&module)?.symbols.get(&name)? {
+			Symbol::Class(_) => Some(class_type(&format!("{module}.{name}"))),
+			Symbol::Alias(declaration) => self.type_of(&module, declaration.type_expr.as_ref()?, budget),
+			Symbol::Variable(_) | Symbol::Functions(_) | Symbol::TypeVar(_) => None,
+		}
+	}
+	fn module_of(&self, module: &str, prefix: &str) -> Option<Arc<str>> {
+		let (head, nested) = match prefix.split_once('.') {
+			Some((head, nested)) => (head, Some(nested)),
+			None => (prefix, None),
+		};
+		let Declared::Module(bound) = self.stubs.declaration_of(module, head)? else {
+			return None;
+		};
+		Some(match nested {
+			Some(nested) => format!("{bound}.{nested}").into(),
+			None => bound,
+		})
+	}
+	fn generic(&self, module: &str, head: &str, arguments: &[TypeExpr], budget: u8) -> Option<Type> {
+		let first = || self.type_of(module, arguments.first()?, budget);
+		match last_segment(head) {
+			"Optional" | "ClassVar" | "Final" | "Annotated" => return first(),
+			"Union" => return self.union(module, arguments, budget),
+			"Literal" => return literal_argument(arguments.first()?),
+			"Callable" => return None,
+			_ => {}
+		}
+		let Type::Class(class, _) = self.type_of_name(module, head, budget)? else {
+			return None;
+		};
+		let arguments = arguments
+			.iter()
+			.map(|argument| type_cache().get_or_intern(self.type_of(module, argument, budget).unwrap_or(Type::Value)))
+			.collect();
+		if class.is(class::TUPLE) {
+			return Some(Type::Tuple(arguments));
+		}
+		Some(Type::Class(class, arguments.into()))
+	}
+	fn union(&self, module: &str, arms: &[TypeExpr], budget: u8) -> Option<Type> {
+		arms.iter()
+			.filter(|arm| !matches!(arm, TypeExpr::NoneType))
+			.find_map(|arm| self.type_of(module, arm, budget))
+	}
+}
+
+fn literal_argument(argument: &TypeExpr) -> Option<Type> {
+	match argument {
+		TypeExpr::Forward(_) => Some(class_type(class::STR)),
+		TypeExpr::Literal(value) => Some(literal(value)),
+		TypeExpr::NoneType => Some(Type::Value),
+		_ => None,
+	}
+}
+
+fn literal(value: &str) -> Type {
+	class_type(match value {
+		"True" | "False" => class::BOOL,
+		_ if value.contains('.') => class::FLOAT,
+		_ => class::INT,
+	})
+}
+
+fn class_type(qualified_name: &str) -> Type {
+	Type::Class(ClassId::new(qualified_name), Box::default())
+}
+
+fn last_segment(name: &str) -> &str {
+	name.rsplit('.').next().unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+	use pretty_assertions::assert_eq;
+
+	use super::*;
+	use crate::test_utils::index::index_with_embedded_stubs;
+
+	fn intern(type_: Type) -> super::super::TypeId {
+		type_cache().get_or_intern(type_)
+	}
+
+	fn name(name: &str) -> TypeExpr {
+		TypeExpr::Name(name.into())
+	}
+
+	#[test]
+	fn resolves_a_name_through_the_source_imports() {
+		let names = SourceNames::of(
+			"import datetime\nfrom collections import Counter\nfrom datetime import date as baking_day\n\nclass date:\n    pass\n",
+		);
+		let qualified = |name| names.qualified_class(name).map(|name| name.into_owned());
+
+		assert_eq!(qualified("baking_day").as_deref(), Some("datetime.date"));
+		assert_eq!(qualified("datetime.date").as_deref(), Some("datetime.date"));
+		assert_eq!(qualified("Counter").as_deref(), Some("collections.Counter"));
+		assert_eq!(qualified("list").as_deref(), Some("builtins.list"));
+		assert_eq!(qualified("date"), None, "a class declared here shadows datetime.date");
+		assert_eq!(qualified("timedelta"), None, "an unimported name names nothing");
+	}
+
+	fn generic(head: &str, arguments: impl IntoIterator<Item = TypeExpr>) -> TypeExpr {
+		TypeExpr::Generic(head.into(), arguments.into_iter().collect())
+	}
+
+	#[test]
+	fn reads_every_type_expression() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let receiver = Type::Model("foo".into());
+		let read = |expr: TypeExpr| type_of_expr(stubs, "datetime", &expr, &receiver, &Bindings::new());
+		let int = || class_type(class::INT);
+		let str_ = || class_type(class::STR);
+
+		assert_eq!(read(name("int")), Some(int()));
+		assert_eq!(read(name("date")), Some(class_type(class::DATE)));
+		assert_eq!(read(name("Self")), Some(receiver.clone()));
+		assert_eq!(read(name("Any")), Some(Type::Value));
+		assert_eq!(read(name("nonexistent")), None);
+		assert_eq!(read(TypeExpr::Forward("date".into())), Some(class_type(class::DATE)));
+		assert_eq!(read(TypeExpr::Forward("".into())), None);
+		assert_eq!(read(TypeExpr::NoneType), Some(Type::Value));
+		assert_eq!(read(TypeExpr::Ellipsis), Some(Type::Value));
+		assert_eq!(read(TypeExpr::Literal("True".into())), Some(class_type(class::BOOL)));
+		assert_eq!(read(TypeExpr::Literal("-1".into())), Some(int()));
+		assert_eq!(read(TypeExpr::Literal("1.5".into())), Some(class_type(class::FLOAT)));
+		assert_eq!(read(TypeExpr::Group(Box::new([name("int")]))), None);
+
+		assert_eq!(read(generic("Optional", [name("int")])), Some(int()));
+		assert_eq!(read(generic("ClassVar", [name("date")])), Some(class_type(class::DATE)));
+		assert_eq!(read(generic("Annotated", [name("int"), name("date")])), Some(int()));
+		assert_eq!(read(generic("Union", [TypeExpr::NoneType, name("int")])), Some(int()));
+		assert_eq!(
+			read(TypeExpr::Union(Box::new([name("nonexistent"), name("int")]))),
+			Some(int())
+		);
+		assert_eq!(read(generic("Literal", [TypeExpr::Forward("r".into())])), Some(str_()));
+		assert_eq!(
+			read(generic("Literal", [TypeExpr::Literal("0".into())])),
+			Some(int()),
+			"Literal[0] is an int, not the name 0"
+		);
+		assert_eq!(read(generic("Callable", [name("int")])), None);
+		assert_eq!(
+			read(generic("list", [name("str")])),
+			Some(Type::Class(ClassId::new(class::LIST), Box::new([intern(str_())])))
+		);
+		assert_eq!(
+			read(generic("list", [name("nonexistent")])),
+			Some(Type::Class(ClassId::new(class::LIST), Box::new([intern(Type::Value)])))
+		);
+		assert_eq!(
+			read(generic("tuple", [name("int"), name("str")])),
+			Some(Type::Tuple(vec![intern(int()), intern(str_())]))
+		);
+	}
+
+	#[test]
+	fn honours_the_interpreter_version() {
+		let exception_group = |version| {
+			let index = index_with_embedded_stubs(version);
+			type_of_expr(
+				index.stubs.get().unwrap(),
+				"builtins",
+				&name("BaseExceptionGroup"),
+				&Type::Value,
+				&Bindings::new(),
+			)
+		};
+		assert_eq!(exception_group((3, 10)), None);
+		assert_eq!(
+			exception_group((3, 11)),
+			Some(class_type("builtins.BaseExceptionGroup"))
+		);
+	}
+
+	#[test]
+	fn substitutes_a_type_parameter_into_a_return_type() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let str_ = || class_type(class::STR);
+		let generic_class =
+			|qualified_name, argument: Type| Type::Class(ClassId::new(qualified_name), Box::new([intern(argument)]));
+		let call = |receiver: Type, method: &str, arguments: &[Option<TypeId>]| {
+			eval_call_rtype(stubs, intern(receiver), method, arguments)
+		};
+
+		assert_eq!(call(generic_class(class::LIST, str_()), "pop", &[]), Some(str_()));
+		assert_eq!(
+			call(
+				generic_class(class::LIST, str_()),
+				"pop",
+				&[Some(intern(class_type(class::INT)))]
+			),
+			Some(str_()),
+			"list.pop declares SupportsIndex, so an exact fit is preferred but never required"
+		);
+		assert_eq!(
+			call(
+				Type::Class(
+					ClassId::new(class::DICT),
+					Box::new([intern(str_()), intern(class_type(class::INT))])
+				),
+				"pop",
+				&[None]
+			),
+			Some(class_type(class::INT)),
+			"dict.pop must not be swallowed by the hardcoded items/get arm"
+		);
+		assert_eq!(
+			call(generic_class("collections.Counter", str_()), "get", &[None]),
+			Some(class_type(class::INT)),
+			"Counter extends dict[_T, int], so its values are counts"
+		);
+		assert_eq!(
+			call(generic_class("collections.Counter", str_()), "popitem", &[]),
+			Some(Type::Tuple(vec![intern(str_()), intern(class_type(class::INT))])),
+			"Counter -> dict[_T, int] -> MutableMapping[_KT, _VT] rebinds at each ancestor"
+		);
+		assert_eq!(call(str_(), "not_a_method", &[]), None);
+		assert_eq!(call(Type::Value, "anything", &[]), None);
+	}
+
+	#[test]
+	fn infers_a_type_parameter_from_an_argument() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let inferred = |annotation: TypeExpr, argument: Type| {
+			let mut bound = Bindings::new();
+			bind_type_parameters(stubs, "itertools", &annotation, &argument, &mut bound, DEPTH_BUDGET);
+			let mut bound = bound.into_iter().collect::<Vec<_>>();
+			bound.sort_by(|left, right| left.0.cmp(&right.0));
+			bound
+		};
+		let list_of = |element: Type| Type::Class(ClassId::new(class::LIST), Box::new([intern(element)]));
+		let str_ = || class_type(class::STR);
+		let iterable_of_t = || generic("Iterable", [name("_T1")]);
+
+		assert_eq!(
+			inferred(name("_T1"), str_()),
+			[("_T1".into(), str_())],
+			"a bare type parameter"
+		);
+		assert_eq!(
+			inferred(iterable_of_t(), list_of(str_())),
+			[("_T1".into(), str_())],
+			"a list is an Iterable of its element"
+		);
+		assert_eq!(
+			inferred(iterable_of_t(), str_()),
+			[("_T1".into(), str_())],
+			"a str iterates itself, five hops up"
+		);
+		assert_eq!(
+			inferred(
+				iterable_of_t(),
+				Type::Class(
+					ClassId::new(class::DICT),
+					Box::new([intern(str_()), intern(class_type(class::INT))])
+				)
+			),
+			[("_T1".into(), str_())],
+			"a dict is an Iterable of its keys"
+		);
+		assert_eq!(
+			inferred(generic("list", [name("_T1")]), list_of(list_of(str_()))),
+			[("_T1".into(), list_of(str_()))],
+			"the same class binds positionally"
+		);
+		assert!(
+			inferred(iterable_of_t(), class_type(class::INT)).is_empty(),
+			"an int is not iterable"
+		);
+		assert!(
+			inferred(name("int"), str_()).is_empty(),
+			"a class is not a type parameter"
+		);
+		assert!(
+			inferred(
+				generic("Callable", [TypeExpr::Group(Box::new([name("_T1")])), name("_T2")]),
+				str_()
+			)
+			.is_empty(),
+			"a callable argument binds nothing"
+		);
+	}
+
+	#[test]
+	fn renders_every_overload_of_a_method() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let labels = |receiver: Type, method| {
+			method_signatures(stubs, intern(receiver), method)
+				.unwrap()
+				.into_iter()
+				.map(|signature| signature.label)
+				.collect::<Vec<_>>()
+		};
+
+		assert_eq!(
+			labels(class_type(class::LIST), "pop"),
+			["pop(index: SupportsIndex = ...) -> _T"],
+			"the receiver is not a parameter"
+		);
+		assert_eq!(
+			labels(class_type(class::DATE), "__sub__"),
+			[
+				"__sub__(value: datetime) -> Never",
+				"__sub__(value: Self) -> timedelta",
+				"__sub__(value: timedelta) -> Self"
+			],
+			"every overload is offered, including the one a call would never choose"
+		);
+		assert!(
+			labels(class_type(class::STR), "format")
+				.iter()
+				.any(|label| label.contains("*args: object, **kwargs: object")),
+			"{:?}",
+			labels(class_type(class::STR), "format")
+		);
+		assert!(method_signatures(stubs, intern(class_type(class::DATE)), "not_a_member").is_none());
+	}
+
+	#[test]
+	fn renders_a_declared_function_and_class() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let labels = |qualified_name| {
+			declared_signatures(stubs, qualified_name)
+				.unwrap()
+				.into_iter()
+				.map(|signature| signature.label)
+				.collect::<Vec<_>>()
+		};
+
+		assert_eq!(labels("builtins.len"), ["len(obj: Sized) -> int"]);
+		let timedelta = labels("datetime.timedelta");
+		assert!(
+			timedelta[0].starts_with("timedelta(days: float = ..., seconds: float = ...")
+				&& timedelta[0].ends_with("weeks: float = ...) -> Self"),
+			"{timedelta:?}"
+		);
+		assert_eq!(
+			labels("collections.Counter"),
+			[
+				"Counter(iterable: None = ...) -> None",
+				"Counter(iterable: None = ..., **kwargs: int) -> None",
+				"Counter(mapping: SupportsKeysAndGetItem[_T, int]) -> None",
+				"Counter(iterable: Iterable[_T]) -> None"
+			],
+			"a class renders the overloads of its constructor"
+		);
+		assert!(declared_signatures(stubs, "builtins.not_a_name").is_none());
+		assert!(declared_signatures(stubs, "builtins.NotImplemented").is_none());
+	}
+
+	#[test]
+	fn spans_the_parameters_of_the_label_it_renders() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let signature = method_signatures(stubs, intern(class_type(class::STR)), "split")
+			.unwrap()
+			.remove(0);
+		let spans = signature
+			.parameters
+			.iter()
+			.map(|span| &signature.label[span.start as usize..span.end as usize])
+			.collect::<Vec<_>>();
+		assert_eq!(
+			spans,
+			["sep: LiteralString | None = ...", "maxsplit: SupportsIndex = ..."]
+		);
+	}
+
+	#[test]
+	fn prefers_the_overload_whose_parameter_fits() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let date = || class_type(class::DATE);
+		let timedelta = || class_type("datetime.timedelta");
+		let subtract = |argument: Type| eval_call_rtype(stubs, intern(date()), "__sub__", &[Some(intern(argument))]);
+
+		assert_eq!(subtract(date()), Some(timedelta()));
+		assert_eq!(subtract(timedelta()), Some(date()));
+		assert_eq!(
+			subtract(class_type(class::INT)),
+			Some(timedelta()),
+			"no parameter fits, so the first overload that is not Never answers"
+		);
+	}
+
+	#[test]
+	fn reads_an_attribute_through_the_resolution_order() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let list_of_str = Type::Class(ClassId::new(class::LIST), Box::new([intern(class_type(class::STR))]));
+		assert_eq!(
+			attribute_of(stubs, &list_of_str, "pop"),
+			Some(Type::PythonMethod(intern(list_of_str.clone()), "pop".into())),
+			"a plain method becomes callable, not a value"
+		);
+		assert_eq!(
+			attribute_of(stubs, &class_type(class::DATE), "year"),
+			Some(class_type(class::INT))
+		);
+		assert_eq!(attribute_of(stubs, &list_of_str, "not_a_member"), None);
+	}
+
+	#[test]
+	fn resolves_a_name_qualified_by_a_module() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		assert_eq!(
+			type_of_expr(stubs, "socket", &name("_socket.socket"), &Type::Value, &Bindings::new()),
+			Some(class_type("_socket.socket"))
+		);
+		assert_eq!(
+			type_of_expr(
+				stubs,
+				"datetime",
+				&name("time.struct_time"),
+				&Type::Value,
+				&Bindings::new()
+			),
+			None,
+			"datetime declares a class named time, so time.struct_time names nothing"
+		);
+	}
+
+	#[test]
+	fn follows_an_alias_to_its_target() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		assert_eq!(
+			type_of_expr(stubs, "datetime", &name("_TzInfo"), &Type::Value, &Bindings::new()),
+			Some(class_type("datetime.tzinfo")),
+			"datetime aliases _TzInfo to tzinfo"
+		);
+	}
+}

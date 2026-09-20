@@ -374,6 +374,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	}.bind(binaryOutputChannel);
 
 	const clientOptions = {
+		initializationOptions: { python: await pythonSettings(traceOutputChannel) },
 		documentSelector: [
 			{ language: "xml", scheme: "file" },
 			{ language: "python", scheme: "file" },
@@ -468,6 +469,42 @@ export async function activate(context: vscode.ExtensionContext) {
 	traceOutputChannel.info("Odoo LSP started");
 
 	return { client, serverOptions };
+}
+
+interface PythonSettings {
+	interpreter?: string;
+	venv?: string;
+}
+
+async function pythonSettings(log: vscode.LogOutputChannel): Promise<PythonSettings | undefined> {
+	const workspace = vscode.workspace.workspaceFolders?.[0];
+	const configured = vscode.workspace.getConfiguration("odoo-lsp.python", workspace);
+	const absolute = (path: string) =>
+		!workspace || path.startsWith("/") || /^[a-zA-Z]:/.test(path)
+			? path
+			: vscode.Uri.joinPath(workspace.uri, path).fsPath;
+
+	const setting = (key: string) => {
+		const value = configured.get<string>(key)?.trim();
+		return value ? absolute(value) : undefined;
+	};
+	const interpreter = setting("interpreter");
+	const venv = setting("venv");
+	if (interpreter || venv) return { interpreter, venv };
+
+	const python = vscode.extensions.getExtension("ms-python.python");
+	if (!python) return undefined;
+	try {
+		const { environments } = await python.activate();
+		const active = environments.getActiveEnvironmentPath(workspace?.uri);
+		const resolved = await environments.resolveEnvironment(active);
+		const executable = resolved?.executable?.uri?.fsPath;
+		if (executable) log.info(`Python interpreter selected in VSCode: ${executable}`);
+		return executable ? { interpreter: executable } : undefined;
+	} catch (err) {
+		log.warn(`Could not read the active Python environment: ${err}`);
+		return undefined;
+	}
 }
 
 export function deactivate(): Thenable<void> | undefined {

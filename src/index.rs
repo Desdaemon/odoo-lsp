@@ -4,8 +4,8 @@ use mini_moka::sync::Cache;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 use derive_more::Deref;
@@ -13,6 +13,7 @@ use globwalk::FileType;
 use ignore::Match;
 use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
+use python_stubs::Stubs;
 use smart_default::SmartDefault;
 use tower_lsp_server::{Client, ls_types::*};
 use xmlparser::{Token, Tokenizer};
@@ -83,6 +84,7 @@ pub struct Index {
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
+	pub stubs: OnceLock<Stubs>,
 }
 
 pub struct AstCacheItem {
@@ -140,10 +142,20 @@ impl Index {
 			}
 		}
 	}
+	pub fn install_stubs(&self, interpreter: python_stubs::Interpreter) {
+		let stubs = Stubs::new(interpreter);
+		for root in self.roots.iter() {
+			stubs.add_source(root.key());
+		}
+		_ = self.stubs.set(stubs);
+	}
 	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret)]
 	pub async fn add_root(&self, root: &Path, client: Option<Client>) -> anyhow::Result<()> {
 		if self.roots.contains_key(root) {
 			return Ok(());
+		}
+		if let Some(stubs) = self.stubs.get() {
+			stubs.add_source(root);
 		}
 
 		let manifests = ok!(
