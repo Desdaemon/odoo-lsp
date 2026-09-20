@@ -75,6 +75,7 @@ pub enum Type {
 	PythonMethod(TypeId, ImStr),
 	/// `odoo.http.request`
 	HttpRequest,
+	/// A Python object class reified with its type arguments.
 	Class(ClassId, Box<[TypeId]>),
 	/// A bag of enumerated properties and their types
 	DictBag(Properties),
@@ -157,7 +158,6 @@ pub mod class {
 			"frozenset" => FROZENSET,
 			"date" => DATE,
 			"datetime" => DATETIME,
-			"Iterable" | "Iterator" | "Sequence" => ITERABLE,
 			_ => return None,
 		})
 	}
@@ -563,7 +563,9 @@ impl Index {
 				{
 					if let Some(list) = call.nodes_for_capture_index(PythonBuiltinCall::AppendList as _).next() {
 						scope.update(&contents[list.byte_range()], |type_| {
-							let Type::Class(class, arguments) = type_ else { return false };
+							let Type::Class(class, arguments) = type_ else {
+								return false;
+							};
 							if !class.is(class::LIST) || !arguments.is_empty() {
 								return false;
 							}
@@ -582,9 +584,7 @@ impl Index {
 						scope.update(&contents[map.byte_range()], |type_| {
 							let Type::DictBag(properties) = type_ else { return false };
 							let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
-								DictKey::String(prop) => {
-									prop.as_str() == key && _T!(_C!(class::LIST)) == *id
-								}
+								DictKey::String(prop) => prop.as_str() == key && _T!(_C!(class::LIST)) == *id,
 								DictKey::Type(_) => false,
 							}) else {
 								return false;
@@ -1640,8 +1640,11 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> 
 				})
 				.unwrap_or_default();
 			match contents[generic.byte_range()].rsplit('.').next()? {
-				generic @ ("list" | "set" | "frozenset" | "Iterable" | "Iterator" | "Sequence") => {
+				generic @ ("list" | "set" | "frozenset") => {
 					Some(class_of(class::qualify(generic)?, arguments.first().copied()))
+				}
+				"Iterable" | "Iterator" | "Sequence" => {
+					Some(class_of(class::ITERABLE, arguments.first().copied()))
 				}
 				"dict" if arguments.len() == 2 => Some(_C!(class::DICT, arguments[0], arguments[1])),
 				"tuple" => Some(Type::Tuple(arguments)),
@@ -1772,7 +1775,10 @@ mod tests {
 		assert_eq!(display(_C!(class::STR)).as_deref(), Some("str"));
 		assert_eq!(display(_C!(class::ID)).as_deref(), Some("Id"));
 		assert_eq!(display(_C!(class::LIST)).as_deref(), Some("list"));
-		assert_eq!(display(_C!(class::LIST, _T!(_C!(class::STR)))).as_deref(), Some("list[str]"));
+		assert_eq!(
+			display(_C!(class::LIST, _T!(_C!(class::STR)))).as_deref(),
+			Some("list[str]")
+		);
 		assert_eq!(
 			display(_C!(class::DICT, _T!(_C!(class::STR)), _T!(Type::Model("foo".into())))).as_deref(),
 			Some(r#"dict[str, Model["foo"]]"#)

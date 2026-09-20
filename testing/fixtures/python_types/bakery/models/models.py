@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from odoo import models, fields
 
 
@@ -200,3 +202,13 @@ class Wine(models.Model):
         #^type list[DictBag([("name", str), ("make", str)])]
         name = what[0].get('name', None)
         #^type str
+
+    def test_defaultdict(self):
+        by_name = defaultdict(list)
+        #^type dict[Value, list]
+        counts = defaultdict(int)
+        #^type dict[Value, int]
+        labels = defaultdict(str)
+        #^type dict[Value, str]
+        records = defaultdict(lambda: self)
+        #^type dict[Value, Model("bakery.wine")]
