@@ -31,9 +31,7 @@ impl ExportedNames {
 		let mut by_name = vec![];
 		let mut modules = vec![];
 		for module in declarations.public_modules() {
-			if !module.contains('.') {
-				modules.push(module.clone());
-			}
+			modules.push(module.clone());
 			by_name.extend(declarations.exposed_by(module).map(|(name, kind)| ExportedName {
 				name,
 				module: module.clone(),
@@ -59,10 +57,16 @@ impl ExportedNames {
 			.binary_search_by(|known| known.as_ref().cmp(module))
 			.is_ok()
 	}
-	pub fn modules_starting_with(&self, prefix: &str) -> &[Arc<str>] {
+	pub fn modules_starting_with(&self, prefix: &str) -> impl Iterator<Item = &Arc<str>> {
 		let start = self.modules.partition_point(|module| module.as_ref() < prefix);
 		let rest = &self.modules[start..];
-		&rest[..rest.partition_point(|module| module.starts_with(prefix))]
+		let matching = &rest[..rest.partition_point(|module| module.starts_with(prefix))];
+		(matching.iter()).filter(move |module| !module[prefix.len()..].contains('.'))
+	}
+	pub fn submodules_of(&self, package: &str, prefix: &str) -> Vec<&str> {
+		(self.modules_starting_with(&format!("{package}.{prefix}")))
+			.map(|module| &module[package.len() + 1..])
+			.collect()
 	}
 	pub fn members_of(&self, module: &str, prefix: &str) -> &[ExportedName] {
 		let start = (self.by_module).partition_point(|entry| (&*entry.module, &*entry.name) < (module, prefix));
@@ -277,19 +281,32 @@ mod tests {
 	}
 
 	#[test]
-	fn lists_the_importable_top_level_modules() {
+	fn lists_the_importable_modules() {
 		let exports = exports();
 		assert!(exports.has_module("typing"));
-		assert!(exports.has_module("collections"));
-		assert!(
-			!exports.has_module("collections.abc"),
-			"only top-level modules are listed"
-		);
+		assert!(exports.has_module("collections.abc"));
 		assert!(!exports.has_module("_collections_abc"));
 		assert!(!exports.has_module("not_a_module"));
-		let typed = exports.modules_starting_with("typ");
-		assert!(typed.iter().any(|module| &**module == "typing"));
+		let typed = exports.modules_starting_with("typ").collect::<Vec<_>>();
+		assert!(typed.iter().any(|module| &***module == "typing"));
 		assert!(typed.iter().all(|module| module.starts_with("typ")));
+	}
+
+	#[test]
+	fn lists_one_dotted_level_at_a_time() {
+		let exports = exports();
+		let starting_with = |prefix| {
+			(exports.modules_starting_with(prefix))
+				.map(|module| &**module)
+				.collect::<Vec<_>>()
+		};
+		assert!(starting_with("os").contains(&"os"));
+		assert!(!starting_with("os").contains(&"os.path"), "a dot must be typed first");
+		assert_eq!(starting_with("os."), ["os.path"]);
+		assert!(starting_with("xml.etree.").contains(&"xml.etree.ElementTree"));
+		assert_eq!(exports.submodules_of("os", ""), ["path"]);
+		assert_eq!(exports.submodules_of("collections", "a"), ["abc"]);
+		assert!(exports.submodules_of("itertools", "").is_empty());
 	}
 
 	#[test]

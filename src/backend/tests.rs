@@ -428,8 +428,16 @@ class Foo(models.Model):
 fn reparses_every_edit_of_an_accepted_completion() {
 	let before = "from odoo import models\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typin\n";
 	let deltas = [
-		content_change(Position { line: 7, character: 15 }, Position { line: 7, character: 20 }, "typing"),
-		content_change(Position { line: 1, character: 0 }, Position { line: 1, character: 0 }, "import typing\n"),
+		content_change(
+			Position { line: 7, character: 15 },
+			Position { line: 7, character: 20 },
+			"typing",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import typing\n",
+		),
 	];
 	let typed = before.find("typin\n").unwrap();
 	let second_line = before.find("\n").unwrap() + 1;
@@ -457,6 +465,35 @@ fn reparses_every_edit_of_an_accepted_completion() {
 			},
 		]
 	);
+}
+
+#[test]
+fn reparses_an_import_extended_in_place() {
+	let before = "from collections import OrderedDict\nfrom odoo import models\n\n\nclass Shelf(models.Model):\n    _name = 'bakery.shelf'\n\n    def stock(self):\n        return OrderedDict(), defaultdi\n";
+	let after = "from collections import OrderedDict, defaultdict\nfrom odoo import models\n\n\nclass Shelf(models.Model):\n    _name = 'bakery.shelf'\n\n    def stock(self):\n        return OrderedDict(), defaultdict()\n";
+	let deltas = [
+		content_change(
+			Position { line: 8, character: 30 },
+			Position { line: 8, character: 39 },
+			"defaultdict()",
+		),
+		content_change(
+			Position { line: 0, character: 35 },
+			Position { line: 0, character: 35 },
+			", defaultdict",
+		),
+	];
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let mut ast = parser.parse(before, None).unwrap();
+	for edit in input_edits(Rope::from_str(before), &deltas).unwrap() {
+		ast.edit(&edit);
+	}
+
+	let reparsed = parser.parse(after, Some(&ast)).unwrap();
+	let fresh = parser.parse(after, None).unwrap();
+	assert_eq!(reparsed.root_node().to_sexp(), fresh.root_node().to_sexp());
 }
 
 fn content_change(start: Position, end: Position, text: &str) -> TextDocumentContentChangeEvent {
