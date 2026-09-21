@@ -1380,12 +1380,16 @@ impl Index {
 				}
 			}
 			Type::PythonMethod(receiver, method) => {
-				let Type::Class(class) = _TR!(receiver) else {
-					return None;
-				};
-				let arguments = self.argument_types(call, scope, contents);
-				let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
-				Some(_T!(returns))
+				let (class, access) = _TR!(receiver).accessed_class()?;
+				match access {
+					Access::OnInstance => {
+						let arguments = self.argument_types(call, scope, contents);
+						let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
+						Some(_T!(returns))
+					}
+					// TODO: evaluate an unbound call by matching its first argument against the receiver
+					Access::OnClass => None,
+				}
 			}
 			Type::ClassObject(class) => {
 				let arguments = self.argument_types(call, scope, contents);
@@ -1476,10 +1480,9 @@ impl Index {
 		.map(|it| _T!(it))
 	}
 	fn ambient_class(&self, name: &str) -> Option<TypeId> {
-		let qualified_name = format!("builtins.{name}");
 		let stubs = self.stubs.get()?;
-		matches!(stub_types::declaration_of(stubs, &qualified_name)?, Declaration::Class(_))
-			.then(|| _T!(Type::ClassObject(ReifiedClass::of(&qualified_name))))
+		(stubs.declares_class("builtins", name))
+			.then(|| _T!(Type::ClassObject(ReifiedClass::of(&format!("builtins.{name}")))))
 	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
@@ -2236,6 +2239,11 @@ class Foo(models.Model):
 			type_at("def f():\n\tstr()\n", "str()").as_deref(),
 			Some("str"),
 			"calling the class builds an instance"
+		);
+		assert_eq!(
+			type_at("def f():\n\tstr.split\n", "str.split").as_deref(),
+			Some("type[str].split"),
+			"a method read off the class"
 		);
 	}
 

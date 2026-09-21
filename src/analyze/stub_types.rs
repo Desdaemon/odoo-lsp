@@ -131,7 +131,7 @@ impl Access {
 	fn parameters(self) -> fn(&Function) -> &[Parameter] {
 		match self {
 			Access::OnInstance => bound_parameters,
-			Access::OnClass => |function: &Function| &function.parameters,
+			Access::OnClass => class_parameters,
 		}
 	}
 }
@@ -554,6 +554,11 @@ fn refuses_every_argument(function: &Function) -> bool {
 		return false;
 	};
 	matches!(returns.rsplit('.').next().unwrap_or(returns), "Never" | "NoReturn")
+}
+
+fn class_parameters(function: &Function) -> &[Parameter] {
+	let receiver = function.decorators.iter().any(|decorator| &**decorator == "classmethod");
+	function.parameters.get(receiver as usize..).unwrap_or_default()
 }
 
 fn bound_parameters(function: &Function) -> &[Parameter] {
@@ -993,6 +998,12 @@ mod tests {
 
 		assert!(label(Access::OnClass).starts_with("split(self: "), "{}", label(Access::OnClass));
 		assert!(!label(Access::OnInstance).contains("self"), "{}", label(Access::OnInstance));
+
+		let from_keys = method_signatures(stubs, &reified(class::DICT, &[]), "fromkeys", Access::OnClass)
+			.unwrap()
+			.remove(0)
+			.label;
+		assert!(!from_keys.starts_with("fromkeys(cls"), "a classmethod binds its own receiver: {from_keys}");
 	}
 
 	#[test]

@@ -323,6 +323,13 @@ impl Stubs {
 			}
 		}
 	}
+	pub fn declares_class(&self, module: &str, name: &str) -> bool {
+		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
+			return false;
+		};
+		self.module(&module)
+			.is_some_and(|stub| matches!(stub.symbols.get(&name), Some(Symbol::Class(_))))
+	}
 	pub fn declares_type_var(&self, module: &str, name: &str) -> bool {
 		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
 			return false;

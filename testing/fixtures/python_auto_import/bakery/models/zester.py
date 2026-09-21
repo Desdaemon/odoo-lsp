@@ -7,3 +7,6 @@ class Zester(models.Model):
     def zest(self):
         peel = 'lemon'
         return peel.spl
+
+    def twist(self):
+        return self.env['bakery.zester'].ze

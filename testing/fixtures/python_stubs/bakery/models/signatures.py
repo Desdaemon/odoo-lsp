@@ -12,3 +12,9 @@ class Loaf(models.Model):
 
     def slice(self):
         return clock.date()
+
+    def zest(self):
+        return str.split()
+
+    def peel(self):
+        return str()
