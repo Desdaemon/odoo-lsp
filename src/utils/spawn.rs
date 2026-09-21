@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::Map;
+use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 use tower::Service;
 use tower_lsp_server::jsonrpc::{Request, Response};
@@ -27,7 +28,29 @@ type HandlerResult<E> = Result<Option<Response>, E>;
 /// The inner service's future must be `Send + 'static` (it is — the `tower-lsp`
 /// router hands out `BoxFuture<'static, _>` built from an `Arc<Backend>`), which
 /// is exactly what `tokio::spawn` requires.
-pub struct Spawn<S>(pub S);
+///
+/// Document synchronization is chained rather than spawned freely: a delta applied out of
+/// turn lands at a position the client computed against text it no longer describes.
+pub struct Spawn<S> {
+	inner: S,
+	preceding_sync: Option<oneshot::Receiver<()>>,
+}
+
+impl<S> Spawn<S> {
+	pub fn new(inner: S) -> Self {
+		Self {
+			inner,
+			preceding_sync: None,
+		}
+	}
+}
+
+fn synchronizes_a_document(method: &str) -> bool {
+	matches!(
+		method,
+		"textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave"
+	)
+}
 
 impl<S> Service<Request> for Spawn<S>
 where
@@ -44,11 +67,29 @@ where
 
 	#[inline]
 	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.0.poll_ready(cx)
+		self.inner.poll_ready(cx)
 	}
 
 	fn call(&mut self, req: Request) -> Self::Future {
-		tokio::spawn(self.0.call(req)).map(|res| {
+		let (preceding, handled) = match synchronizes_a_document(req.method()) {
+			true => {
+				let (handled, next) = oneshot::channel();
+				(self.preceding_sync.replace(next), Some(handled))
+			}
+			false => (None, None),
+		};
+		let call = self.inner.call(req);
+		let handler = async move {
+			if let Some(preceding) = preceding {
+				_ = preceding.await;
+			}
+			let response = call.await;
+			if let Some(handled) = handled {
+				_ = handled.send(());
+			}
+			response
+		};
+		tokio::spawn(handler).map(|res| {
 			res.unwrap_or_else(|join_err| {
 				error!("handler task failed to join: {join_err}");
 				Ok(None)

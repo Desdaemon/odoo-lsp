@@ -149,6 +149,19 @@ impl Document {
 			setup: Default::default(),
 		}
 	}
+	pub fn apply(&mut self, changes: &[TextDocumentContentChangeEvent]) {
+		for change in changes {
+			let Some(range) = change.range else {
+				self.rope = Rope::from_str(&change.text);
+				continue;
+			};
+			let range: CharRange = rope_conv(range, self.rope.slice(..));
+			self.rope.remove(range.erase());
+			if !change.text.is_empty() {
+				self.rope.insert(range.start.0, &change.text);
+			}
+		}
+	}
 }
 
 /// `fs path -> `[`Document`]. A newtype over [`DashMap`] so shard access can offer the
@@ -284,41 +297,30 @@ impl Backend {
 		let root;
 		let eager_diagnostics;
 		{
-			let blocker;
-			{
-				let mut document = self
-					.documents
-					.try_get_mut(params.uri.path().as_str())
-					.expect(format_loc!("deadlock"))
-					.expect(format_loc!("(on_change) did not build document"));
-				blocker = document.setup.clone();
-				match &params.text {
-					Text::Full(full) => {
-						document.rope = ropey::Rope::from_str(full);
-						document.damage_zone = None;
-					}
-					Text::Delta(_) => {
-						// Rope updates are handled by did_change
-					}
+			let mut document = self
+				.documents
+				.try_get_mut(params.uri.path().as_str())
+				.expect(format_loc!("deadlock"))
+				.expect(format_loc!("(on_change) did not build document"));
+			match &params.text {
+				Text::Full(full) => {
+					document.rope = ropey::Rope::from_str(full);
+					document.damage_zone = None;
 				}
-				rope = document.rope.clone();
-				path = params.uri.to_file_path().unwrap();
-				let root_path = ok!(self.index.find_root_of(&path), "file not under any root");
-				root = _P(root_path);
-				eager_diagnostics = self.eager_diagnostics(params.open, &rope);
+				Text::Delta(_) => {
+					// Rope updates are handled by did_change
+				}
 			}
+			rope = document.rope.clone();
+			path = params.uri.to_file_path().unwrap();
+			let root_path = ok!(self.index.find_root_of(&path), "file not under any root");
+			root = _P(root_path);
+			eager_diagnostics = self.eager_diagnostics(params.open, &rope);
+		}
 
-			let _blocker = if params.open {
-				// Hold the blocker while loading modules. `block_wait` acquires atomically,
-				// serialising concurrent `on_change`s for the same document instead of
-				// panicking in `block` when the per-document lock is already held.
-				let b = blocker.acquire(loc!()).await;
-				self.index.load_modules_for_document(/*blocker.clone(),*/ &path).await;
-				b
-			} else {
-				blocker.acquire(loc!()).await
-			};
-		};
+		if params.open {
+			self.index.load_modules_for_document(&path).await;
+		}
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {

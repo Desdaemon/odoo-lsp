@@ -135,7 +135,7 @@ fn main() {
 
 		let service = tower::ServiceBuilder::new()
 			.layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(30)))
-			.layer_fn(Spawn)
+			.layer_fn(Spawn::new)
 			.layer_fn(CatchPanic)
 			.service(service);
 		Server::new(stdin, stdout, socket)

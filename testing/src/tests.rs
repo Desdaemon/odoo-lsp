@@ -1704,3 +1704,117 @@ async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
 }
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn hovers_a_member_after_accepting_its_completion() {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_stubs");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join("session.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let typed = "        json.dumps";
+	let line = 7;
+	for (step, letter) in typed.char_indices() {
+		_ = server.did_change(DidChangeTextDocumentParams {
+			text_document: VersionedTextDocumentIdentifier {
+				uri: uri.clone(),
+				version: step as i32 + 2,
+			},
+			content_changes: vec![TextDocumentContentChangeEvent {
+				range: Some(async_lsp::lsp_types::Range {
+					start: Position { line, character: step as u32 },
+					end: Position { line, character: step as u32 },
+				}),
+				range_length: None,
+				text: letter.to_string(),
+			}],
+		});
+	}
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position {
+					line,
+					character: typed.len() as u32,
+				},
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let accepted = items.first().expect("nothing was offered");
+	assert_eq!(accepted.label, "dumps");
+
+	let Some(CompletionTextEdit::Edit(member)) = accepted.text_edit.clone() else {
+		panic!("the member is completed without an edit")
+	};
+	let added_import = (accepted.additional_text_edits.clone())
+		.expect("the member is completed without its import");
+
+	for (version, edits) in [(100, vec![member]), (101, added_import)] {
+		_ = server.did_change(DidChangeTextDocumentParams {
+			text_document: VersionedTextDocumentIdentifier {
+				uri: uri.clone(),
+				version,
+			},
+			content_changes: (edits.into_iter())
+				.map(|edit| TextDocumentContentChangeEvent {
+					range: Some(edit.range),
+					range_length: None,
+					text: edit.new_text.replace("$0", ""),
+				})
+				.collect(),
+		});
+	}
+
+	let hover = server
+		.hover(HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position {
+					line: line + 1,
+					character: 15,
+				},
+			},
+			work_done_progress_params: Default::default(),
+		})
+		.await
+		.expect("hover request failed");
+	let hover = hover.expect("the accepted member does not hover");
+	assert!(
+		fenced_declaration(&hover).starts_with("(function) def dumps("),
+		"got {}",
+		fenced_declaration(&hover)
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}

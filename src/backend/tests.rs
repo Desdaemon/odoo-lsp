@@ -526,3 +526,36 @@ fn content_change(start: Position, end: Position, text: &str) -> TextDocumentCon
 		text: text.to_string(),
 	}
 }
+
+#[test]
+fn applies_each_change_against_the_text_before_it() {
+	let before = "from odoo import models\n\n\nclass IrHttp(models.AbstractModel):\n    _inherit = 'ir.http'\n\n    def session_info(self):\n        json.\n        result = super().session_info()\n";
+	let after = "from odoo import models\nimport json\n\n\nclass IrHttp(models.AbstractModel):\n    _inherit = 'ir.http'\n\n    def session_info(self):\n        json.dumps()\n        result = super().session_info()\n";
+	let changes = [
+		content_change(
+			Position { line: 7, character: 13 },
+			Position { line: 7, character: 13 },
+			"dumps()",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import json\n",
+		),
+	];
+
+	let mut document = Document::new(Rope::from_str(before));
+	document.apply(&changes);
+	assert_eq!(document.rope.to_string(), after);
+}
+
+#[test]
+fn applies_a_change_without_a_range_as_the_whole_text() {
+	let mut document = Document::new(Rope::from_str("stale"));
+	document.apply(&[TextDocumentContentChangeEvent {
+		range: None,
+		range_length: Some(5),
+		text: "fresh".to_string(),
+	}]);
+	assert_eq!(document.rope.to_string(), "fresh");
+}

@@ -189,12 +189,8 @@ impl LanguageServer for Backend {
 	}
 	#[instrument(skip_all, ret, fields(uri=params.text_document.uri.as_str()))]
 	async fn did_open(&self, params: DidOpenTextDocumentParams) {
-		// NB: fixes a race condition where completions are requested even before
-		// did_open had a chance to put in a blocker for the document, leading to
-		// flaky tests and the first completion request yielding nothing (super minor issue).
-		// `block_wait` acquires atomically — a plain `wait().await` + `block()` races
-		// with other concurrent `did_open`s and panics in `block`, killing the service.
-		let _blocker = self.root_setup.acquire(loc!()).await;
+		// Held until this document has a blocker of its own, so no request reads it as ready.
+		let root_gate = self.root_setup.acquire(loc!()).await;
 
 		let file_path = params.text_document.uri.to_file_path().unwrap();
 		let file_path_str = file_path.to_str().unwrap();
@@ -230,11 +226,13 @@ impl LanguageServer for Backend {
 			);
 		}
 
-		let rope = Rope::from_str(&params.text_document.text);
-		self.documents.insert(
-			params.text_document.uri.path().as_str().to_string(),
-			Document::new(rope.clone()),
-		);
+		let document = Document::new(Rope::from_str(&params.text_document.text));
+		let document_setup = document.setup.clone();
+		self.documents
+			.insert(params.text_document.uri.path().as_str().to_string(), document);
+
+		let _document_blocker = document_setup.acquire(loc!()).await;
+		drop(root_gate);
 
 		self.index.add_root_for_file(&file_path).await;
 
@@ -285,23 +283,7 @@ impl LanguageServer for Backend {
 				.expect(format_loc!("deadlock"))
 				.expect("Did not build a document");
 			old_rope = document.rope.clone();
-			// Update the rope
-			// TODO: Refactor into method
-			// Per the spec (https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_didChange),
-			// deltas are applied SEQUENTIALLY so we don't have to do any extra processing.
-			for change in &params.content_changes {
-				if change.range.is_none() && change.range_length.is_none() {
-					document.rope = ropey::Rope::from_str(&change.text);
-				} else {
-					let range = change.range.expect("LSP change event must have a range");
-					let range: CharRange = rope_conv(range, document.rope.slice(..));
-					let rope = &mut document.rope;
-					rope.remove(range.erase());
-					if !change.text.is_empty() {
-						rope.insert(range.start.0, &change.text);
-					}
-				}
-			}
+			document.apply(&params.content_changes);
 		}
 		_ = self
 			.on_change(backend::TextDocumentItem {
@@ -503,6 +485,8 @@ impl LanguageServer for Backend {
 	#[instrument(skip_all, fields(uri = params.text_document_position_params.text_document.uri.as_str()))]
 	async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
 		self.root_setup.wait(loc!()).await;
+		let path = params.text_document_position_params.text_document.uri.path().as_str();
+		await_did_open_document!(self, path);
 		match self.python_signature_help(params) {
 			Ok(ret) => Ok(ret),
 			Err(err) => {
@@ -517,16 +501,9 @@ impl LanguageServer for Backend {
 
 		let uri = &params.text_document_position_params.text_document.uri;
 		let path = uri.path().as_str();
-		if let Some(document) = self.documents.get_blocking(path, loc!()).await
-			&& document.setup.should_wait()
-		{
-			return Ok(Some(Hover {
-				contents: HoverContents::Scalar(MarkedString::String("Loading...".to_string())),
-				range: None,
-			}));
-		}
+		await_did_open_document!(self, path);
 
-		let document = some!(self.documents.get(uri.path().as_str()));
+		let document = some!(self.documents.get(path));
 		let (_, ext) = some!(uri.path().as_str().rsplit_once('.'));
 		let rope = document.rope.slice(..);
 		let hover = match ext {
