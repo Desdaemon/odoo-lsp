@@ -845,16 +845,34 @@ impl<K: core::hash::Hash + Eq + Clone, V> ContendedMap<K, V> for dashmap::DashMa
 		K: core::borrow::Borrow<Q>,
 		Q: core::hash::Hash + Eq + ?Sized,
 	{
-		let deadline = std::time::Instant::now() + CONTENTION_TIMEOUT;
-		loop {
-			match self.try_get_mut(key) {
-				dashmap::try_result::TryResult::Present(entry) => return Some(entry),
-				dashmap::try_result::TryResult::Absent => return None,
-				dashmap::try_result::TryResult::Locked if std::time::Instant::now() < deadline => {
-					std::thread::yield_now()
-				}
-				dashmap::try_result::TryResult::Locked => panic!("{ctx} deadlock"),
+		match self.try_get_mut(key) {
+			dashmap::try_result::TryResult::Present(entry) => return Some(entry),
+			dashmap::try_result::TryResult::Absent => return None,
+			dashmap::try_result::TryResult::Locked => {}
+		}
+		// The holder may be a task queued on this very worker, so hand the core back before waiting.
+		tokio::task::block_in_place(|| wait_out_shard(self, key, ctx))
+	}
+}
+
+fn wait_out_shard<'map, K, V, Q>(
+	map: &'map dashmap::DashMap<K, V>,
+	key: &Q,
+	ctx: &str,
+) -> Option<dashmap::mapref::one::RefMut<'map, K, V>>
+where
+	K: core::hash::Hash + Eq + Clone + core::borrow::Borrow<Q>,
+	Q: core::hash::Hash + Eq + ?Sized,
+{
+	let deadline = std::time::Instant::now() + CONTENTION_TIMEOUT;
+	loop {
+		match map.try_get_mut(key) {
+			dashmap::try_result::TryResult::Present(entry) => return Some(entry),
+			dashmap::try_result::TryResult::Absent => return None,
+			dashmap::try_result::TryResult::Locked if std::time::Instant::now() < deadline => {
+				std::thread::yield_now()
 			}
+			dashmap::try_result::TryResult::Locked => panic!("{ctx} deadlock"),
 		}
 	}
 }
@@ -865,6 +883,75 @@ mod tests {
 
 	use super::{WSL, to_display_path};
 	use pretty_assertions::assert_eq;
+
+	#[test]
+	fn waits_out_a_shard_held_past_the_yields() {
+		use super::ContendedMap;
+		use dashmap::DashMap;
+		use std::sync::Arc;
+
+		let map: Arc<DashMap<u8, u8>> = Arc::new(DashMap::new());
+		map.insert(1, 10);
+
+		let held = map.clone();
+		let holder = std::thread::spawn(move || {
+			let mut entry = held.get_mut(&1).unwrap();
+			std::thread::sleep(std::time::Duration::from_millis(200));
+			*entry = 20;
+		});
+		std::thread::sleep(std::time::Duration::from_millis(20));
+
+		let waited = std::time::Instant::now();
+		assert_eq!(*map.get_mut_blocking(&1, "test").unwrap(), 20, "read before the writer let go");
+		assert!(waited.elapsed() >= std::time::Duration::from_millis(100), "returned without waiting");
+		holder.join().unwrap();
+
+		assert!(map.get_mut_blocking(&2, "test").is_none(), "an absent key is not contention");
+	}
+
+	#[test]
+	fn hands_the_worker_back_while_waiting() {
+		use super::ContendedMap;
+		use dashmap::DashMap;
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::time::Duration;
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.build()
+			.unwrap();
+		let map: Arc<DashMap<u8, u8>> = Arc::new(DashMap::new());
+		map.insert(1, 10);
+		let progressed = Arc::new(AtomicBool::new(false));
+
+		runtime.block_on(async {
+			let held = map.clone();
+			let holder = std::thread::spawn(move || {
+				let mut entry = held.get_mut(&1).unwrap();
+				std::thread::sleep(Duration::from_millis(300));
+				*entry = 20;
+			});
+			std::thread::sleep(Duration::from_millis(30));
+
+			let contended = map.clone();
+			let waiter = tokio::spawn(async move {
+				let value = *contended.get_mut_blocking(&1, "test").unwrap();
+				value
+			});
+			let flag = progressed.clone();
+			let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+
+			std::thread::sleep(Duration::from_millis(120));
+			assert!(
+				progressed.load(Ordering::SeqCst),
+				"the only worker was still blocked on the shard"
+			);
+			assert_eq!(waiter.await.unwrap(), 20);
+			other.await.unwrap();
+			holder.join().unwrap();
+		});
+	}
 
 	#[test]
 	fn position_to_byte_clamps_past_eof() {
