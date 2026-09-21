@@ -1721,7 +1721,7 @@ impl Index {
 
 		if let Some(type_) = type_ {
 			let tid = _T!(type_);
-			method.eval_cache.insert(cache_key, tid);
+			method.eval_cache.insert(cache_key.into_boxed_slice(), tid);
 			Some(tid)
 		} else {
 			None

@@ -24,7 +24,8 @@ impl Backend {
 		rope: RopeSlice<'_>,
 		limit: usize,
 	) -> Option<CompletionResponse> {
-		let exports = self.index.stubs.get()?.exported_names()?;
+		let stubs = self.index.stubs.get()?;
+		let exports = stubs.exported_names()?;
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let mut items = MaxVec::new(limit);
 		match site {
@@ -38,7 +39,7 @@ impl Backend {
 					(submodules.iter()).map(|name| imported_item(name.to_string(), CompletionItemKind::MODULE, range)),
 				);
 				items.extend(
-					(exports.members_of(module, needle).iter())
+					(stubs.members_of_module(module, needle).into_iter())
 						.filter(|export| !submodules.contains(&&*export.name))
 						.map(|export| imported_item(export.name.to_string(), item_kind(export.kind), range)),
 				);
@@ -56,7 +57,8 @@ impl Backend {
 		limit: usize,
 	) -> Option<CompletionResponse> {
 		let ParsedSource { file, contents, rope } = source;
-		let exports = self.index.stubs.get()?.exported_names()?;
+		let stubs = self.index.stubs.get()?;
+		let exports = stubs.exported_names()?;
 		let bound = SourceNames::of(contents);
 		let prologue = import_prologue(file);
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
@@ -69,7 +71,7 @@ impl Backend {
 		let submodules = exports.submodules_of(module, needle);
 		items.extend((submodules.iter()).map(|name| submodule_item(module, name, range, &prologue, rope, &bound)));
 		items.extend(
-			(exports.members_of(module, needle).iter())
+			(stubs.members_of_module(module, needle).iter())
 				.filter(|export| !submodules.contains(&&*export.name))
 				.map(|export| export_item(export, range, detail.clone(), import.clone())),
 		);

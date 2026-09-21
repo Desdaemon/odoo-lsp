@@ -27,6 +27,7 @@ pub struct ExportedNames {
 	by_name: Box<[ExportedName]>,
 	by_module: Box<[ExportedName]>,
 	modules: Box<[Arc<str>]>,
+	indexed: Box<[Arc<str>]>,
 }
 
 impl ExportedNames {
@@ -40,12 +41,14 @@ impl ExportedNames {
 		let installed = site_modules(installed, workspaces, excluded);
 		let declarations = Declarations::read(version, platform, &installed);
 		let mut ranked = vec![];
+		let mut indexed = vec![];
 		let mut modules = (installed.iter())
 			.map(|found| found.dotted_path.clone())
 			.filter(|module| is_importable(module))
 			.collect::<Vec<_>>();
 		for module in declarations.public_modules() {
 			modules.push(module.clone());
+			indexed.push(module.clone());
 			let provenance = declarations.modules[module].provenance;
 			ranked.extend(declarations.exposed_by(module).map(|(name, kind)| {
 				(
@@ -72,14 +75,21 @@ impl ExportedNames {
 		});
 		modules.sort_unstable();
 		modules.dedup();
+		indexed.sort_unstable();
 		Self {
 			by_name: by_name.into_boxed_slice(),
 			by_module: by_module.into_boxed_slice(),
 			modules: modules.into_boxed_slice(),
+			indexed: indexed.into_boxed_slice(),
 		}
 	}
 	pub fn module_count(&self) -> usize {
 		self.modules.len()
+	}
+	pub fn is_indexed(&self, module: &str) -> bool {
+		(self.indexed)
+			.binary_search_by(|known| known.as_ref().cmp(module))
+			.is_ok()
 	}
 	pub fn has_module(&self, module: &str) -> bool {
 		self.modules
@@ -112,13 +122,13 @@ impl ExportedNames {
 type Exposed = Arc<HashMap<Arc<str>, ExportKind>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Provenance {
+pub enum Provenance {
 	Typeshed,
 	SiteStub,
 	SiteRuntime,
 }
 
-struct Declaration {
+pub struct Declaration {
 	names: HashMap<Arc<str>, ExportKind>,
 	reexports: Vec<(Arc<str>, Arc<str>)>,
 	star_imports: Vec<Arc<str>>,
@@ -126,10 +136,10 @@ struct Declaration {
 	provenance: Provenance,
 }
 
+type Declare<'a> = Box<dyn Fn(&str) -> Option<Declaration> + 'a>;
+
 struct Declarations<'a> {
-	version: Version,
-	platform: &'a str,
-	unread: HashMap<&'a str, &'a SiteModule>,
+	declare: Declare<'a>,
 	modules: HashMap<Arc<str>, Declaration>,
 	indexed: Vec<Arc<str>>,
 	exposed: HashMap<Arc<str>, Exposed>,
@@ -142,13 +152,18 @@ impl<'a> Declarations<'a> {
 			.collect::<HashMap<_, _>>();
 		modules.extend(read_typeshed(version, platform));
 		let indexed = modules.keys().cloned().collect::<Vec<_>>();
+		let unread = (installed.iter())
+			.filter(|found| !found.exports_indexed)
+			.map(|found| (&*found.dotted_path, found))
+			.collect::<HashMap<_, _>>();
 		let mut this = Declarations {
-			version,
-			platform,
-			unread: (installed.iter())
-				.filter(|found| !found.exports_indexed)
-				.map(|found| (&*found.dotted_path, found))
-				.collect(),
+			declare: Box::new(move |module| {
+				let found = unread.get(module)?;
+				let source = std::fs::read_to_string(&found.file).ok()?;
+				let package = package_of(module, found.package);
+				let parsed = parse(&source, package, version, platform)?;
+				Some(declaration_of(&parsed, package, Provenance::of_file(&found.file)))
+			}),
 			modules,
 			indexed,
 			exposed: HashMap::new(),
@@ -158,21 +173,22 @@ impl<'a> Declarations<'a> {
 		}
 		this
 	}
+	fn over(declare: Declare<'a>) -> Declarations<'a> {
+		Declarations {
+			declare,
+			modules: HashMap::new(),
+			indexed: vec![],
+			exposed: HashMap::new(),
+		}
+	}
 	fn public_modules(&self) -> impl Iterator<Item = &Arc<str>> {
 		(self.indexed.iter()).filter(|module| is_importable(module))
 	}
 	fn pull_in(&mut self, module: &Arc<str>) -> bool {
-		let Some(found) = self.unread.remove(&**module) else {
+		let Some(declaration) = (self.declare)(module) else {
 			return false;
 		};
-		let Ok(source) = std::fs::read_to_string(&found.file) else {
-			return false;
-		};
-		let package = package_of(module, found.package);
-		let Some(parsed) = parse(&source, package, self.version, self.platform) else {
-			return false;
-		};
-		(self.modules).insert(module.clone(), declaration_of(parsed, package, provenance_of(found)));
+		self.modules.insert(module.clone(), declaration);
 		true
 	}
 	fn exposed_by(&self, module: &Arc<str>) -> impl Iterator<Item = (Arc<str>, ExportKind)> {
@@ -222,6 +238,27 @@ impl<'a> Declarations<'a> {
 	}
 }
 
+pub type ReadModule<'a> = dyn Fn(&str) -> Option<(Arc<StubModule>, Provenance, bool)> + 'a;
+
+pub fn exposed_names(module: &str, read: &ReadModule) -> Vec<ExportedName> {
+	let declare = |dotted_path: &str| {
+		let (parsed, provenance, package) = read(dotted_path)?;
+		Some(declaration_of(&parsed, package_of(dotted_path, package), provenance))
+	};
+	let mut declarations = Declarations::over(Box::new(declare));
+	let module: Arc<str> = module.into();
+	let exposed = declarations.resolve(&module, &mut HashSet::new());
+	let mut names = (exposed.iter())
+		.map(|(name, &kind)| ExportedName {
+			name: name.clone(),
+			module: module.clone(),
+			kind,
+		})
+		.collect::<Vec<_>>();
+	names.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+	names
+}
+
 fn read_typeshed(version: Version, platform: &str) -> Vec<(Arc<str>, Declaration)> {
 	let available = (typeshed().modules())
 		.filter(|module| typeshed().available(module, version))
@@ -231,7 +268,7 @@ fn read_typeshed(version: Version, platform: &str) -> Vec<(Arc<str>, Declaration
 			let source = typeshed().source(module)?;
 			let package = package_of(module, typeshed().is_package(module));
 			let parsed = parse(source, package, version, platform)?;
-			Some((module.into(), declaration_of(parsed, package, Provenance::Typeshed)))
+			Some((module.into(), declaration_of(&parsed, package, Provenance::Typeshed)))
 		})
 		.collect()
 }
@@ -243,16 +280,18 @@ fn read_site(version: Version, platform: &str, installed: &[SiteModule]) -> Vec<
 			let source = std::fs::read_to_string(&found.file).ok()?;
 			let package = package_of(&found.dotted_path, found.package);
 			let parsed = parse(&source, package, version, platform)?;
-			let declaration = declaration_of(parsed, package, provenance_of(found));
+			let declaration = declaration_of(&parsed, package, Provenance::of_file(&found.file));
 			Some((found.dotted_path.clone(), declaration))
 		})
 		.collect()
 }
 
-fn provenance_of(found: &SiteModule) -> Provenance {
-	match found.file.extension().is_some_and(|extension| extension == "pyi") {
-		true => Provenance::SiteStub,
-		false => Provenance::SiteRuntime,
+impl Provenance {
+	pub fn of_file(path: &std::path::Path) -> Self {
+		match path.extension().is_some_and(|extension| extension == "pyi") {
+			true => Provenance::SiteStub,
+			false => Provenance::SiteRuntime,
+		}
 	}
 }
 
@@ -267,22 +306,24 @@ fn parse(source: &str, package: Option<&str>, version: Version, platform: &str) 
 	)
 }
 
-fn declaration_of(parsed: StubModule, package: Option<&str>, provenance: Provenance) -> Declaration {
-	let names = (parsed.symbols.into_iter())
+fn declaration_of(parsed: &StubModule, package: Option<&str>, provenance: Provenance) -> Declaration {
+	let names = (parsed.symbols.iter())
 		.filter(|(name, _)| is_public(name))
-		.filter_map(|(name, symbol)| Some((name, kind_of(&symbol)?)))
+		.filter_map(|(name, symbol)| Some((name.clone(), kind_of(symbol)?)))
 		.collect();
-	let reexports = (parsed.imports.into_iter())
+	let reexports = (parsed.imports.iter())
 		.filter_map(|import| {
-			let name = bound_name(&import)?;
-			(is_public(&name) && is_reexport(&import, &name, package, provenance)).then_some((name, import.module))
+			let name = bound_name(import)?;
+			(is_public(&name) && is_reexport(import, &name, package, provenance)).then(|| (name, import.module.clone()))
 		})
 		.collect();
 	Declaration {
 		names,
 		reexports,
-		star_imports: parsed.star_imports,
-		all: (provenance == Provenance::SiteRuntime).then_some(parsed.all).flatten(),
+		star_imports: parsed.star_imports.clone(),
+		all: (provenance == Provenance::SiteRuntime)
+			.then(|| parsed.all.clone())
+			.flatten(),
 		provenance,
 	}
 }
@@ -401,10 +442,13 @@ mod tests {
 	fn lists_an_installed_submodule_without_indexing_its_names() {
 		let exports = installed();
 		assert!(exports.has_module("fizz.api"));
+		assert!(!exports.is_indexed("fizz.api"));
+		assert!(exports.is_indexed("fizz"));
 		assert_eq!(exports.submodules_of("fizz", ""), ["api", "deep"]);
 		assert!(members(&exports, "fizz.api").is_empty());
 
 		let workspace = ExportedNames::of((3, 12), "linux", &[], &[fixture()], &[]);
+		assert!(workspace.is_indexed("fizz.api"));
 		assert_eq!(members(&workspace, "fizz.api"), ["brew"]);
 	}
 

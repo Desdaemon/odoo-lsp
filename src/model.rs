@@ -13,7 +13,6 @@ use dashmap::DashMap;
 use dashmap::mapref::one::RefMut;
 use dashmap::try_result::TryResult;
 use derive_more::{Deref, DerefMut};
-use mini_moka::sync::Cache;
 use qp_trie::Trie;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use smart_default::SmartDefault;
@@ -113,8 +112,28 @@ pub struct Method {
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
 	pub pending_eval: AtomicBool,
-	#[default(_code = "Cache::new(8)")]
-	pub eval_cache: Cache<Vec<TypeId>, TypeId>,
+	pub eval_cache: EvalCache,
+}
+
+const EVALUATIONS_KEPT: usize = 8;
+
+#[derive(Debug, Default)]
+pub struct EvalCache(RwLock<Vec<(Box<[TypeId]>, TypeId)>>);
+
+impl EvalCache {
+	pub fn get(&self, arguments: &[TypeId]) -> Option<TypeId> {
+		let evaluated = self.0.read().unwrap();
+		(evaluated.iter())
+			.find(|(key, _)| &**key == arguments)
+			.map(|(_, returns)| *returns)
+	}
+	pub fn insert(&self, arguments: Box<[TypeId]>, returns: TypeId) {
+		let mut evaluated = self.0.write().unwrap();
+		if evaluated.len() >= EVALUATIONS_KEPT {
+			evaluated.remove(0);
+		}
+		evaluated.push((arguments, returns));
+	}
 }
 
 impl Clone for Method {
@@ -124,7 +143,7 @@ impl Clone for Method {
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
 			pending_eval: AtomicBool::new(false),
-			eval_cache: Cache::new(8),
+			eval_cache: EvalCache::default(),
 		}
 	}
 }

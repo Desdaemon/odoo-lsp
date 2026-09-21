@@ -1,19 +1,31 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 
-use crate::exports::ExportedNames;
+use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names};
 use crate::stub::{Class, Symbol, TypeExpr};
 use crate::{Guards, Interpreter, StubModule, module_file, typeshed};
+
+const RETAINED_MODULES: usize = 256;
 
 pub struct Stubs {
 	interpreter: Interpreter,
 	sources: RwLock<Vec<PathBuf>>,
-	modules: DashMap<Box<str>, Option<Arc<StubModule>>>,
+	modules: DashMap<Box<str>, ReadModule>,
+	resolved: DashMap<Box<str>, Arc<[ExportedName]>>,
+	retained: Mutex<VecDeque<Box<str>>>,
+	unresolved: DashSet<Box<str>>,
 	members: DashMap<Box<str>, Option<Box<[Ancestor]>>>,
 	exported_names: RwLock<Option<Arc<ExportedNames>>>,
+}
+
+#[derive(Clone)]
+struct ReadModule {
+	parsed: Arc<StubModule>,
+	provenance: Provenance,
+	package: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +62,9 @@ impl Stubs {
 			interpreter,
 			sources: RwLock::default(),
 			modules: DashMap::new(),
+			resolved: DashMap::new(),
+			retained: Mutex::default(),
+			unresolved: DashSet::new(),
 			members: DashMap::new(),
 			exported_names: RwLock::default(),
 		}
@@ -61,7 +76,8 @@ impl Stubs {
 		}
 		sources.push(directory.to_path_buf());
 		drop(sources);
-		self.modules.retain(|_, parsed| parsed.is_some());
+		self.unresolved.clear();
+		self.resolved.clear();
 		self.members.retain(|_, found| found.is_some());
 	}
 	pub fn interpreter(&self) -> &Interpreter {
@@ -95,32 +111,86 @@ impl Stubs {
 		indexed
 	}
 	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
-		if let Some(cached) = self.modules.get(dotted_path) {
+		Some(self.read_from_source(dotted_path)?.parsed)
+	}
+	pub fn members_of_module(&self, dotted_path: &str, prefix: &str) -> Vec<ExportedName> {
+		if let Some(exports) = self.exported_names()
+			&& exports.is_indexed(dotted_path)
+		{
+			return exports.members_of(dotted_path, prefix).to_vec();
+		}
+		if !names_a_module(dotted_path) {
+			return vec![];
+		}
+		let resolved = self.resolved_members(dotted_path);
+		let start = resolved.partition_point(|entry| entry.name.as_ref() < prefix);
+		let rest = &resolved[start..];
+		rest[..rest.partition_point(|entry| entry.name.starts_with(prefix))].to_vec()
+	}
+	fn resolved_members(&self, dotted_path: &str) -> Arc<[ExportedName]> {
+		if let Some(cached) = self.resolved.get(dotted_path) {
 			return cached.clone();
 		}
-		let parsed = self.read_module(dotted_path).map(Arc::new);
-		self.modules.insert(dotted_path.into(), parsed.clone());
-		parsed
+		let read = |module: &str| {
+			let read = self.read_from_source(module)?;
+			Some((read.parsed, read.provenance, read.package))
+		};
+		let resolved: Arc<[ExportedName]> = exposed_names(dotted_path, &read).into();
+		self.resolved.insert(dotted_path.into(), resolved.clone());
+		resolved
 	}
-	fn read_module(&self, dotted_path: &str) -> Option<StubModule> {
+	fn read_from_source(&self, dotted_path: &str) -> Option<ReadModule> {
+		if let Some(cached) = self.modules.get(dotted_path) {
+			return Some(cached.clone());
+		}
+		if self.unresolved.contains(dotted_path) {
+			return None;
+		}
+		let Some(read) = self.read_module(dotted_path) else {
+			self.unresolved.insert(dotted_path.into());
+			return None;
+		};
+		self.retain(dotted_path.into(), read.clone());
+		Some(read)
+	}
+	fn retain(&self, dotted_path: Box<str>, parsed: ReadModule) {
+		self.modules.insert(dotted_path.clone(), parsed);
+		let mut retained = self.retained.lock().unwrap();
+		retained.push_back(dotted_path);
+		while retained.len() > RETAINED_MODULES
+			&& let Some(evicted) = retained.pop_front()
+		{
+			self.modules.remove(&evicted);
+		}
+	}
+	fn read_module(&self, dotted_path: &str) -> Option<ReadModule> {
 		let version = self.interpreter.version;
 		let from_disk;
-		let (source, is_package) = match typeshed().stub(dotted_path, version) {
-			Some(source) => (source, typeshed().is_package(dotted_path)),
+		let (source, package, provenance) = match typeshed().stub(dotted_path, version) {
+			Some(source) => (source, typeshed().is_package(dotted_path), Provenance::Typeshed),
 			None => {
 				let path = self.resolve_module(dotted_path)?;
 				from_disk = std::fs::read_to_string(&path).ok()?;
-				(&*from_disk, path.file_stem().is_some_and(|stem| stem == "__init__"))
+				(
+					&*from_disk,
+					path.file_stem().is_some_and(|stem| stem == "__init__"),
+					Provenance::of_file(&path),
+				)
 			}
 		};
-		StubModule::parse_in_package(
+		let parsed = StubModule::parse_in_package(
 			&Guards {
 				source,
 				version: Some(version),
 				platform: Some(&self.interpreter.platform),
 			},
-			package_of(dotted_path, is_package),
-		)
+			package_of(dotted_path, package),
+		)?;
+		Some(ReadModule {
+			parsed: Arc::new(parsed),
+			provenance,
+			package,
+		})
 	}
 	fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		(self.interpreter.resolve_module(dotted_path))
@@ -284,6 +354,15 @@ impl Stubs {
 		}
 		None
 	}
+}
+
+fn names_a_module(dotted_path: &str) -> bool {
+	!dotted_path.is_empty()
+		&& (dotted_path.split('.')).all(|segment| {
+			!segment.is_empty()
+				&& !segment.starts_with(|first: char| first.is_ascii_digit())
+				&& (segment.chars()).all(|letter| letter == '_' || letter.is_alphanumeric())
+		})
 }
 
 pub(crate) fn package_of(dotted_path: &str, is_package: bool) -> Option<&str> {
@@ -509,13 +588,80 @@ mod tests {
 	}
 
 	#[test]
+	fn forgets_the_modules_it_read_first() {
+		let stubs = stubs();
+		let mut read = vec![];
+		for module in typeshed().modules().map(String::from) {
+			if read.len() > RETAINED_MODULES && stubs.modules.len() == RETAINED_MODULES {
+				break;
+			}
+			if stubs.module(&module).is_some() {
+				read.push(module);
+			}
+		}
+		assert_eq!(stubs.modules.len(), RETAINED_MODULES);
+		assert!(
+			!stubs.modules.contains_key(&**read.first().unwrap()),
+			"the oldest is gone"
+		);
+		assert!(
+			stubs.modules.contains_key(&**read.last().unwrap()),
+			"the newest is kept"
+		);
+	}
+
+	#[test]
+	fn resolves_an_installed_submodule_the_index_only_listed() {
+		let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages");
+		let stubs = Stubs::new(Interpreter {
+			executable: Default::default(),
+			stdlib: Default::default(),
+			site: vec![fixture],
+			version: (3, 12),
+			platform: "linux".into(),
+		});
+		stubs.index_installed_names(&[]);
+		let exports = stubs.exported_names().unwrap();
+		assert!(exports.has_module("fizz.api"));
+		assert!(!exports.is_indexed("fizz.api"), "only a top-level module is indexed");
+
+		let names = |module, prefix| {
+			(stubs.members_of_module(module, prefix).into_iter())
+				.map(|entry| entry.name.to_string())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(names("fizz.api", ""), ["brew"], "resolved on demand");
+		assert_eq!(names("fizz.api", "br"), ["brew"]);
+		assert_eq!(names("fizz", ""), ["brew", "hidden_helper"], "read from the index");
+	}
+
+	#[test]
+	fn resolves_the_members_of_a_module_the_index_skipped() {
+		let stubs = stubs();
+		let names = |module, prefix| {
+			(stubs.members_of_module(module, prefix).into_iter())
+				.map(|entry| entry.name.to_string())
+				.collect::<Vec<_>>()
+		};
+		assert!(names("os.path", "").contains(&"sep".to_string()));
+		assert_eq!(names("os.path", "seps"), Vec::<String>::new());
+		assert!(
+			names("asyncio", "sle").contains(&"sleep".to_string()),
+			"a star import still resolves"
+		);
+		assert!(names("not_a_module", "").is_empty());
+		assert!(names(".", "").is_empty(), "a relative import names no module");
+	}
+
+	#[test]
 	fn caches_each_module_once() {
 		let stubs = stubs();
 		assert!(stubs.module("datetime").is_some());
 		assert!(stubs.module("datetime").is_some());
 		assert!(stubs.module("not_a_module").is_none());
 		assert!(stubs.module("not_a_module").is_none());
-		assert_eq!(stubs.modules.len(), 2);
+		assert_eq!(stubs.modules.len(), 1);
+		assert_eq!(stubs.unresolved.len(), 1);
 		assert_eq!(stubs.member_of("datetime", "date", "not_a_member"), None);
 		assert_eq!(stubs.member_of("datetime", "date", "not_a_member"), None);
 		assert_eq!(stubs.members.len(), 1);

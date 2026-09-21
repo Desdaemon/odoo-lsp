@@ -11,7 +11,7 @@ pub mod stub;
 pub mod stubs;
 pub mod typeshed;
 
-pub use exports::{ExportKind, ExportedName, ExportedNames};
+pub use exports::{ExportKind, ExportedName, ExportedNames, Provenance};
 pub use guards::Guards;
 pub use site::{SiteModule, site_modules};
 pub use stub::{Class, Function, Import, Parameter, ParameterKind, StubModule, Symbol, TypeExpr};
