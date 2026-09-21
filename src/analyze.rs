@@ -282,7 +282,6 @@ pub mod class {
 			_ => return None,
 		})
 	}
-
 }
 
 fn class_of(qualified_name: &str, element: Option<TypeId>) -> Type {
@@ -1141,7 +1140,8 @@ impl Index {
 				}
 				"defaultdict" => {
 					let arg = dig!(call, [1].[0])?;
-					if let Some(Type::ClassObject(class)) = self.type_of(arg, scope, contents).map(|arg| _TR!(arg).clone())
+					if let Some(Type::ClassObject(class)) =
+						self.type_of(arg, scope, contents).map(|arg| _TR!(arg).clone())
 					{
 						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Class(class)))));
 					}
@@ -1393,8 +1393,7 @@ impl Index {
 			}
 			Type::ClassObject(class) => {
 				let arguments = self.argument_types(call, scope, contents);
-				let returns =
-					stub_types::eval_declared_rtype(self.stubs.get()?, class.0.qualified_name(), &arguments)?;
+				let returns = stub_types::eval_declared_rtype(self.stubs.get()?, class.0.qualified_name(), &arguments)?;
 				Some(_T!(returns))
 			}
 			Type::Env | Type::HttpRequest | Type::Value | Type::Class(..) | Type::DictBag(..) | Type::Tuple(..) => None,
@@ -1664,7 +1663,7 @@ impl Index {
 		}
 
 		_ = self.models.populate_properties(model.into(), &[]);
-		let mut model_entry = self.models.get_mut_blocking(&model, loc!())?;
+		let mut model_entry = self.models.get_mut(&model)?;
 		let method_obj = model_entry.methods.as_mut()?.get_mut(&method)?;
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
@@ -1761,7 +1760,7 @@ impl Index {
 			.1
 		});
 
-		let mut model = self.models.get_mut_blocking(&model, loc!())?;
+		let mut model = self.models.get_mut(&model)?;
 		let method = Arc::make_mut(model.methods.as_mut()?.get_mut(&method)?);
 
 		let docstring = Self::parse_method_docstring(fn_scope, &contents)
@@ -2225,7 +2224,11 @@ class Foo(models.Model):
 			Some("type[ValueError]"),
 			"every builtin class, not a hardcoded few"
 		);
-		assert_eq!(type_at("def f():\n\tlen\n", "len"), None, "a builtin function is not a class");
+		assert_eq!(
+			type_at("def f():\n\tlen\n", "len"),
+			None,
+			"a builtin function is not a class"
+		);
 		assert_eq!(type_at("def f():\n\tnot_a_name\n", "not_a_name"), None);
 		assert_eq!(
 			type_at("def f():\n\tstr()\n", "str()").as_deref(),

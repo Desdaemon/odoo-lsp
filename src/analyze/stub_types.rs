@@ -557,7 +557,10 @@ fn refuses_every_argument(function: &Function) -> bool {
 }
 
 fn class_parameters(function: &Function) -> &[Parameter] {
-	let receiver = function.decorators.iter().any(|decorator| &**decorator == "classmethod");
+	let receiver = function
+		.decorators
+		.iter()
+		.any(|decorator| &**decorator == "classmethod");
 	function.parameters.get(receiver as usize..).unwrap_or_default()
 }
 
@@ -996,14 +999,25 @@ mod tests {
 				.label
 		};
 
-		assert!(label(Access::OnClass).starts_with("split(self: "), "{}", label(Access::OnClass));
-		assert!(!label(Access::OnInstance).contains("self"), "{}", label(Access::OnInstance));
+		assert!(
+			label(Access::OnClass).starts_with("split(self: "),
+			"{}",
+			label(Access::OnClass)
+		);
+		assert!(
+			!label(Access::OnInstance).contains("self"),
+			"{}",
+			label(Access::OnInstance)
+		);
 
 		let from_keys = method_signatures(stubs, &reified(class::DICT, &[]), "fromkeys", Access::OnClass)
 			.unwrap()
 			.remove(0)
 			.label;
-		assert!(!from_keys.starts_with("fromkeys(cls"), "a classmethod binds its own receiver: {from_keys}");
+		assert!(
+			!from_keys.starts_with("fromkeys(cls"),
+			"a classmethod binds its own receiver: {from_keys}"
+		);
 	}
 
 	#[test]
@@ -1059,7 +1073,10 @@ mod tests {
 			attribute_of(stubs, &reified(class::DATE, &[]), "year", Access::OnInstance),
 			Some(class_type(class::INT))
 		);
-		assert_eq!(attribute_of(stubs, &list_of_str, "not_a_member", Access::OnInstance), None);
+		assert_eq!(
+			attribute_of(stubs, &list_of_str, "not_a_member", Access::OnInstance),
+			None
+		);
 	}
 
 	#[test]

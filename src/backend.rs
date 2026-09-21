@@ -293,30 +293,21 @@ impl Backend {
 	#[instrument(skip_all, ret)]
 	pub async fn on_change(&self, params: TextDocumentItem) -> anyhow::Result<()> {
 		let split_uri = params.uri.path().as_str().rsplit_once('.');
-		let rope;
-		let path;
-		let root;
-		let eager_diagnostics;
-		{
-			let mut document = self
-				.documents
-				.get_mut_blocking(params.uri.path().as_str(), loc!())
-				.expect(format_loc!("(on_change) did not build document"));
+		let rope = update_entry(&self.documents, params.uri.path().as_str(), |document| {
 			match &params.text {
 				Text::Full(full) => {
 					document.rope = ropey::Rope::from_str(full);
 					document.damage_zone = None;
 				}
-				Text::Delta(_) => {
-					// Rope updates are handled by did_change
-				}
+				// Rope updates are handled by did_change
+				Text::Delta(_) => {}
 			}
-			rope = document.rope.clone();
-			path = params.uri.to_file_path().unwrap();
-			let root_path = ok!(self.index.find_root_of(&path), "file not under any root");
-			root = _P(root_path);
-			eager_diagnostics = self.eager_diagnostics(params.open, &rope);
-		}
+			document.rope.clone()
+		})
+		.expect(format_loc!("(on_change) did not build document"));
+		let path = params.uri.to_file_path().unwrap();
+		let root = _P(ok!(self.index.find_root_of(&path), "file not under any root"));
+		let eager_diagnostics = self.eager_diagnostics(params.open, &rope);
 
 		if params.open {
 			self.index.load_modules_for_document(&path).await;
@@ -324,19 +315,28 @@ impl Backend {
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let mut document = self.documents.get_mut_blocking(params.uri.path().as_str(), loc!()).unwrap();
+				let document_path = params.uri.path().as_str();
 				let old_rope = params.old_rope.clone();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
+					let mut diagnostics = update_entry(&self.documents, document_path, |document| {
+						document.diagnostics_cache.clone()
+					})
+					.unwrap_or_default();
 					let file_path = params.uri.to_file_path().unwrap();
 					self.diagnose_python(
 						file_path.to_str().unwrap(),
 						slice,
 						params.text.damage_zone(old_rope.as_ref(), None),
-						&mut document.diagnostics_cache,
+						&mut diagnostics,
 					);
+					update_entry(&self.documents, document_path, |document| {
+						document.diagnostics_cache = diagnostics
+					});
 				} else {
-					document.damage_zone = params.text.damage_zone(old_rope.as_ref(), document.damage_zone.take());
+					update_entry(&self.documents, document_path, |document| {
+						document.damage_zone = params.text.damage_zone(old_rope.as_ref(), document.damage_zone.take())
+					});
 				}
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
@@ -345,10 +345,9 @@ impl Backend {
 					let file_path = params.uri.to_file_path().unwrap();
 					let mut diagnostics = vec![];
 					self.diagnose_xml(&file_path, slice, &mut diagnostics);
-					self.documents
-						.get_mut_blocking(params.uri.path().as_str(), loc!())
-						.unwrap()
-						.diagnostics_cache = diagnostics;
+					update_entry(&self.documents, params.uri.path().as_str(), |document| {
+						document.diagnostics_cache = diagnostics
+					});
 				}
 			}
 			(Some((_, "js")), _) | (_, Some(Language::Javascript)) => {
@@ -404,12 +403,13 @@ impl Backend {
 		old_rope: Option<Rope>,
 		mut parser: Parser,
 	) -> anyhow::Result<()> {
-		let ast = self
-			.ast_map
-			.get_mut_blocking(uri.path().as_str(), loc!());
-		let ast = match (text, ast) {
-			(Text::Full(full), _) => parser.parse(full, None),
-			(Text::Delta(delta), Some(mut ast)) => {
+		let ast = match text {
+			Text::Full(full) => parser.parse(full, None),
+			Text::Delta(delta) => {
+				let mut ast = ok!(
+					update_entry(&self.ast_map, uri.path().as_str(), |ast| ast.clone()),
+					"(update_ast) got delta but no ast"
+				);
 				let old_rope = ok!(old_rope, "delta requires old rope");
 				for edit in input_edits(old_rope, delta)? {
 					ast.edit(&edit);
@@ -417,7 +417,6 @@ impl Backend {
 				let slice = Cow::from(rope.slice(..));
 				parser.parse(slice.as_bytes(), Some(&ast))
 			}
-			(Text::Delta(_), None) => Err(errloc!("(update_ast) got delta but no ast"))?,
 		};
 		let ast = ok!(ast, "No AST was parsed");
 		let file_path = uri.to_file_path().unwrap();
@@ -1042,10 +1041,10 @@ impl Index {
 			.and_then(|raw| serde_json::from_value(raw).ok())?;
 		let field = _G(&completion.label)?;
 		let model = _G(model)?;
-		let mut entry = self.models.get_mut_blocking(&model, loc!())?;
-		let fields = entry.fields.as_mut()?;
-		let field_entry = fields.get(&field).cloned()?;
-		drop(entry);
+		let field_entry = update_entry(&self.models, &model, |entry| {
+			entry.fields.as_ref()?.get(&field).cloned()
+		})
+		.flatten()?;
 
 		let type_ = _R(field_entry.type_);
 		let mut relation = completion

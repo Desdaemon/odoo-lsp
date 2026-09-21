@@ -863,13 +863,11 @@ impl Index {
 	/// Inverse of [Index::load_module], useful for requests that work in the context of the larger codebase.
 	pub(crate) async fn load_modules_dependent_on(&self, module_name: ModuleName) -> Option<()> {
 		let root = self.find_root_from_module(module_name)?;
-		{
-			let root = self.roots.get_mut_blocking(&root, loc!())?;
-			let module = root.get(&module_name)?;
-			if module.loaded_dependents.load(Relaxed) {
-				return None;
-			}
-		}
+		update_entry(&self.roots, &root, |modules| {
+			let module = modules.get(&module_name)?;
+			(!module.loaded_dependents.load(Relaxed)).then_some(())
+		})
+		.flatten()?;
 
 		let mut tasks = self
 			.discover_dependents_of(module_name)

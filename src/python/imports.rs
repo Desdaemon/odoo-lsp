@@ -142,7 +142,12 @@ pub(super) fn completion_list(items: MaxVec<CompletionItem>) -> CompletionRespon
 	})
 }
 
-pub(super) fn export_item(export: &ExportedName, range: Range, detail: String, import: Option<Vec<TextEdit>>) -> CompletionItem {
+pub(super) fn export_item(
+	export: &ExportedName,
+	range: Range,
+	detail: String,
+	import: Option<Vec<TextEdit>>,
+) -> CompletionItem {
 	let called = matches!(export.kind, ExportKind::Class | ExportKind::Function);
 	CompletionItem {
 		label: export.name.to_string(),

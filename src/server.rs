@@ -15,7 +15,7 @@ use crate::{GITVER, NAME, VERSION, await_did_open_document, loc};
 
 use crate::backend::{Backend, Document, Language, Text};
 use crate::index::{_G, _R};
-use crate::utils::ContendedMap;
+use crate::utils::update_entry;
 use crate::{backend, some};
 
 impl LanguageServer for Backend {
@@ -274,17 +274,14 @@ impl LanguageServer for Backend {
 			return;
 		}
 
-		let old_rope;
 		let path = params.text_document.uri.path().as_str();
-		{
-			await_did_open_document!(self, path);
-			let mut document = self
-				.documents
-				.get_mut_blocking(params.text_document.uri.path().as_str(), loc!())
-				.expect("Did not build a document");
-			old_rope = document.rope.clone();
+		await_did_open_document!(self, path);
+		let old_rope = update_entry(&self.documents, path, |document| {
+			let old_rope = document.rope.clone();
 			document.apply(&params.content_changes);
-		}
+			old_rope
+		})
+		.expect("Did not build a document");
 		_ = self
 			.on_change(backend::TextDocumentItem {
 				uri: params.text_document.uri,
@@ -460,7 +457,7 @@ impl LanguageServer for Backend {
 					let Some(model) = _G(&completion.label) else {
 						break 'resolve;
 					};
-					let Some(mut entry) = self.index.models.get_mut_blocking(&model, loc!()) else {
+					let Some(mut entry) = self.index.models.get_mut(&model) else {
 						break 'resolve;
 					};
 					if let Err(err) = entry.resolve_details() {
@@ -697,18 +694,17 @@ impl LanguageServer for Backend {
 
 		let mut diagnostics = vec![];
 		if let Some((_, "py")) = path.rsplit_once('.')
-			&& let Some(mut document) = self.documents.get_mut_blocking(path, loc!())
-		{
-			let damage_zone = document.damage_zone.take();
-			let rope = document.rope.clone();
+			&& let Some((damage_zone, rope, mut cache)) = update_entry(&self.documents, path, |document| {
+				(
+					document.damage_zone.take(),
+					document.rope.clone(),
+					document.diagnostics_cache.clone(),
+				)
+			}) {
 			let file_path = params.text_document.uri.to_file_path().unwrap();
-			self.diagnose_python(
-				file_path.to_str().unwrap(),
-				rope.slice(..),
-				damage_zone,
-				&mut document.diagnostics_cache,
-			);
-			diagnostics.clone_from(&document.diagnostics_cache);
+			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), damage_zone, &mut cache);
+			diagnostics.clone_from(&cache);
+			update_entry(&self.documents, path, |document| document.diagnostics_cache = cache);
 		} else if let Some((_, "xml")) = path.rsplit_once('.')
 			&& let Some(document) = self.documents.get(path)
 			&& let Some(file_path) = params.text_document.uri.to_file_path()

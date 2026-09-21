@@ -491,11 +491,12 @@ impl Backend {
 			match model.type_ {
 				ModelType::Base { name, ancestors } => {
 					let model_key = _G(&name).unwrap();
-					let mut entry = self.index.models.get_mut_blocking(&model_key, loc!()).unwrap();
-					entry
-						.ancestors
-						.extend(ancestors.into_iter().map(|sym| ModelName::from(_I(&sym))));
-					drop(entry);
+					update_entry(&self.index.models, &model_key, |entry| {
+						entry
+							.ancestors
+							.extend(ancestors.into_iter().map(|sym| ModelName::from(_I(&sym))));
+					})
+					.unwrap();
 					self.index.models.populate_properties(model_key.into(), &[path]);
 				}
 				ModelType::Inherit(inherits) => {
@@ -1402,7 +1403,7 @@ impl Backend {
 		let Some((tid, _)) =
 			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
 		else {
-				let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
+			let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
 			return Ok(Some(help_of(overloads, arity, active_parameter)));
 		};
 		let Type::Method(model_key, method) = type_cache().resolve(tid) else {

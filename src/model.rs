@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use dashmap::DashMap;
-use dashmap::mapref::one::RefMut;
+use dashmap::mapref::one::{Ref, RefMut};
 use derive_more::{Deref, DerefMut};
 use qp_trie::Trie;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -429,10 +429,10 @@ impl ModelIndex {
 					if replace {
 						for inherit in inherits {
 							let Some(inherit) = _G(inherit) else { continue };
-							if let Some(mut entry) = self.get_mut_blocking(&inherit, loc!()) {
+							update_entry(self, &inherit, |entry| {
 								entry.properties_outdated = true;
 								entry.descendants.retain(|loc| loc.0.path != path)
-							}
+							});
 						}
 					}
 					if let Some((primary, ancestors)) = inherits.split_first() {
@@ -463,11 +463,11 @@ impl ModelIndex {
 		&'model self,
 		model: ModelName,
 		locations_filter: &[PathSymbol],
-	) -> Option<RefMut<'model, ModelName, ModelEntry>> {
-		let mut entry = self.get_mut_blocking(&model, loc!())?;
+	) -> Option<Ref<'model, ModelName, ModelEntry>> {
+		let mut entry = self.get_mut(&model)?;
 		let outdated = core::mem::take(&mut entry.properties_outdated);
 		if likely(!outdated && entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
-			return Some(entry);
+			return Some(entry.downgrade());
 		}
 		let locations_filter = match outdated {
 			true => &[][..],
@@ -751,11 +751,11 @@ impl ModelIndex {
 			out_methods.len(),
 			t0.elapsed().as_millis(),
 		);
-		let mut entry = self.get_mut_blocking(&model, loc!()).unwrap();
+		let mut entry = self.get_mut(&model).unwrap();
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
 		entry.properties_by_prefix = properties_set;
-		Some(entry)
+		Some(entry.downgrade())
 	}
 	/// Splits a mapped access expression, e.g. `foo.bar.baz`, and traverses until the expression is exhausted.
 	///
@@ -847,7 +847,7 @@ impl ModelIndex {
 				let field_model = self.resolve_related_field(related_key.into(), field_model)?;
 
 				kind = FieldKind::Relational(field_model);
-				let mut model_entry = self.get_mut_blocking(&model, loc!())?;
+				let mut model_entry = self.get_mut(&model)?;
 				let Some(field) = Arc::get_mut(model_entry.fields.as_mut()?.get_mut(&field)?) else {
 					// Field is already used elsewhere, don't modify it.
 					return Some(field_model);

@@ -829,34 +829,13 @@ impl NodeExt for Node<'_> {
 	}
 }
 
-/// Waits out a shard held by another handler; a hold this long is a genuine deadlock.
-const CONTENTION_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
-
-pub trait ContendedMap<K, V> {
-	fn get_mut_blocking<Q>(&self, key: &Q, ctx: &str) -> Option<dashmap::mapref::one::RefMut<'_, K, V>>
-	where
-		K: core::borrow::Borrow<Q>,
-		Q: core::hash::Hash + Eq + ?Sized;
-}
-
-impl<K: core::hash::Hash + Eq + Clone, V> ContendedMap<K, V> for dashmap::DashMap<K, V> {
-	fn get_mut_blocking<Q>(&self, key: &Q, ctx: &str) -> Option<dashmap::mapref::one::RefMut<'_, K, V>>
-	where
-		K: core::borrow::Borrow<Q>,
-		Q: core::hash::Hash + Eq + ?Sized,
-	{
-		let deadline = std::time::Instant::now() + CONTENTION_TIMEOUT;
-		loop {
-			match self.try_get_mut(key) {
-				dashmap::try_result::TryResult::Present(entry) => return Some(entry),
-				dashmap::try_result::TryResult::Absent => return None,
-				dashmap::try_result::TryResult::Locked if std::time::Instant::now() < deadline => {
-					std::thread::yield_now()
-				}
-				dashmap::try_result::TryResult::Locked => panic!("{ctx} deadlock"),
-			}
-		}
-	}
+pub fn update_entry<K, Q, V, R>(map: &dashmap::DashMap<K, V>, key: &Q, change: impl FnOnce(&mut V) -> R) -> Option<R>
+where
+	K: core::hash::Hash + Eq + Clone + core::borrow::Borrow<Q>,
+	Q: core::hash::Hash + Eq + ?Sized,
+{
+	let mut entry = map.get_mut(key)?;
+	Some(change(&mut entry))
 }
 
 #[cfg(test)]
