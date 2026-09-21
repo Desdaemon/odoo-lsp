@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
 
@@ -13,7 +13,7 @@ pub struct Stubs {
 	sources: RwLock<Vec<PathBuf>>,
 	modules: DashMap<Box<str>, Option<Arc<StubModule>>>,
 	members: DashMap<Box<str>, Option<Box<[Ancestor]>>>,
-	exported_names: OnceLock<ExportedNames>,
+	exported_names: RwLock<Option<Arc<ExportedNames>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,16 +24,16 @@ pub struct Ancestor {
 }
 
 #[derive(Clone, Copy)]
-enum Stop<'a> {
+enum TraceTarget<'a> {
 	Member(&'a str),
 	Class(&'a str, &'a str),
 }
 
-impl Stop<'_> {
+impl TraceTarget<'_> {
 	fn matches(&self, ancestor: &Ancestor, declared: &Class) -> bool {
 		match self {
-			Stop::Member(name) => declared.members.contains_key(*name),
-			Stop::Class(module, class) => &*ancestor.module == *module && &*ancestor.class == *class,
+			TraceTarget::Member(name) => declared.members.contains_key(*name),
+			TraceTarget::Class(module, class) => &*ancestor.module == *module && &*ancestor.class == *class,
 		}
 	}
 }
@@ -51,7 +51,7 @@ impl Stubs {
 			sources: RwLock::default(),
 			modules: DashMap::new(),
 			members: DashMap::new(),
-			exported_names: OnceLock::new(),
+			exported_names: RwLock::default(),
 		}
 	}
 	pub fn add_source(&self, directory: &Path) {
@@ -67,9 +67,32 @@ impl Stubs {
 	pub fn interpreter(&self) -> &Interpreter {
 		&self.interpreter
 	}
-	pub fn exported_names(&self) -> &ExportedNames {
-		(self.exported_names)
-			.get_or_init(|| ExportedNames::of_typeshed(self.interpreter.version, &self.interpreter.platform))
+	pub fn exported_names(&self) -> Option<Arc<ExportedNames>> {
+		self.exported_names.read().unwrap().clone()
+	}
+	pub fn index_stdlib_names(&self) -> Arc<ExportedNames> {
+		self.publish(ExportedNames::of(
+			self.interpreter.version,
+			&self.interpreter.platform,
+			&[],
+			&[],
+			&[],
+		))
+	}
+	pub fn index_installed_names(&self, excluded: &[&str]) -> Arc<ExportedNames> {
+		let workspaces = self.sources.read().unwrap().clone();
+		self.publish(ExportedNames::of(
+			self.interpreter.version,
+			&self.interpreter.platform,
+			&self.interpreter.site,
+			&workspaces,
+			excluded,
+		))
+	}
+	fn publish(&self, indexed: ExportedNames) -> Arc<ExportedNames> {
+		let indexed = Arc::new(indexed);
+		*self.exported_names.write().unwrap() = Some(indexed.clone());
+		indexed
 	}
 	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
 		if let Some(cached) = self.modules.get(dotted_path) {
@@ -113,15 +136,21 @@ impl Stubs {
 			dotted_path,
 			class,
 			format!("{dotted_path}.{class}.{name}"),
-			Stop::Member(name),
+			TraceTarget::Member(name),
 		)
 	}
 	pub fn ancestry(&self, dotted_path: &str, class: &str, ancestor: (&str, &str)) -> Option<Box<[Ancestor]>> {
 		let (module, name) = ancestor;
 		let key = format!("{dotted_path}.{class}={module}.{name}");
-		self.traced_ancestry(dotted_path, class, key, Stop::Class(module, name))
+		self.traced_ancestry(dotted_path, class, key, TraceTarget::Class(module, name))
 	}
-	fn traced_ancestry(&self, dotted_path: &str, class: &str, key: String, stop: Stop) -> Option<Box<[Ancestor]>> {
+	fn traced_ancestry(
+		&self,
+		dotted_path: &str,
+		class: &str,
+		key: String,
+		stop: TraceTarget,
+	) -> Option<Box<[Ancestor]>> {
 		let key: Box<str> = key.into();
 		if let Some(cached) = self.members.get(&key) {
 			return cached.clone();
@@ -170,7 +199,7 @@ impl Stubs {
 			}
 		}
 	}
-	fn declares_type_var(&self, module: &str, name: &str) -> bool {
+	pub fn declares_type_var(&self, module: &str, name: &str) -> bool {
 		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
 			return false;
 		};
@@ -181,7 +210,7 @@ impl Stubs {
 		&self,
 		dotted_path: &str,
 		class: &str,
-		stop: Stop,
+		stop: TraceTarget,
 		mro: &mut Vec<Ancestor>,
 		seen: &mut HashSet<Arc<str>>,
 	) -> bool {
@@ -195,6 +224,7 @@ impl Stubs {
 			return false;
 		};
 		let Some(Symbol::Class(declared)) = stub.symbols.get(&class) else {
+			// TODO: an alias used as a base names a class of its own
 			return false;
 		};
 		let depth = mro.len();

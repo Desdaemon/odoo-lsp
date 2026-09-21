@@ -8,7 +8,7 @@ use python_stubs::{
 	Ancestor, Declared, Function, Guards, Import, Parameter, ParameterKind, StubModule, Stubs, Symbol, TypeExpr,
 };
 
-use super::{ClassId, Type, TypeId, class, type_cache};
+use super::{ClassId, ReifiedClass, Type, TypeArguments, TypeId, class, type_cache};
 
 const DEPTH_BUDGET: u8 = 16;
 
@@ -25,43 +25,74 @@ impl SourceNames {
 			.unwrap_or_default(),
 		)
 	}
-	pub fn qualified_class(&self, name: &str) -> Option<Cow<'_, str>> {
-		let (head, member) = name
-			.split_once('.')
-			.map_or((name, None), |(head, member)| (head, Some(member)));
-		if self.0.symbols.contains_key(head) {
-			return None;
+	pub fn binding_of(&self, name: &str) -> Binding<'_> {
+		if self.0.symbols.contains_key(name) {
+			return Binding::Declared;
 		}
-		let head = self
-			.qualified_import(head)
-			.or_else(|| class::qualify(head).map(Cow::Borrowed))?;
-		Some(match member {
-			Some(member) => Cow::Owned(format!("{head}.{member}")),
-			None => head,
+		let Some(import) = self.import_of(name) else {
+			return Binding::Free;
+		};
+		Binding::Imported(match &import.name {
+			Some(imported) => Cow::Owned(format!("{}.{imported}", import.module)),
+			None if import.alias.is_some() => Cow::Borrowed(&*import.module),
+			None => Cow::Borrowed(import.bound_name()),
 		})
 	}
+	pub fn binding_of_head(&self, name: &str) -> Binding<'_> {
+		let (head, member) = split_head(name);
+		match self.binding_of(head) {
+			Binding::Imported(path) => Binding::Imported(qualified(path, member)),
+			Binding::Declared => Binding::Declared,
+			Binding::Free => Binding::Free,
+		}
+	}
+	pub fn qualified_class(&self, name: &str) -> Option<Cow<'_, str>> {
+		let (head, member) = split_head(name);
+		let head = match self.binding_of(head) {
+			Binding::Declared => return None,
+			Binding::Imported(path) => path,
+			Binding::Free => Cow::Borrowed(class::qualify(head)?),
+		};
+		Some(qualified(head, member))
+	}
 	pub fn binds(&self, name: &str) -> bool {
-		self.0.symbols.contains_key(name) || self.import_of(name).is_some()
+		!matches!(self.binding_of(name), Binding::Free)
+	}
+	pub fn imports_module(&self, module: &str) -> bool {
+		(self.0.imports.iter()).any(|import| import.name.is_none() && &*import.module == module)
 	}
 	pub fn import_of(&self, name: &str) -> Option<&Import> {
 		self.0.imports.iter().find(|import| import.bound_name() == name)
 	}
 	pub fn qualified_declaration(&self, name: &str) -> Option<Cow<'_, str>> {
-		if self.0.symbols.contains_key(name) {
-			return None;
+		match self.binding_of(name) {
+			Binding::Declared => None,
+			Binding::Imported(path) => Some(path),
+			Binding::Free => Some(Cow::Owned(format!("builtins.{name}"))),
 		}
-		Some(
-			self.qualified_import(name)
-				.unwrap_or_else(|| Cow::Owned(format!("builtins.{name}"))),
-		)
 	}
-	pub fn qualified_import(&self, name: &str) -> Option<Cow<'_, str>> {
-		let import = self.import_of(name)?;
-		Some(match &import.name {
-			Some(imported) => Cow::Owned(format!("{}.{imported}", import.module)),
-			None if import.alias.is_some() => Cow::Borrowed(&*import.module),
-			None => Cow::Borrowed(import.bound_name()),
-		})
+}
+
+/// What a name means in the source it was read from.
+pub enum Binding<'a> {
+	/// Defined in this file.
+	Declared,
+	/// Bound by an import to this qualified path.
+	Imported(Cow<'a, str>),
+	/// Not bound here.
+	// TODO: a name bound inside a function body reads as free
+	Free,
+}
+
+fn split_head(name: &str) -> (&str, Option<&str>) {
+	name.split_once('.')
+		.map_or((name, None), |(head, member)| (head, Some(member)))
+}
+
+fn qualified<'a>(head: Cow<'a, str>, member: Option<&str>) -> Cow<'a, str> {
+	match member {
+		Some(member) => Cow::Owned(format!("{head}.{member}")),
+		None => head,
 	}
 }
 
@@ -71,7 +102,7 @@ pub fn type_of_expr(
 	stubs: &Stubs,
 	module: &str,
 	expr: &TypeExpr,
-	receiver: &Type,
+	receiver: Option<&ReifiedClass>,
 	bindings: &Bindings,
 ) -> Option<Type> {
 	StubTypeResolver {
@@ -82,24 +113,29 @@ pub fn type_of_expr(
 	.type_of(module, expr, DEPTH_BUDGET)
 }
 
-pub fn attribute_of(stubs: &Stubs, receiver: &Type, attr: &str) -> Option<Type> {
-	let declaring = DeclaringClass::of(stubs, receiver, attr)?;
+pub fn attribute_of(stubs: &Stubs, class: &ReifiedClass, attr: &str) -> Option<Type> {
+	let declaring = DeclaringClass::of(stubs, class, attr)?;
 	let member = declaring.member(attr)?;
 	let Some(type_expr) = member.declared_type() else {
-		let receiver = type_cache().get_or_intern(receiver.clone());
+		let receiver = type_cache().get_or_intern(Type::Class(declaring.class.clone()));
 		return matches!(member, Symbol::Functions(_)).then(|| Type::PythonMethod(receiver, attr.into()));
 	};
-	declaring.type_of(stubs, type_expr, receiver, &declaring.bindings(stubs, receiver))
+	let bindings = declaring.bindings(stubs);
+	declaring.type_of(stubs, type_expr, &bindings)
 }
 
-pub fn eval_call_rtype(stubs: &Stubs, receiver: TypeId, method: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
-	let receiver = type_cache().resolve(receiver);
-	let declaring = DeclaringClass::of(stubs, receiver, method)?;
+pub fn eval_call_rtype(
+	stubs: &Stubs,
+	class: &ReifiedClass,
+	method: &str,
+	arguments: &[Option<TypeId>],
+) -> Option<Type> {
+	let declaring = DeclaringClass::of(stubs, class, method)?;
 	let Symbol::Functions(overloads) = declaring.member(method)? else {
 		return None;
 	};
-	let bindings = declaring.bindings(stubs, receiver);
-	let chosen = declaring.chosen_overload(stubs, overloads, arguments, receiver, &bindings)?;
+	let bindings = declaring.bindings(stubs);
+	let chosen = declaring.chosen_overload(stubs, overloads, arguments, &bindings)?;
 	let bound = inferred_bindings(
 		stubs,
 		declaring.module()?,
@@ -107,7 +143,7 @@ pub fn eval_call_rtype(stubs: &Stubs, receiver: TypeId, method: &str, arguments:
 		arguments,
 		bindings,
 	);
-	declaring.type_of(stubs, chosen.returns.as_ref()?, receiver, &bound)
+	declaring.type_of(stubs, chosen.returns.as_ref()?, &bound)
 }
 
 pub struct StubSignature {
@@ -116,34 +152,70 @@ pub struct StubSignature {
 	pub docstring: Option<Arc<str>>,
 }
 
-pub fn method_signatures(stubs: &Stubs, receiver: TypeId, method: &str) -> Option<Vec<StubSignature>> {
-	let receiver = type_cache().resolve(receiver);
-	let declaring = DeclaringClass::of(stubs, receiver, method)?;
+pub fn method_signatures(stubs: &Stubs, class: &ReifiedClass, method: &str) -> Option<Vec<StubSignature>> {
+	let declaring = DeclaringClass::of(stubs, class, method)?;
 	let Symbol::Functions(overloads) = declaring.member(method)? else {
 		return None;
 	};
 	Some(rendered_signatures(method, overloads, bound_parameters))
 }
 
-pub fn declared_signatures(stubs: &Stubs, qualified_name: &str) -> Option<Vec<StubSignature>> {
+pub enum Declaration {
+	Module(Arc<str>),
+	Class(Vec<StubSignature>),
+	Function(Vec<StubSignature>),
+	Variable(String),
+}
+
+pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration> {
+	if stubs.module(qualified_name).is_some() {
+		return Some(Declaration::Module(qualified_name.into()));
+	}
 	let (module, name) = qualified_name.rsplit_once('.')?;
-	let Declared::Symbol { module, name } = stubs.declaration_of(module, name)? else {
-		return None;
+	let (module, name) = match stubs.declaration_of(module, name)? {
+		Declared::Module(path) => return Some(Declaration::Module(path)),
+		Declared::Symbol { module, name } => (module, name),
 	};
 	match stubs.module(&module)?.symbols.get(&name)? {
-		Symbol::Functions(overloads) => Some(rendered_signatures(&name, overloads, |function| &function.parameters)),
+		Symbol::Functions(overloads) => Some(Declaration::Function(rendered_signatures(
+			&name,
+			overloads,
+			|function| &function.parameters,
+		))),
 		Symbol::Class(_) => {
-			let class = class_type(&format!("{module}.{name}"));
+			let class = ReifiedClass(ClassId::new(&format!("{module}.{name}")), TypeArguments::default());
 			let (declaring, ctor) = ["__init__", "__new__"]
 				.into_iter()
 				.find_map(|ctor| Some((DeclaringClass::of(stubs, &class, ctor)?, ctor)))?;
 			let Symbol::Functions(overloads) = declaring.member(ctor)? else {
 				return None;
 			};
-			Some(rendered_signatures(&name, overloads, bound_parameters))
+			let head = parameterized_head(stubs, &module, &name);
+			Some(Declaration::Class(constructor_signatures(&head, overloads)))
 		}
-		Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+		Symbol::Variable(declaration) => Some(Declaration::Variable(match &declaration.type_expr {
+			Some(type_expr) => format!("{name}: {type_expr}"),
+			None => name.to_string(),
+		})),
+		// TODO: render an alias as what it points at, and a type variable with its bounds
+		Symbol::Alias(_) | Symbol::TypeVar(_) => None,
 	}
+}
+
+fn parameterized_head(stubs: &Stubs, module: &str, name: &str) -> String {
+	let parameters = stubs.type_parameters(module, name);
+	if parameters.is_empty() {
+		return name.to_string();
+	}
+	let mut head = format!("{name}[");
+	for (index, parameter) in parameters.iter().enumerate() {
+		if index > 0 {
+			head.push_str(", ");
+		}
+		head.push_str(parameter);
+	}
+	head.push(']');
+	head
 }
 
 fn rendered_signatures(
@@ -153,11 +225,24 @@ fn rendered_signatures(
 ) -> Vec<StubSignature> {
 	overloads
 		.iter()
-		.map(|function| signature_of(name, parameters(function), function))
+		.map(|function| {
+			let returns = match &function.returns {
+				Some(returns) => returns.to_string(),
+				None => "...".to_string(),
+			};
+			signature_of(name, parameters(function), function, Some(&returns))
+		})
 		.collect()
 }
 
-fn signature_of(name: &str, parameters: &[Parameter], function: &Function) -> StubSignature {
+fn constructor_signatures(name: &str, overloads: &[Function]) -> Vec<StubSignature> {
+	overloads
+		.iter()
+		.map(|function| signature_of(name, bound_parameters(function), function, None))
+		.collect()
+}
+
+fn signature_of(name: &str, parameters: &[Parameter], function: &Function, returns: Option<&str>) -> StubSignature {
 	let mut label = format!("{name}(");
 	let mut spans = vec![];
 	for (index, parameter) in parameters.iter().enumerate() {
@@ -169,9 +254,8 @@ fn signature_of(name: &str, parameters: &[Parameter], function: &Function) -> St
 		spans.push(start..label.len() as u32);
 	}
 	label.push(')');
-	match &function.returns {
-		Some(returns) => _ = write!(&mut label, " -> {returns}"),
-		None => label.push_str(" -> ..."),
+	if let Some(returns) = returns {
+		_ = write!(&mut label, " -> {returns}");
 	}
 	StubSignature {
 		label,
@@ -192,7 +276,7 @@ pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Opt
 				.iter()
 				.find(|function| accepts(&function.parameters, arguments.len()) && !refuses_every_argument(function))?;
 			let bound = inferred_bindings(stubs, &module, &chosen.parameters, arguments, Bindings::new());
-			type_of_expr(stubs, &module, chosen.returns.as_ref()?, &Type::Value, &bound)
+			type_of_expr(stubs, &module, chosen.returns.as_ref()?, None, &bound)
 		}
 		Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
 	}
@@ -200,24 +284,25 @@ pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Opt
 
 fn eval_ctor_rtype(stubs: &Stubs, module: &str, name: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
 	let qualified_name = format!("{module}.{name}");
-	let class = class_type(&qualified_name);
+	let reified = ReifiedClass(ClassId::new(&qualified_name), TypeArguments::default());
+	let class = Type::Class(reified.clone());
 	let Some((declaring, ctor)) = ["__init__", "__new__"]
 		.into_iter()
-		.find_map(|ctor| Some((DeclaringClass::of(stubs, &class, ctor)?, ctor)))
+		.find_map(|ctor| Some((DeclaringClass::of(stubs, &reified, ctor)?, ctor)))
 	else {
 		return Some(class);
 	};
 	let Some(Symbol::Functions(overloads)) = declaring.member(ctor) else {
 		return Some(class);
 	};
-	let Some(chosen) = declaring.chosen_overload(stubs, overloads, arguments, &class, &Bindings::new()) else {
+	let Some(chosen) = declaring.chosen_overload(stubs, overloads, arguments, &Bindings::new()) else {
 		return Some(class);
 	};
 	let bound = inferred_bindings(stubs, module, bound_parameters(chosen), arguments, Bindings::new());
 	let declared = (ctor == "__new__")
 		.then_some(chosen.returns.as_ref())
 		.flatten()
-		.and_then(|returns| declaring.type_of(stubs, returns, &class, &bound))
+		.and_then(|returns| declaring.type_of(stubs, returns, &bound))
 		.filter(|declared| !names_its_own_class(declared, &qualified_name));
 	Some(
 		declared
@@ -227,7 +312,7 @@ fn eval_ctor_rtype(stubs: &Stubs, module: &str, name: &str, arguments: &[Option<
 }
 
 fn names_its_own_class(declared: &Type, qualified_name: &str) -> bool {
-	matches!(declared, Type::Class(class, arguments) if arguments.is_empty() && *class == ClassId::new(qualified_name))
+	matches!(declared, Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() && *class == ClassId::new(qualified_name))
 }
 
 fn parameterized_class(stubs: &Stubs, module: &str, name: &str, bound: &Bindings) -> Option<Type> {
@@ -239,7 +324,10 @@ fn parameterized_class(stubs: &Stubs, module: &str, name: &str, bound: &Bindings
 		.iter()
 		.map(|parameter| type_cache().get_or_intern(bound.get(parameter).cloned().unwrap_or(Type::Value)))
 		.collect();
-	Some(Type::Class(ClassId::new(&format!("{module}.{name}")), arguments))
+	Some(Type::Class(ReifiedClass(
+		ClassId::new(&format!("{module}.{name}")),
+		arguments,
+	)))
 }
 
 fn inferred_bindings(
@@ -261,18 +349,20 @@ fn inferred_bindings(
 
 struct DeclaringClass {
 	mro: Box<[Ancestor]>,
+	class: ReifiedClass,
 	stub: Arc<StubModule>,
 }
 
 impl DeclaringClass {
-	fn of(stubs: &Stubs, receiver: &Type, name: &str) -> Option<Self> {
-		let Type::Class(class, _) = receiver else {
-			return None;
-		};
-		let (module, class) = class.qualified_name().rsplit_once('.')?;
-		let mro = stubs.member_of(module, class, name)?;
+	fn of(stubs: &Stubs, class: &ReifiedClass, name: &str) -> Option<Self> {
+		let (module, class_name) = class.0.qualified_name().rsplit_once('.')?;
+		let mro = stubs.member_of(module, class_name, name)?;
 		let stub = stubs.module(&mro.last()?.module)?;
-		Some(Self { mro, stub })
+		Some(Self {
+			mro,
+			class: class.clone(),
+			stub,
+		})
 	}
 	fn module(&self) -> Option<&str> {
 		Some(&self.mro.last()?.module)
@@ -283,18 +373,17 @@ impl DeclaringClass {
 		};
 		declared.members.get(name)
 	}
-	fn type_of(&self, stubs: &Stubs, type_expr: &TypeExpr, receiver: &Type, bindings: &Bindings) -> Option<Type> {
-		type_of_expr(stubs, &self.mro.last()?.module, type_expr, receiver, bindings)
+	fn type_of(&self, stubs: &Stubs, type_expr: &TypeExpr, bindings: &Bindings) -> Option<Type> {
+		type_of_expr(stubs, &self.mro.last()?.module, type_expr, Some(&self.class), bindings)
 	}
-	fn bindings(&self, stubs: &Stubs, receiver: &Type) -> Bindings {
-		bindings(stubs, &self.mro, receiver)
+	fn bindings(&self, stubs: &Stubs) -> Bindings {
+		bindings(stubs, &self.mro, &self.class)
 	}
 	fn chosen_overload<'a>(
 		&self,
 		stubs: &Stubs,
 		overloads: &'a [Function],
 		arguments: &[Option<TypeId>],
-		receiver: &Type,
 		bindings: &Bindings,
 	) -> Option<&'a Function> {
 		let callable = || {
@@ -303,17 +392,10 @@ impl DeclaringClass {
 			})
 		};
 		callable()
-			.find(|function| self.fits(stubs, function, arguments, receiver, bindings))
+			.find(|function| self.fits(stubs, function, arguments, bindings))
 			.or_else(|| callable().next())
 	}
-	fn fits(
-		&self,
-		stubs: &Stubs,
-		function: &Function,
-		arguments: &[Option<TypeId>],
-		receiver: &Type,
-		bindings: &Bindings,
-	) -> bool {
+	fn fits(&self, stubs: &Stubs, function: &Function, arguments: &[Option<TypeId>], bindings: &Bindings) -> bool {
 		for (parameter, argument) in bound_parameters(function).iter().zip(arguments) {
 			if matches!(parameter.kind, ParameterKind::Star | ParameterKind::DoubleStar) {
 				break;
@@ -327,7 +409,7 @@ impl DeclaringClass {
 			{
 				continue;
 			}
-			let Some(declared) = self.type_of(stubs, annotation, receiver, bindings) else {
+			let Some(declared) = self.type_of(stubs, annotation, bindings) else {
 				continue;
 			};
 			if type_cache().get_or_intern(declared) != *argument {
@@ -338,20 +420,19 @@ impl DeclaringClass {
 	}
 }
 
-fn bindings(stubs: &Stubs, mro: &[Ancestor], receiver: &Type) -> Bindings {
-	let Type::Class(_, arguments) = receiver else {
-		return Bindings::new();
-	};
+fn bindings(stubs: &Stubs, mro: &[Ancestor], class: &ReifiedClass) -> Bindings {
 	let Some(mut ancestor) = mro.first() else {
 		return Bindings::new();
 	};
-	let arguments = arguments.iter().map(|argument| type_cache().resolve(*argument).clone());
+	let arguments = class.1.iter().map(|argument| type_cache().resolve(*argument).clone());
 	let mut bindings = zip(stubs.type_parameters(&ancestor.module, &ancestor.class), arguments);
 	for next in &mro[1..] {
 		let arguments = ancestor
 			.base_arguments
 			.iter()
-			.map(|argument| type_of_expr(stubs, &ancestor.module, argument, receiver, &bindings).unwrap_or(Type::Value))
+			.map(|argument| {
+				type_of_expr(stubs, &ancestor.module, argument, Some(class), &bindings).unwrap_or(Type::Value)
+			})
 			.collect::<Vec<_>>();
 		bindings = zip(stubs.type_parameters(&next.module, &next.class), arguments);
 		ancestor = next;
@@ -371,11 +452,13 @@ fn bind_type_parameters(
 		return;
 	}
 	match annotation {
-		TypeExpr::Name(name) if declares_type_var(stubs, module, name) => {
+		TypeExpr::Name(name) if stubs.declares_type_var(module, name) => {
 			into.entry(name.clone()).or_insert_with(|| argument.clone());
 		}
 		TypeExpr::Generic(head, arguments) if last_segment(head) == "Callable" => {
-			let Type::Callable(returns) = argument else { return };
+			let Type::Callable(returns) = argument else {
+				return;
+			};
 			let (Some(declared), Some(returns)) = (arguments.last(), Some(type_cache().resolve(*returns))) else {
 				return;
 			};
@@ -387,7 +470,9 @@ fn bind_type_parameters(
 			}
 		}
 		TypeExpr::Generic(head, arguments) => {
-			let Type::Class(class, _) = argument else { return };
+			let Type::Class(class) = argument else {
+				return;
+			};
 			let Some(Declared::Symbol {
 				module: ancestor_module,
 				name: ancestor_class,
@@ -395,13 +480,13 @@ fn bind_type_parameters(
 			else {
 				return;
 			};
-			let Some((class_module, class_name)) = class.qualified_name().rsplit_once('.') else {
+			let Some((class_module, class_name)) = class.0.qualified_name().rsplit_once('.') else {
 				return;
 			};
 			let Some(mro) = stubs.ancestry(class_module, class_name, (&ancestor_module, &ancestor_class)) else {
 				return;
 			};
-			let resolved = bindings(stubs, &mro, argument);
+			let resolved = bindings(stubs, &mro, class);
 			let parameters = stubs.type_parameters(&ancestor_module, &ancestor_class);
 			for (nested, parameter) in arguments.iter().zip(parameters) {
 				if let Some(bound) = resolved.get(&parameter) {
@@ -415,7 +500,7 @@ fn bind_type_parameters(
 
 fn mentions_unbound_type_parameter(stubs: &Stubs, module: &str, expr: &TypeExpr, bindings: &Bindings) -> bool {
 	match expr {
-		TypeExpr::Name(name) => !bindings.contains_key(name) && declares_type_var(stubs, module, name),
+		TypeExpr::Name(name) => !bindings.contains_key(name) && stubs.declares_type_var(module, name),
 		TypeExpr::Generic(_, arguments) | TypeExpr::Union(arguments) | TypeExpr::Group(arguments) => arguments
 			.iter()
 			.any(|argument| mentions_unbound_type_parameter(stubs, module, argument, bindings)),
@@ -431,25 +516,13 @@ fn iterates_itself(argument: &Type, head: &str) -> bool {
 		)
 }
 
-fn declares_type_var(stubs: &Stubs, module: &str, name: &str) -> bool {
-	let Some(Declared::Symbol { module, name }) = stubs.declaration_of(module, name) else {
-		return false;
-	};
-	matches!(
-		stubs
-			.module(&module)
-			.as_deref()
-			.and_then(|stub| stub.symbols.get(&name)),
-		Some(Symbol::TypeVar(_))
-	)
-}
-
 fn zip(parameters: Box<[Arc<str>]>, arguments: impl IntoIterator<Item = Type>) -> Bindings {
 	parameters.into_iter().zip(arguments).collect()
 }
 
 fn refuses_every_argument(function: &Function) -> bool {
 	let Some(TypeExpr::Name(returns)) = &function.returns else {
+		// NB: only a bare name spells `Never` or `NoReturn`
 		return false;
 	};
 	matches!(returns.rsplit('.').next().unwrap_or(returns), "Never" | "NoReturn")
@@ -478,7 +551,7 @@ fn accepts(parameters: &[Parameter], arity: usize) -> bool {
 
 struct StubTypeResolver<'a> {
 	stubs: &'a Stubs,
-	receiver: &'a Type,
+	receiver: Option<&'a ReifiedClass>,
 	bindings: &'a Bindings,
 }
 
@@ -499,7 +572,7 @@ impl StubTypeResolver<'_> {
 			return Some(bound.clone());
 		}
 		match name {
-			"Self" => return Some(self.receiver.clone()),
+			"Self" => return Some(Type::Class(self.receiver?.clone())),
 			"Any" => return Some(Type::Value),
 			_ => {}
 		}
@@ -522,6 +595,7 @@ impl StubTypeResolver<'_> {
 			None => (prefix, None),
 		};
 		let Declared::Module(bound) = self.stubs.declaration_of(module, head)? else {
+			// TODO: a qualifier that names a class holds nested classes of its own
 			return None;
 		};
 		Some(match nested {
@@ -538,7 +612,7 @@ impl StubTypeResolver<'_> {
 			"Callable" => return None,
 			_ => {}
 		}
-		let Type::Class(class, _) = self.type_of_name(module, head, budget)? else {
+		let Type::Class(ReifiedClass(class, _)) = self.type_of_name(module, head, budget)? else {
 			return None;
 		};
 		let arguments = arguments
@@ -548,7 +622,7 @@ impl StubTypeResolver<'_> {
 		if class.is(class::TUPLE) {
 			return Some(Type::Tuple(arguments));
 		}
-		Some(Type::Class(class, arguments.into()))
+		Some(Type::Class(ReifiedClass(class, arguments.into_iter().collect())))
 	}
 	fn union(&self, module: &str, arms: &[TypeExpr], budget: u8) -> Option<Type> {
 		arms.iter()
@@ -575,7 +649,7 @@ fn literal(value: &str) -> Type {
 }
 
 fn class_type(qualified_name: &str) -> Type {
-	Type::Class(ClassId::new(qualified_name), Box::default())
+	Type::Class(ReifiedClass(ClassId::new(qualified_name), TypeArguments::default()))
 }
 
 fn last_segment(name: &str) -> &str {
@@ -588,6 +662,10 @@ mod tests {
 
 	use super::*;
 	use crate::test_utils::index::index_with_embedded_stubs;
+
+	fn reified(qualified_name: &str, arguments: &[TypeId]) -> ReifiedClass {
+		ReifiedClass(ClassId::new(qualified_name), arguments.into())
+	}
 
 	fn intern(type_: Type) -> super::super::TypeId {
 		type_cache().get_or_intern(type_)
@@ -620,14 +698,14 @@ mod tests {
 	fn reads_every_type_expression() {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
-		let receiver = Type::Model("foo".into());
-		let read = |expr: TypeExpr| type_of_expr(stubs, "datetime", &expr, &receiver, &Bindings::new());
+		let receiver = reified(class::DATE, &[]);
+		let read = |expr: TypeExpr| type_of_expr(stubs, "datetime", &expr, Some(&receiver), &Bindings::new());
 		let int = || class_type(class::INT);
 		let str_ = || class_type(class::STR);
 
 		assert_eq!(read(name("int")), Some(int()));
 		assert_eq!(read(name("date")), Some(class_type(class::DATE)));
-		assert_eq!(read(name("Self")), Some(receiver.clone()));
+		assert_eq!(read(name("Self")), Some(Type::Class(receiver.clone())));
 		assert_eq!(read(name("Any")), Some(Type::Value));
 		assert_eq!(read(name("nonexistent")), None);
 		assert_eq!(read(TypeExpr::Forward("date".into())), Some(class_type(class::DATE)));
@@ -656,11 +734,17 @@ mod tests {
 		assert_eq!(read(generic("Callable", [name("int")])), None);
 		assert_eq!(
 			read(generic("list", [name("str")])),
-			Some(Type::Class(ClassId::new(class::LIST), Box::new([intern(str_())])))
+			Some(Type::Class(ReifiedClass(
+				ClassId::new(class::LIST),
+				[intern(str_())].into()
+			)))
 		);
 		assert_eq!(
 			read(generic("list", [name("nonexistent")])),
-			Some(Type::Class(ClassId::new(class::LIST), Box::new([intern(Type::Value)])))
+			Some(Type::Class(ReifiedClass(
+				ClassId::new(class::LIST),
+				[intern(Type::Value)].into()
+			)))
 		);
 		assert_eq!(
 			read(generic("tuple", [name("int"), name("str")])),
@@ -676,7 +760,7 @@ mod tests {
 				index.stubs.get().unwrap(),
 				"builtins",
 				&name("BaseExceptionGroup"),
-				&Type::Value,
+				None,
 				&Bindings::new(),
 			)
 		};
@@ -692,16 +776,14 @@ mod tests {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
 		let str_ = || class_type(class::STR);
-		let generic_class =
-			|qualified_name, argument: Type| Type::Class(ClassId::new(qualified_name), Box::new([intern(argument)]));
-		let call = |receiver: Type, method: &str, arguments: &[Option<TypeId>]| {
-			eval_call_rtype(stubs, intern(receiver), method, arguments)
+		let call = |class: ReifiedClass, method: &str, arguments: &[Option<TypeId>]| {
+			eval_call_rtype(stubs, &class, method, arguments)
 		};
 
-		assert_eq!(call(generic_class(class::LIST, str_()), "pop", &[]), Some(str_()));
+		assert_eq!(call(reified(class::LIST, &[intern(str_())]), "pop", &[]), Some(str_()));
 		assert_eq!(
 			call(
-				generic_class(class::LIST, str_()),
+				reified(class::LIST, &[intern(str_())]),
 				"pop",
 				&[Some(intern(class_type(class::INT)))]
 			),
@@ -710,10 +792,7 @@ mod tests {
 		);
 		assert_eq!(
 			call(
-				Type::Class(
-					ClassId::new(class::DICT),
-					Box::new([intern(str_()), intern(class_type(class::INT))])
-				),
+				reified(class::DICT, &[intern(str_()), intern(class_type(class::INT))]),
 				"pop",
 				&[None]
 			),
@@ -721,17 +800,16 @@ mod tests {
 			"dict.pop must not be swallowed by the hardcoded items/get arm"
 		);
 		assert_eq!(
-			call(generic_class("collections.Counter", str_()), "get", &[None]),
+			call(reified("collections.Counter", &[intern(str_())]), "get", &[None]),
 			Some(class_type(class::INT)),
 			"Counter extends dict[_T, int], so its values are counts"
 		);
 		assert_eq!(
-			call(generic_class("collections.Counter", str_()), "popitem", &[]),
+			call(reified("collections.Counter", &[intern(str_())]), "popitem", &[]),
 			Some(Type::Tuple(vec![intern(str_()), intern(class_type(class::INT))])),
 			"Counter -> dict[_T, int] -> MutableMapping[_KT, _VT] rebinds at each ancestor"
 		);
-		assert_eq!(call(str_(), "not_a_method", &[]), None);
-		assert_eq!(call(Type::Value, "anything", &[]), None);
+		assert_eq!(call(reified(class::STR, &[]), "not_a_method", &[]), None);
 	}
 
 	#[test]
@@ -745,7 +823,7 @@ mod tests {
 			bound.sort_by(|left, right| left.0.cmp(&right.0));
 			bound
 		};
-		let list_of = |element: Type| Type::Class(ClassId::new(class::LIST), Box::new([intern(element)]));
+		let list_of = |element: Type| Type::Class(ReifiedClass(ClassId::new(class::LIST), [intern(element)].into()));
 		let str_ = || class_type(class::STR);
 		let iterable_of_t = || generic("Iterable", [name("_T1")]);
 
@@ -767,10 +845,10 @@ mod tests {
 		assert_eq!(
 			inferred(
 				iterable_of_t(),
-				Type::Class(
+				Type::Class(ReifiedClass(
 					ClassId::new(class::DICT),
-					Box::new([intern(str_()), intern(class_type(class::INT))])
-				)
+					[intern(str_()), intern(class_type(class::INT))].into()
+				))
 			),
 			[("_T1".into(), str_())],
 			"a dict is an Iterable of its keys"
@@ -802,8 +880,8 @@ mod tests {
 	fn renders_every_overload_of_a_method() {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
-		let labels = |receiver: Type, method| {
-			method_signatures(stubs, intern(receiver), method)
+		let labels = |class: &str, method| {
+			method_signatures(stubs, &reified(class, &[]), method)
 				.unwrap()
 				.into_iter()
 				.map(|signature| signature.label)
@@ -811,12 +889,12 @@ mod tests {
 		};
 
 		assert_eq!(
-			labels(class_type(class::LIST), "pop"),
+			labels(class::LIST, "pop"),
 			["pop(index: SupportsIndex = ...) -> _T"],
 			"the receiver is not a parameter"
 		);
 		assert_eq!(
-			labels(class_type(class::DATE), "__sub__"),
+			labels(class::DATE, "__sub__"),
 			[
 				"__sub__(value: datetime) -> Never",
 				"__sub__(value: Self) -> timedelta",
@@ -825,13 +903,13 @@ mod tests {
 			"every overload is offered, including the one a call would never choose"
 		);
 		assert!(
-			labels(class_type(class::STR), "format")
+			labels(class::STR, "format")
 				.iter()
 				.any(|label| label.contains("*args: object, **kwargs: object")),
 			"{:?}",
-			labels(class_type(class::STR), "format")
+			labels(class::STR, "format")
 		);
-		assert!(method_signatures(stubs, intern(class_type(class::DATE)), "not_a_member").is_none());
+		assert!(method_signatures(stubs, &reified(class::DATE, &[]), "not_a_member").is_none());
 	}
 
 	#[test]
@@ -839,8 +917,12 @@ mod tests {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
 		let labels = |qualified_name| {
-			declared_signatures(stubs, qualified_name)
-				.unwrap()
+			let Some(Declaration::Class(overloads) | Declaration::Function(overloads)) =
+				declaration_of(stubs, qualified_name)
+			else {
+				panic!("{qualified_name} is not a class or a function")
+			};
+			overloads
 				.into_iter()
 				.map(|signature| signature.label)
 				.collect::<Vec<_>>()
@@ -850,28 +932,31 @@ mod tests {
 		let timedelta = labels("datetime.timedelta");
 		assert!(
 			timedelta[0].starts_with("timedelta(days: float = ..., seconds: float = ...")
-				&& timedelta[0].ends_with("weeks: float = ...) -> Self"),
+				&& timedelta[0].ends_with("weeks: float = ...)"),
 			"{timedelta:?}"
 		);
 		assert_eq!(
 			labels("collections.Counter"),
 			[
-				"Counter(iterable: None = ...) -> None",
-				"Counter(iterable: None = ..., **kwargs: int) -> None",
-				"Counter(mapping: SupportsKeysAndGetItem[_T, int]) -> None",
-				"Counter(iterable: Iterable[_T]) -> None"
+				"Counter[_T](iterable: None = ...)",
+				"Counter[_T](iterable: None = ..., **kwargs: int)",
+				"Counter[_T](mapping: SupportsKeysAndGetItem[_T, int])",
+				"Counter[_T](iterable: Iterable[_T])"
 			],
-			"a class renders the overloads of its constructor"
+			"a class renders its type parameters and the overloads of its constructor"
 		);
-		assert!(declared_signatures(stubs, "builtins.not_a_name").is_none());
-		assert!(declared_signatures(stubs, "builtins.NotImplemented").is_none());
+		assert!(declaration_of(stubs, "builtins.not_a_name").is_none());
+		assert!(matches!(
+			declaration_of(stubs, "builtins.NotImplemented"),
+			Some(Declaration::Variable(_))
+		));
 	}
 
 	#[test]
 	fn spans_the_parameters_of_the_label_it_renders() {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
-		let signature = method_signatures(stubs, intern(class_type(class::STR)), "split")
+		let signature = method_signatures(stubs, &reified(class::STR, &[]), "split")
 			.unwrap()
 			.remove(0);
 		let spans = signature
@@ -891,7 +976,8 @@ mod tests {
 		let stubs = index.stubs.get().unwrap();
 		let date = || class_type(class::DATE);
 		let timedelta = || class_type("datetime.timedelta");
-		let subtract = |argument: Type| eval_call_rtype(stubs, intern(date()), "__sub__", &[Some(intern(argument))]);
+		let subtract =
+			|argument: Type| eval_call_rtype(stubs, &reified(class::DATE, &[]), "__sub__", &[Some(intern(argument))]);
 
 		assert_eq!(subtract(date()), Some(timedelta()));
 		assert_eq!(subtract(timedelta()), Some(date()));
@@ -906,14 +992,17 @@ mod tests {
 	fn reads_an_attribute_through_the_resolution_order() {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
-		let list_of_str = Type::Class(ClassId::new(class::LIST), Box::new([intern(class_type(class::STR))]));
+		let list_of_str = reified(class::LIST, &[intern(class_type(class::STR))]);
 		assert_eq!(
 			attribute_of(stubs, &list_of_str, "pop"),
-			Some(Type::PythonMethod(intern(list_of_str.clone()), "pop".into())),
+			Some(Type::PythonMethod(
+				intern(Type::Class(list_of_str.clone())),
+				"pop".into()
+			)),
 			"a plain method becomes callable, not a value"
 		);
 		assert_eq!(
-			attribute_of(stubs, &class_type(class::DATE), "year"),
+			attribute_of(stubs, &reified(class::DATE, &[]), "year"),
 			Some(class_type(class::INT))
 		);
 		assert_eq!(attribute_of(stubs, &list_of_str, "not_a_member"), None);
@@ -924,17 +1013,11 @@ mod tests {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
 		assert_eq!(
-			type_of_expr(stubs, "socket", &name("_socket.socket"), &Type::Value, &Bindings::new()),
+			type_of_expr(stubs, "socket", &name("_socket.socket"), None, &Bindings::new()),
 			Some(class_type("_socket.socket"))
 		);
 		assert_eq!(
-			type_of_expr(
-				stubs,
-				"datetime",
-				&name("time.struct_time"),
-				&Type::Value,
-				&Bindings::new()
-			),
+			type_of_expr(stubs, "datetime", &name("time.struct_time"), None, &Bindings::new()),
 			None,
 			"datetime declares a class named time, so time.struct_time names nothing"
 		);
@@ -945,7 +1028,7 @@ mod tests {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
 		assert_eq!(
-			type_of_expr(stubs, "datetime", &name("_TzInfo"), &Type::Value, &Bindings::new()),
+			type_of_expr(stubs, "datetime", &name("_TzInfo"), None, &Bindings::new()),
 			Some(class_type("datetime.tzinfo")),
 			"datetime aliases _TzInfo to tzinfo"
 		);

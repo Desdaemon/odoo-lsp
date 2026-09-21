@@ -15,6 +15,8 @@ use crate::utils::MaxVec;
 use crate::utils::*;
 use crate::xml::determine_csv_xmlid_subgroup;
 
+use super::imports::{ParsedSource, completion_list};
+use super::site::{CursorSite, site_at_offset};
 use super::*;
 
 /// Python extensions for item completions.
@@ -578,25 +580,48 @@ impl Backend {
 			}
 		}
 
-		let Some((model, needle, range)) = self.attribute_at_offset(offset, root, &contents) else {
-			return Ok(self.python_importable_completions(offset, ast.root_node(), &contents, rope, completions_limit));
-		};
-		let mut items = MaxVec::new(completions_limit);
-		self.index.complete_property_name(
-			needle,
-			range.map_unit(ByteOffset),
-			ImStr::from(model),
+		let file = ast.root_node();
+		let source = ParsedSource {
+			file,
+			contents: &contents,
 			rope,
-			None,
-			None,
-			false,
-			false,
-			&mut items,
-		)?;
-		Ok(Some(CompletionResponse::List(CompletionList {
-			is_incomplete: !items.has_space(),
-			items: items.into_inner(),
-		})))
+		};
+		let site = some!(site_at_offset(offset, file, &contents));
+		let names = SourceNames::of(&contents);
+		match site {
+			CursorSite::Import { site, needle, replaced } => {
+				Ok(self.complete_imported_name(&site, needle, replaced, rope, completions_limit))
+			}
+			CursorSite::Attribute {
+				receiver,
+				path,
+				member,
+				replaced,
+			} => match self.receiver_of(receiver, path, root, &contents, &names) {
+				Some(Receiver::Model(model)) => {
+					let mut items = MaxVec::new(completions_limit);
+					self.index.complete_property_name(
+						member,
+						replaced.map_unit(ByteOffset),
+						ImStr::from(model),
+						rope,
+						None,
+						None,
+						false,
+						false,
+						&mut items,
+					)?;
+					Ok(Some(completion_list(items)))
+				}
+				Some(Receiver::Module { module, import }) => {
+					Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit))
+				}
+				None => Ok(None),
+			},
+			CursorSite::Name { needle, replaced } => {
+				Ok(self.complete_importable_name(needle, replaced, source, completions_limit))
+			}
+		}
 	}
 	/// `range` is the entire range of the mapped **string**, quotes included.
 	///

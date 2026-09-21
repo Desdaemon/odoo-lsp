@@ -20,6 +20,8 @@ use xmlparser::{Token, Tokenizer};
 
 use crate::prelude::*;
 
+const ODOO_ADDONS: &str = "odoo.addons";
+
 pub use crate::component::{Component, ComponentName};
 use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelType};
 use crate::record::{Record, RecordMetadata};
@@ -84,7 +86,7 @@ pub struct Index {
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
-	pub stubs: OnceLock<Stubs>,
+	pub stubs: OnceLock<Arc<Stubs>>,
 }
 
 pub struct AstCacheItem {
@@ -143,11 +145,36 @@ impl Index {
 		}
 	}
 	pub fn install_stubs(&self, interpreter: python_stubs::Interpreter) {
-		let stubs = Stubs::new(interpreter);
+		let stubs = Arc::new(Stubs::new(interpreter));
 		for root in self.roots.iter() {
 			stubs.add_source(root.key());
 		}
 		_ = self.stubs.set(stubs);
+	}
+	pub fn index_importable_names(&self) {
+		let Some(stubs) = self
+			.stubs
+			.get()
+			.cloned()
+			.filter(|stubs| stubs.exported_names().is_none())
+		else {
+			return;
+		};
+		stubs.index_stdlib_names();
+		let mut owned_by_odoo = vec![ODOO_ADDONS.to_string()];
+		for root in self.roots.iter() {
+			owned_by_odoo.extend(root.values().map(|module| module.path.replace(['/', '\\'], ".")));
+		}
+		std::thread::spawn(move || {
+			let owned_by_odoo = owned_by_odoo.iter().map(String::as_str).collect::<Vec<_>>();
+			let started = std::time::Instant::now();
+			let indexed = stubs.index_installed_names(&owned_by_odoo);
+			info!(
+				"Indexed {} importable modules in {:?}",
+				indexed.module_count(),
+				started.elapsed()
+			);
+		});
 	}
 	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret)]
 	pub async fn add_root(&self, root: &Path, client: Option<Client>) -> anyhow::Result<()> {

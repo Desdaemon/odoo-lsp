@@ -103,13 +103,15 @@ pub mod index {
 	#[cfg(test)]
 	pub fn index_with_embedded_stubs(version: (u8, u8)) -> Index {
 		let index = Index::default();
-		_ = index.stubs.set(python_stubs::Stubs::new(python_stubs::Interpreter {
+		let stubs = std::sync::Arc::new(python_stubs::Stubs::new(python_stubs::Interpreter {
 			executable: Default::default(),
 			stdlib: Default::default(),
 			site: vec![],
 			version,
 			platform: "linux".into(),
 		}));
+		stubs.index_stdlib_names();
+		_ = index.stubs.set(stubs);
 		index
 	}
 }

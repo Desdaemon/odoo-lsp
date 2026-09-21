@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::stub::Symbol;
+use rayon::prelude::*;
+
+use crate::site::{SiteModule, site_modules};
+use crate::stub::{Import, Symbol};
 use crate::stubs::package_of;
 use crate::{Guards, StubModule, Version, typeshed};
 
@@ -26,31 +30,56 @@ pub struct ExportedNames {
 }
 
 impl ExportedNames {
-	pub fn of_typeshed(version: Version, platform: &str) -> Self {
-		let declarations = Declarations::read(version, platform);
-		let mut by_name = vec![];
-		let mut modules = vec![];
+	pub fn of(
+		version: Version,
+		platform: &str,
+		installed: &[PathBuf],
+		workspaces: &[PathBuf],
+		excluded: &[&str],
+	) -> Self {
+		let installed = site_modules(installed, workspaces, excluded);
+		let declarations = Declarations::read(version, platform, &installed);
+		let mut ranked = vec![];
+		let mut modules = (installed.iter())
+			.map(|found| found.dotted_path.clone())
+			.filter(|module| is_importable(module))
+			.collect::<Vec<_>>();
 		for module in declarations.public_modules() {
 			modules.push(module.clone());
-			by_name.extend(declarations.exposed_by(module).map(|(name, kind)| ExportedName {
-				name,
-				module: module.clone(),
-				kind,
+			let provenance = declarations.modules[module].provenance;
+			ranked.extend(declarations.exposed_by(module).map(|(name, kind)| {
+				(
+					provenance,
+					ExportedName {
+						name,
+						module: module.clone(),
+						kind,
+					},
+				)
 			}));
 		}
-		by_name.sort_unstable_by(|left, right| {
-			(left.name.as_ref(), rank(&left.module)).cmp(&(right.name.as_ref(), rank(&right.module)))
+		ranked.sort_unstable_by(|(left_from, left), (right_from, right)| {
+			(left.name.as_ref(), left_from, rank(&left.module)).cmp(&(
+				right.name.as_ref(),
+				right_from,
+				rank(&right.module),
+			))
 		});
+		let by_name = ranked.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>();
 		let mut by_module = by_name.clone();
 		by_module.sort_unstable_by(|left, right| {
 			(left.module.as_ref(), left.name.as_ref()).cmp(&(right.module.as_ref(), right.name.as_ref()))
 		});
 		modules.sort_unstable();
+		modules.dedup();
 		Self {
 			by_name: by_name.into_boxed_slice(),
 			by_module: by_module.into_boxed_slice(),
 			modules: modules.into_boxed_slice(),
 		}
+	}
+	pub fn module_count(&self) -> usize {
+		self.modules.len()
 	}
 	pub fn has_module(&self, module: &str) -> bool {
 		self.modules
@@ -82,50 +111,69 @@ impl ExportedNames {
 
 type Exposed = Arc<HashMap<Arc<str>, ExportKind>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Provenance {
+	Typeshed,
+	SiteStub,
+	SiteRuntime,
+}
+
 struct Declaration {
 	names: HashMap<Arc<str>, ExportKind>,
 	reexports: Vec<(Arc<str>, Arc<str>)>,
 	star_imports: Vec<Arc<str>>,
+	all: Option<Vec<Arc<str>>>,
+	provenance: Provenance,
 }
 
-struct Declarations {
+struct Declarations<'a> {
+	version: Version,
+	platform: &'a str,
+	unread: HashMap<&'a str, &'a SiteModule>,
 	modules: HashMap<Arc<str>, Declaration>,
+	indexed: Vec<Arc<str>>,
 	exposed: HashMap<Arc<str>, Exposed>,
 }
 
-impl Declarations {
-	fn read(version: Version, platform: &str) -> Self {
-		let available = (typeshed().modules())
-			.filter(|module| typeshed().available(module, version))
-			.map(Arc::<str>::from)
-			.collect::<Vec<_>>();
-		let mut modules = HashMap::with_capacity(available.len());
-		for module in available {
-			let Some(source) = typeshed().source(&module) else {
-				continue;
-			};
-			let guards = Guards {
-				source,
-				version: Some(version),
-				platform: Some(platform),
-			};
-			let package = package_of(&module, typeshed().is_package(&module));
-			let Some(parsed) = StubModule::parse_in_package(&guards, package) else {
-				continue;
-			};
-			modules.insert(module, declaration_of(parsed));
-		}
-		let mut this = Self {
+impl<'a> Declarations<'a> {
+	fn read(version: Version, platform: &'a str, installed: &'a [SiteModule]) -> Declarations<'a> {
+		let mut modules = read_site(version, platform, installed)
+			.into_iter()
+			.collect::<HashMap<_, _>>();
+		modules.extend(read_typeshed(version, platform));
+		let indexed = modules.keys().cloned().collect::<Vec<_>>();
+		let mut this = Declarations {
+			version,
+			platform,
+			unread: (installed.iter())
+				.filter(|found| !found.exports_indexed)
+				.map(|found| (&*found.dotted_path, found))
+				.collect(),
 			modules,
+			indexed,
 			exposed: HashMap::new(),
 		};
-		for module in this.modules.keys().cloned().collect::<Vec<_>>() {
+		for module in this.indexed.clone() {
 			this.resolve(&module, &mut HashSet::new());
 		}
 		this
 	}
 	fn public_modules(&self) -> impl Iterator<Item = &Arc<str>> {
-		(self.modules.keys()).filter(|module| module.split('.').all(is_public))
+		(self.indexed.iter()).filter(|module| is_importable(module))
+	}
+	fn pull_in(&mut self, module: &Arc<str>) -> bool {
+		let Some(found) = self.unread.remove(&**module) else {
+			return false;
+		};
+		let Ok(source) = std::fs::read_to_string(&found.file) else {
+			return false;
+		};
+		let package = package_of(module, found.package);
+		let Some(parsed) = parse(&source, package, self.version, self.platform) else {
+			return false;
+		};
+		(self.modules).insert(module.clone(), declaration_of(parsed, package, provenance_of(found)));
+		true
 	}
 	fn exposed_by(&self, module: &Arc<str>) -> impl Iterator<Item = (Arc<str>, ExportKind)> {
 		(self.exposed.get(module).into_iter())
@@ -139,12 +187,14 @@ impl Declarations {
 		if !visiting.insert(module.clone()) {
 			return Exposed::default();
 		}
-		let Some(declaration) = self.modules.get(module) else {
+		if !self.modules.contains_key(module) && !self.pull_in(module) {
 			return Exposed::default();
-		};
+		}
+		let declaration = &self.modules[module];
 		let mut names = declaration.names.clone();
 		let reexports = declaration.reexports.clone();
 		let star_imports = declaration.star_imports.clone();
+		let listed = declaration.all.clone();
 		for (name, origin) in reexports {
 			let Some(&kind) = self.resolve(&origin, visiting).get(&name) else {
 				continue;
@@ -158,28 +208,98 @@ impl Declarations {
 					.map(|(name, &kind)| (name.clone(), kind)),
 			);
 		}
+		if let Some(listed) = listed {
+			names = (listed.into_iter())
+				.filter_map(|name| {
+					let kind = *names.get(&name)?;
+					Some((name, kind))
+				})
+				.collect();
+		}
 		let exposed = Exposed::new(names);
 		self.exposed.insert(module.clone(), exposed.clone());
 		exposed
 	}
 }
 
-fn declaration_of(parsed: StubModule) -> Declaration {
+fn read_typeshed(version: Version, platform: &str) -> Vec<(Arc<str>, Declaration)> {
+	let available = (typeshed().modules())
+		.filter(|module| typeshed().available(module, version))
+		.collect::<Vec<_>>();
+	(available.into_par_iter())
+		.filter_map(|module| {
+			let source = typeshed().source(module)?;
+			let package = package_of(module, typeshed().is_package(module));
+			let parsed = parse(source, package, version, platform)?;
+			Some((module.into(), declaration_of(parsed, package, Provenance::Typeshed)))
+		})
+		.collect()
+}
+
+fn read_site(version: Version, platform: &str, installed: &[SiteModule]) -> Vec<(Arc<str>, Declaration)> {
+	(installed.par_iter())
+		.filter(|found| found.exports_indexed)
+		.filter_map(|found| {
+			let source = std::fs::read_to_string(&found.file).ok()?;
+			let package = package_of(&found.dotted_path, found.package);
+			let parsed = parse(&source, package, version, platform)?;
+			let declaration = declaration_of(parsed, package, provenance_of(found));
+			Some((found.dotted_path.clone(), declaration))
+		})
+		.collect()
+}
+
+fn provenance_of(found: &SiteModule) -> Provenance {
+	match found.file.extension().is_some_and(|extension| extension == "pyi") {
+		true => Provenance::SiteStub,
+		false => Provenance::SiteRuntime,
+	}
+}
+
+fn parse(source: &str, package: Option<&str>, version: Version, platform: &str) -> Option<StubModule> {
+	StubModule::parse_in_package(
+		&Guards {
+			source,
+			version: Some(version),
+			platform: Some(platform),
+		},
+		package,
+	)
+}
+
+fn declaration_of(parsed: StubModule, package: Option<&str>, provenance: Provenance) -> Declaration {
 	let names = (parsed.symbols.into_iter())
 		.filter(|(name, _)| is_public(name))
 		.filter_map(|(name, symbol)| Some((name, kind_of(&symbol)?)))
 		.collect();
 	let reexports = (parsed.imports.into_iter())
 		.filter_map(|import| {
-			let name = import.name.or_else(|| Some(import.module.split('.').next()?.into()))?;
-			(import.alias.as_deref() == Some(&name) && is_public(&name)).then_some((name, import.module))
+			let name = bound_name(&import)?;
+			(is_public(&name) && is_reexport(&import, &name, package, provenance)).then_some((name, import.module))
 		})
 		.collect();
 	Declaration {
 		names,
 		reexports,
 		star_imports: parsed.star_imports,
+		all: (provenance == Provenance::SiteRuntime).then_some(parsed.all).flatten(),
+		provenance,
 	}
+}
+
+fn bound_name(import: &Import) -> Option<Arc<str>> {
+	(import.name.clone()).or_else(|| Some(import.module.split('.').next()?.into()))
+}
+
+fn is_reexport(import: &Import, name: &Arc<str>, package: Option<&str>, provenance: Provenance) -> bool {
+	if import.alias.as_ref() == Some(name) {
+		return true;
+	}
+	provenance == Provenance::SiteRuntime && package.is_some_and(|package| within(package, &import.module))
+}
+
+fn within(package: &str, module: &str) -> bool {
+	(module.strip_prefix(package)).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 fn kind_of(symbol: &Symbol) -> Option<ExportKind> {
@@ -193,6 +313,10 @@ fn kind_of(symbol: &Symbol) -> Option<ExportKind> {
 
 fn is_public(name: &str) -> bool {
 	!name.starts_with('_')
+}
+
+fn is_importable(module: &str) -> bool {
+	module.split('.').all(is_public)
 }
 
 fn rank(module: &str) -> (u8, usize, usize, &str) {
@@ -209,7 +333,7 @@ mod tests {
 	use super::*;
 
 	fn exports() -> ExportedNames {
-		ExportedNames::of_typeshed((3, 12), "linux")
+		ExportedNames::of((3, 12), "linux", &[], &[], &[])
 	}
 
 	fn modules_of<'a>(exports: &'a ExportedNames, name: &str) -> Vec<&'a str> {
@@ -223,6 +347,72 @@ mod tests {
 		(exports.starting_with(name).iter())
 			.find(|entry| &*entry.name == name && &*entry.module == module)
 			.map(|entry| entry.kind)
+	}
+
+	fn fixture() -> PathBuf {
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages")
+	}
+
+	fn installed() -> ExportedNames {
+		ExportedNames::of((3, 12), "linux", &[fixture()], &[], &[])
+	}
+
+	fn members(exports: &ExportedNames, module: &str) -> Vec<String> {
+		let mut names = (exports.members_of(module, "").iter())
+			.map(|entry| entry.name.to_string())
+			.collect::<Vec<_>>();
+		names.sort();
+		names
+	}
+
+	#[test]
+	fn exposes_what_a_package_imports_from_inside_itself() {
+		let exports = installed();
+		assert_eq!(members(&exports, "fizz"), ["brew", "hidden_helper"]);
+		assert!(
+			!members(&exports, "fizz").contains(&"Optional".to_string()),
+			"typing is outside the package"
+		);
+	}
+
+	#[test]
+	fn honours_the_all_of_a_runtime_module() {
+		assert_eq!(members(&installed(), "buzz"), ["Kettle"]);
+	}
+
+	#[test]
+	fn reads_a_stub_beside_its_implementation_under_stub_rules() {
+		let exports = installed();
+		assert_eq!(
+			members(&exports, "gadget"),
+			["Gizmo", "Optional"],
+			"Runtime is shadowed"
+		);
+	}
+
+	#[test]
+	fn withholds_a_private_installed_module() {
+		let exports = installed();
+		assert!(!exports.has_module("_private"));
+		assert!(!exports.has_module("fizz._inner"));
+	}
+
+	#[test]
+	fn lists_an_installed_submodule_without_indexing_its_names() {
+		let exports = installed();
+		assert!(exports.has_module("fizz.api"));
+		assert_eq!(exports.submodules_of("fizz", ""), ["api", "deep"]);
+		assert!(members(&exports, "fizz.api").is_empty());
+
+		let workspace = ExportedNames::of((3, 12), "linux", &[], &[fixture()], &[]);
+		assert_eq!(members(&workspace, "fizz.api"), ["brew"]);
+	}
+
+	#[test]
+	fn ranks_a_stdlib_name_above_an_installed_one() {
+		let exports = installed();
+		assert!(modules_of(&exports, "Optional").contains(&"gadget"));
+		assert_eq!(modules_of(&exports, "Optional").first(), Some(&"typing"));
 	}
 
 	#[test]
@@ -267,7 +457,7 @@ mod tests {
 	#[test]
 	fn honours_the_availability_of_a_module() {
 		assert!(modules_of(&exports(), "TOMLDecodeError").contains(&"tomllib"));
-		let older = ExportedNames::of_typeshed((3, 10), "linux");
+		let older = ExportedNames::of((3, 10), "linux", &[], &[], &[]);
 		assert!(modules_of(&older, "TOMLDecodeError").is_empty());
 	}
 

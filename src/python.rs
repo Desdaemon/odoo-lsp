@@ -11,7 +11,9 @@ use ts_macros::query;
 
 use crate::prelude::*;
 
-use crate::analyze::{SourceNames, StubSignature, Type, TypeId, declared_signatures, method_signatures, type_cache};
+use crate::analyze::{
+	Binding, Declaration, SourceNames, StubSignature, Type, TypeId, declaration_of, method_signatures, type_cache,
+};
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType};
 use crate::xml::determine_csv_xmlid_subgroup;
@@ -20,6 +22,9 @@ use crate::{backend::Backend, backend::Text};
 mod completions;
 mod diagnostics;
 mod imports;
+mod site;
+
+use site::{CursorSite, site_at_offset};
 
 #[cfg(test)]
 mod tests;
@@ -173,6 +178,130 @@ query! {
   name: (aliased_import
     name: (dotted_name) @IMPORT_NAME
     alias: (identifier) @IMPORT_ALIAS))
+}
+
+/// Where a name is spelled out, which decides what it can resolve to.
+enum SpelledName<'out> {
+	/// `import os.pa^th`, `from odoo import mod^els`
+	Imported { dotted: Node<'out>, name: Node<'out> },
+	/// `os.path.jo^in`
+	Member { receiver: Node<'out>, name: Node<'out> },
+	/// `cha^in`
+	Bare(Node<'out>),
+}
+
+fn spelled_name<'out>(needle: Node<'out>) -> Option<SpelledName<'out>> {
+	let name = match needle.kind() {
+		"identifier" => needle,
+		"attribute" => needle.child_by_field_name("attribute")?,
+		// TODO: sign a call or a subscript by what its callee resolves to
+		_ => return None,
+	};
+	let Some(parent) = name.parent() else {
+		return Some(SpelledName::Bare(name));
+	};
+	match parent.kind() {
+		"dotted_name" => Some(SpelledName::Imported { dotted: parent, name }),
+		"attribute" if parent.child_by_field_name("attribute") == Some(name) => Some(SpelledName::Member {
+			receiver: parent.child_by_field_name("object")?,
+			name,
+		}),
+		// TODO: a parameter or a keyword argument names nothing that can be declared elsewhere
+		_ => Some(SpelledName::Bare(name)),
+	}
+}
+
+fn imported_path(dotted: Node, name: Node, contents: &str) -> Option<String> {
+	let spelled = &contents[dotted.start_byte()..name.end_byte()];
+	let statement = match dotted.parent()? {
+		aliased if aliased.kind() == "aliased_import" => aliased.parent()?,
+		statement => statement,
+	};
+	let origin = (statement.kind() == "import_from_statement")
+		.then(|| statement.child_by_field_name("module_name"))
+		.flatten()
+		.filter(|module_name| *module_name != dotted);
+	Some(match origin {
+		Some(origin) => format!("{}.{spelled}", &contents[origin.byte_range()]),
+		None => spelled.to_string(),
+	})
+}
+
+// TODO: a typed local could offer the attributes of its stub
+enum Receiver<'a> {
+	Model(&'a str),
+	Module {
+		module: Cow<'a, str>,
+		import: Option<&'a str>,
+	},
+}
+
+impl Backend {
+	fn declared_name<'a>(
+		&self,
+		needle: Node,
+		root: Node,
+		contents: &'a str,
+		names: &'a SourceNames,
+	) -> Option<Cow<'a, str>> {
+		match spelled_name(needle)? {
+			SpelledName::Imported { dotted, name } => Some(Cow::Owned(imported_path(dotted, name, contents)?)),
+			SpelledName::Member { receiver, name } => {
+				let path = dotted_name(receiver, contents);
+				match self.receiver_of(receiver, path, root, contents, names)? {
+					Receiver::Module { module, import: None } => {
+						Some(Cow::Owned(format!("{module}.{}", &contents[name.byte_range()])))
+					}
+					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) => None,
+				}
+			}
+			SpelledName::Bare(name) => names.qualified_declaration(&contents[name.byte_range()]),
+		}
+	}
+	fn receiver_of<'a>(
+		&self,
+		receiver: Node,
+		path: Option<&'a str>,
+		root: Node,
+		contents: &str,
+		names: &'a SourceNames,
+	) -> Option<Receiver<'a>> {
+		if let Some(model) = (self.index).model_of_range(root, receiver.byte_range().map_unit(ByteOffset), contents) {
+			return Some(Receiver::Model(_R(model)));
+		}
+		let path = path?;
+		match names.binding_of_head(path) {
+			Binding::Imported(module) => Some(Receiver::Module { module, import: None }),
+			Binding::Declared => None,
+			Binding::Free => (self.index.stubs.get())
+				.and_then(|stubs| stubs.exported_names())
+				.is_some_and(|exports| exports.has_module(path))
+				.then_some(Receiver::Module {
+					module: Cow::Borrowed(path),
+					import: Some(path),
+				}),
+		}
+	}
+}
+
+fn enclosing_dotted_name(member: Node, dot: usize) -> Node {
+	let mut name = member;
+	while let Some(outer) = (name.parent()).filter(|parent| parent.kind() == "attribute" && parent.end_byte() <= dot) {
+		name = outer;
+	}
+	name
+}
+
+fn dotted_name<'text>(node: Node, contents: &'text str) -> Option<&'text str> {
+	match node.kind() {
+		"identifier" => Some(&contents[node.byte_range()]),
+		"attribute" => {
+			dotted_name(node.child_by_field_name("object")?, contents)?;
+			let member = node.child_by_field_name("attribute")?;
+			(member.kind() == "identifier").then(|| &contents[node.byte_range()])
+		}
+		_ => None,
+	}
 }
 
 /// Field descriptors that we are interested in providing support.
@@ -755,22 +884,16 @@ impl Backend {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents));
-		self.index.jump_def_property_name(prop, model)
-	}
-	/// Resolves the attribute and the object's model at the cursor offset
-	/// using [`model_of_range`][Index::model_of_range].
-	///
-	/// Returns `(model, property, range)`.
-	fn attribute_at_offset<'out>(
-		&'out self,
-		offset: usize,
-		root: Node<'out>,
-		contents: &'out str,
-	) -> Option<(&'out str, &'out str, core::ops::Range<usize>)> {
-		let (lhs, field, range) = Self::attribute_node_at_offset(offset, root, contents)?;
-		let model = (self.index).model_of_range(root, lhs.byte_range().map_unit(ByteOffset), contents)?;
-		Some((_R(model), field, range))
+		let names = SourceNames::of(&contents);
+		match some!(site_at_offset(offset, root_node, &contents)) {
+			CursorSite::Attribute {
+				receiver, path, member, ..
+			} => match self.receiver_of(receiver, path, root, &contents, &names) {
+				Some(Receiver::Model(model)) => self.index.jump_def_property_name(member, model),
+				Some(Receiver::Module { .. }) | None => Ok(None),
+			},
+			CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
+		}
 	}
 	/// Resolves the attribute at the cursor offset.
 	/// Returns `(object, field, range)`
@@ -806,7 +929,7 @@ impl Backend {
 			// We cannot depend on prev_named_sibling because the AST may be all messed up
 			let idx = contents[..=offset].bytes().rposition(|c| c == b'.')?;
 			let ident = contents[..=idx].bytes().rposition(|c| c.is_ascii_alphanumeric())?;
-			lhs = root.descendant_for_byte_range(ident, ident)?;
+			lhs = enclosing_dotted_name(root.descendant_for_byte_range(ident, ident)?, idx);
 			rhs = lhs.python_next_named_sibling().and_then(|attr| match attr.kind() {
 				"identifier" => Some(attr),
 				"attribute" => attr.child_by_field_name("attribute"),
@@ -820,11 +943,6 @@ impl Backend {
 				Some(parent) if parent.kind() == "attribute" => {
 					lhs = parent.child_by_field_name("object")?;
 					rhs = Some(cursor_node);
-				}
-				Some(parent) if parent.kind() == "ERROR" => {
-					// (ERROR (_) @cursor_node)
-					lhs = cursor_node;
-					rhs = None;
 				}
 				_ => return None,
 			}
@@ -978,8 +1096,16 @@ impl Backend {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents));
-		self.index.method_references(prop, model)
+		let names = SourceNames::of(&contents);
+		match some!(site_at_offset(offset, root_node, &contents)) {
+			CursorSite::Attribute {
+				receiver, path, member, ..
+			} => match self.receiver_of(receiver, path, root, &contents, &names) {
+				Some(Receiver::Model(model)) => self.index.method_references(member, model),
+				Some(Receiver::Module { .. }) | None => Ok(None),
+			},
+			CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
+		}
 	}
 
 	pub fn python_hover(&self, params: HoverParams, rope: RopeSlice<'_>) -> anyhow::Result<Option<Hover>> {
@@ -1178,9 +1304,21 @@ impl Backend {
 				}
 			}
 		}
-		if let Some((model, prop, range)) = self.attribute_at_offset(offset, root, &contents) {
-			let lsp_range = Some(rope_conv(range.map_unit(ByteOffset), rope));
-			return self.index.hover_property_name(prop, model, lsp_range);
+		let names = SourceNames::of(&contents);
+		match site_at_offset(offset, ast.root_node(), &contents) {
+			Some(CursorSite::Attribute {
+				receiver,
+				path,
+				member,
+				replaced,
+			}) => match self.receiver_of(receiver, path, root, &contents, &names) {
+				Some(Receiver::Model(model)) => {
+					let lsp_range = Some(rope_conv(replaced.map_unit(ByteOffset), rope));
+					return self.index.hover_property_name(member, model, lsp_range);
+				}
+				Some(Receiver::Module { .. }) | None => {}
+			},
+			Some(CursorSite::Import { .. } | CursorSite::Name { .. }) | None => {}
 		}
 
 		// No matches, assume arbitrary expression.
@@ -1190,7 +1328,7 @@ impl Backend {
 		let Some((type_, scope)) =
 			(self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
 		else {
-			return Ok(self.declared_hover(needle, &contents, lsp_range));
+			return Ok(self.declared_hover(needle, root, &contents, lsp_range));
 		};
 		if let Some(model) = self.index.try_resolve_model(type_cache().resolve(type_), &scope) {
 			let model = _R(model);
@@ -1257,7 +1395,7 @@ impl Backend {
 		let Some((tid, _)) =
 			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
 		else {
-			let overloads = some!(self.declared_at(callee, &contents));
+			let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
 			return Ok(Some(help_of(overloads, arity, active_parameter)));
 		};
 		let Type::Method(model_key, method) = type_cache().resolve(tid) else {
@@ -1317,26 +1455,41 @@ impl Backend {
 		arity: usize,
 		active_parameter: Option<u32>,
 	) -> Option<SignatureHelp> {
-		let Type::PythonMethod(receiver, method) = type_cache().resolve(callee) else {
-			return None;
+		let stubs = self.index.stubs.get()?;
+		let overloads = match type_cache().resolve(callee) {
+			Type::PythonMethod(receiver, method) => {
+				let Type::Class(class) = type_cache().resolve(receiver) else {
+					return None;
+				};
+				method_signatures(stubs, class, method)?
+			}
+			// TODO: sign an instance by its `__call__`, and a callable binding by what it was annotated with
+			Type::Class(..)
+			| Type::Callable(_)
+			| Type::Env
+			| Type::RefFn
+			| Type::ModelFn(_)
+			| Type::Model(_)
+			| Type::Super
+			| Type::Method(..)
+			| Type::HttpRequest
+			| Type::DictBag(_)
+			| Type::Tuple(_)
+			| Type::Value => return None,
 		};
-		let overloads = method_signatures(self.index.stubs.get()?, *receiver, method)?;
 		Some(help_of(overloads, arity, active_parameter))
 	}
-	fn declared_at(&self, needle: Node, contents: &str) -> Option<Vec<StubSignature>> {
-		if needle.kind() != "identifier" {
-			return None;
-		}
+	fn declared_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
 		let names = SourceNames::of(contents);
-		let qualified_name = names.qualified_declaration(&contents[needle.byte_range()])?;
-		declared_signatures(self.index.stubs.get()?, &qualified_name)
+		let qualified_name = self.declared_name(needle, root, contents, &names)?;
+		match declaration_of(self.index.stubs.get()?, &qualified_name)? {
+			Declaration::Class(overloads) | Declaration::Function(overloads) => Some(overloads),
+			Declaration::Module(_) | Declaration::Variable(_) => None,
+		}
 	}
-	fn declared_hover(&self, needle: Node, contents: &str, range: Range) -> Option<Hover> {
-		if needle.kind() != "identifier" {
-			return None;
-		}
+	fn declared_hover(&self, needle: Node, root: Node, contents: &str, range: Range) -> Option<Hover> {
 		let names = SourceNames::of(contents);
-		let qualified_name = names.qualified_declaration(&contents[needle.byte_range()])?;
+		let qualified_name = self.declared_name(needle, root, contents, &names)?;
 		Some(Hover {
 			range: Some(range),
 			contents: HoverContents::Markup(MarkupContent {

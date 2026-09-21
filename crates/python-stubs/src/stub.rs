@@ -147,6 +147,7 @@ pub struct StubModule {
 	pub symbols: HashMap<Arc<str>, Symbol>,
 	pub imports: Vec<Import>,
 	pub star_imports: Vec<Arc<str>>,
+	pub all: Option<Vec<Arc<str>>>,
 }
 
 impl StubModule {
@@ -177,6 +178,9 @@ impl StubModule {
 		}
 		self.imports.extend(other.imports);
 		self.star_imports.extend(other.star_imports);
+		if other.all.is_some() {
+			self.all = other.all;
+		}
 	}
 }
 
@@ -360,9 +364,11 @@ impl<'a> Reader<'a> {
 		let Some(assignment) = operand(statement, 0) else {
 			return;
 		};
-		if assignment.kind() != "assignment" {
-			return;
-		}
+		let extending = match assignment.kind() {
+			"assignment" => false,
+			"augmented_assignment" => true,
+			_ => return,
+		};
 		let Some(target) = assignment.child_by_field_name("left") else {
 			return;
 		};
@@ -371,6 +377,10 @@ impl<'a> Reader<'a> {
 		}
 		let name = self.guards.text(target);
 		if name == "__all__" {
+			self.read_exported_names(assignment, extending, module);
+			return;
+		}
+		if extending {
 			return;
 		}
 		let name = name.into();
@@ -512,6 +522,22 @@ impl<'a> Reader<'a> {
 			.filter(|child| !child.is_extra())
 			.filter_map(|child| self.read_type(child))
 			.collect()
+	}
+	fn read_exported_names(&self, assignment: Node, extending: bool, module: &mut StubModule) {
+		let Some(value) = assignment.child_by_field_name("right") else {
+			return;
+		};
+		if !matches!(value.kind(), "list" | "tuple") {
+			return;
+		}
+		let mut cursor = value.walk();
+		let listed = (value.named_children(&mut cursor))
+			.filter(|node| node.kind() == "string")
+			.filter_map(|node| self.string_content(node));
+		match &mut module.all {
+			Some(all) if extending => all.extend(listed),
+			all => *all = Some(listed.collect()),
+		}
 	}
 	fn string_content(&self, node: Node) -> Option<Arc<str>> {
 		let mut cursor = node.walk();

@@ -185,6 +185,7 @@ impl LanguageServer for Backend {
 				error!("could not add root {}:\n{err}", ws.display());
 			}
 		}
+		self.index.index_importable_names();
 	}
 	#[instrument(skip_all, ret, fields(uri=params.text_document.uri.as_str()))]
 	async fn did_open(&self, params: DidOpenTextDocumentParams) {

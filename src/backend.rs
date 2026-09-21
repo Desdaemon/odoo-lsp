@@ -21,7 +21,9 @@ use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::*;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-use crate::analyze::{Scope, StubSignature, Type, TypeId, declared_signatures, method_signatures, type_cache};
+use crate::analyze::{
+	Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, method_signatures, type_cache,
+};
 use crate::prelude::*;
 
 use crate::component::{Prop, PropDescriptor};
@@ -572,6 +574,9 @@ impl Backend {
 					executable.display()
 				);
 				self.index.install_stubs(interpreter);
+				if !self.root_setup.should_wait() {
+					self.index.index_importable_names();
+				}
 			}
 			Err(err) => warn!("Could not probe {}: {err}", executable.display()),
 		}
@@ -927,13 +932,22 @@ impl Index {
 
 		Some(())
 	}
-	pub fn stub_docstring(&self, receiver: TypeId, method: &str) -> Option<String> {
-		let overloads = method_signatures(self.stubs.get()?, receiver, method)?;
+	pub fn stub_docstring(&self, class: &ReifiedClass, method: &str) -> Option<String> {
+		let overloads = method_signatures(self.stubs.get()?, class, method)?;
 		Some(signature_docstring("method", &overloads.into_iter().next()?))
 	}
 	pub fn declared_docstring(&self, qualified_name: &str) -> Option<String> {
-		let overloads = declared_signatures(self.stubs.get()?, qualified_name)?;
-		Some(signature_docstring("function", &overloads.into_iter().next()?))
+		let stubs = self.stubs.get()?;
+		match declaration_of(stubs, qualified_name)? {
+			Declaration::Module(module) => Some(declaration_docstring("module", &module, None)),
+			Declaration::Variable(declaration) => Some(declaration_docstring("variable", &declaration, None)),
+			Declaration::Class(overloads) => {
+				overload_docstring("class", overloads, |signature| signature.label.clone())
+			}
+			Declaration::Function(overloads) => {
+				overload_docstring("function", overloads, |signature| format!("def {}", signature.label))
+			}
+		}
 	}
 	pub fn method_docstring(&self, name: &str, method: &Method, rtype: Option<&str>) -> String {
 		let origin_fragment = match method.locations.as_slice() {
@@ -990,7 +1004,8 @@ impl Index {
 		range: Option<Range>,
 	) -> anyhow::Result<Option<Hover>> {
 		if let Type::PythonMethod(receiver, method) = type_cache().resolve(type_)
-			&& let Some(value) = self.stub_docstring(*receiver, method)
+			&& let Type::Class(class) = type_cache().resolve(receiver)
+			&& let Some(value) = self.stub_docstring(class, method)
 		{
 			return Ok(Some(Hover {
 				range,
@@ -1468,7 +1483,10 @@ impl Index {
 impl Text {
 	/// Returns None if not a delta, the resulting range is empty, or if any change cannot be mapped.
 	fn damage_zone(&self, old_rope: Option<&Rope>, seed: Option<ByteRange>) -> Option<ByteRange> {
-		let Self::Delta(deltas) = self else { return None };
+		let deltas = match self {
+			Self::Full(_) => return None,
+			Self::Delta(deltas) => deltas,
+		};
 		let edits = input_edits(old_rope?.clone(), deltas).ok()?;
 		let mut damaged = (seed.clone().map(|zone| zone.erase()).into_iter()).collect::<Vec<_>>();
 		for edit in edits {
@@ -1525,8 +1543,35 @@ fn point_of(rope: RopeSlice<'_>, byte: usize) -> Point {
 mod tests;
 
 fn signature_docstring(kind: &str, signature: &StubSignature) -> String {
+	declaration_docstring(
+		kind,
+		&format!("def {}", signature.label),
+		signature.docstring.as_deref(),
+	)
+}
+
+fn overload_docstring(
+	kind: &str,
+	overloads: Vec<StubSignature>,
+	head: impl FnOnce(&StubSignature) -> String,
+) -> Option<String> {
+	let shadowed = overloads.len().saturating_sub(1);
+	let signature = overloads.into_iter().next()?;
+	let declaration = match shadowed {
+		0 => head(&signature),
+		1 => format!("{}\n+1 overload", head(&signature)),
+		shadowed => format!("{}\n+{shadowed} overloads", head(&signature)),
+	};
+	Some(declaration_docstring(
+		kind,
+		&declaration,
+		signature.docstring.as_deref(),
+	))
+}
+
+fn declaration_docstring(kind: &str, declaration: &str, docstring: Option<&str>) -> String {
 	fomat! {
-		"```python\n(" (kind) ") def " (signature.label) "\n```\n"
-		if let Some(help) = &signature.docstring { (help) }
+		"```python\n(" (kind) ") " (declaration) "\n```\n"
+		if let Some(help) = docstring { (help) }
 	}
 }

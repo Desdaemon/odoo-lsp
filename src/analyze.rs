@@ -4,7 +4,9 @@
 use core::borrow::Borrow;
 use std::{
 	fmt::{Debug, Write},
-	ops::ControlFlow,
+	hash::{Hash, Hasher},
+	num::NonZero,
+	ops::{ControlFlow, Deref},
 	sync::{Arc, OnceLock, atomic::Ordering},
 };
 
@@ -26,7 +28,7 @@ use ts_macros::query;
 mod scope;
 mod stub_types;
 pub use scope::Scope;
-pub(crate) use stub_types::{SourceNames, StubSignature, declared_signatures, method_signatures};
+pub(crate) use stub_types::{Binding, Declaration, SourceNames, StubSignature, declaration_of, method_signatures};
 
 pub fn type_cache() -> &'static TypeCache {
 	static CACHE: OnceLock<TypeCache> = OnceLock::new();
@@ -35,10 +37,16 @@ pub fn type_cache() -> &'static TypeCache {
 
 macro_rules! _C {
 	($name:expr) => {
-		$crate::analyze::Type::Class($crate::analyze::ClassId::new($name), Box::default())
+		$crate::analyze::Type::Class($crate::analyze::ReifiedClass(
+			$crate::analyze::ClassId::new($name),
+			Default::default(),
+		))
 	};
 	($name:expr, $($arg:expr),+ $(,)?) => {
-		$crate::analyze::Type::Class($crate::analyze::ClassId::new($name), Box::new([$($arg),+]))
+		$crate::analyze::Type::Class($crate::analyze::ReifiedClass(
+			$crate::analyze::ClassId::new($name),
+			[$($arg),+].into(),
+		))
 	};
 }
 
@@ -76,13 +84,91 @@ pub enum Type {
 	Callable(TypeId),
 	/// `odoo.http.request`
 	HttpRequest,
-	/// A Python object class reified with its type arguments.
-	Class(ClassId, Box<[TypeId]>),
+	Class(ReifiedClass),
 	/// A bag of enumerated properties and their types
 	DictBag(Properties),
 	Tuple(Vec<TypeId>),
 	/// Can never be resolved, useful for non-model bindings.
 	Value,
+}
+
+/// A Python object class reified with its type arguments.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ReifiedClass(pub ClassId, pub TypeArguments);
+
+#[derive(Clone)]
+pub enum TypeArguments {
+	Inline([Option<TypeId>; 2]),
+	Boxed(Box<[TypeId]>),
+}
+
+const _: () = assert!(size_of::<Option<TypeId>>() == size_of::<TypeId>());
+const _: () = assert!(size_of::<TypeArguments>() == size_of::<Box<[TypeId]>>());
+
+impl Deref for TypeArguments {
+	type Target = [TypeId];
+	fn deref(&self) -> &[TypeId] {
+		match self {
+			TypeArguments::Inline([None, None]) => &[],
+			TypeArguments::Inline([Some(inner), None]) => std::slice::from_ref(inner),
+			TypeArguments::Inline([None, Some(_)]) => unreachable!(),
+			TypeArguments::Inline(inline @ [Some(_), Some(_)]) => {
+				let inline = inline.as_ptr().cast();
+				// SAFETY: TypeId's valid bit patterns are a strict subset of Option<TypeId>
+				unsafe { std::slice::from_raw_parts(inline, 2) }
+			}
+			TypeArguments::Boxed(boxed) => boxed,
+		}
+	}
+}
+
+impl Default for TypeArguments {
+	fn default() -> Self {
+		Self::Inline([None; 2])
+	}
+}
+
+impl FromIterator<TypeId> for TypeArguments {
+	fn from_iter<I: IntoIterator<Item = TypeId>>(arguments: I) -> Self {
+		let mut arguments = arguments.into_iter();
+		let inline = [arguments.next(), arguments.next()];
+		let Some(third) = arguments.next() else {
+			return Self::Inline(inline);
+		};
+		Self::Boxed(inline.into_iter().flatten().chain([third]).chain(arguments).collect())
+	}
+}
+
+impl From<&[TypeId]> for TypeArguments {
+	fn from(arguments: &[TypeId]) -> Self {
+		arguments.iter().copied().collect()
+	}
+}
+
+impl<const N: usize> From<[TypeId; N]> for TypeArguments {
+	fn from(arguments: [TypeId; N]) -> Self {
+		arguments.into_iter().collect()
+	}
+}
+
+impl PartialEq for TypeArguments {
+	fn eq(&self, other: &Self) -> bool {
+		**self == **other
+	}
+}
+
+impl Eq for TypeArguments {}
+
+impl Hash for TypeArguments {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		(**self).hash(state);
+	}
+}
+
+impl Debug for TypeArguments {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		(**self).fmt(f)
+	}
 }
 
 impl Debug for Type {
@@ -99,8 +185,8 @@ impl Debug for Type {
 			}
 			Type::Callable(returns) => f.debug_tuple("Callable").field(returns).finish(),
 			Type::HttpRequest => f.write_str("HttpRequest"),
-			Type::Class(class, arguments) if arguments.is_empty() => f.write_str(class.name()),
-			Type::Class(class, arguments) => {
+			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => f.write_str(class.name()),
+			Type::Class(ReifiedClass(class, arguments)) => {
 				f.write_str(class.name())?;
 				f.write_char('[')?;
 				for (index, argument) in arguments.iter().enumerate() {
@@ -126,7 +212,7 @@ impl Type {
 	#[inline]
 	fn arguments_of(&self, qualified_name: &str) -> Option<&[TypeId]> {
 		match self {
-			Type::Class(class, arguments) if class.is(qualified_name) => Some(arguments),
+			Type::Class(ReifiedClass(class, arguments)) if class.is(qualified_name) => Some(arguments),
 			_ => None,
 		}
 	}
@@ -263,21 +349,28 @@ impl TypeCache {
 		self.intern(type_)
 	}
 	fn intern(&self, type_: Type) -> TypeId {
-		let id = TypeId(self.types.push(type_.clone()).try_into().unwrap());
+		let slot: u32 = self.types.push(type_.clone()).try_into().unwrap();
+		let id = TypeId(NonZero::new(slot + 1).unwrap());
 		self.ids.insert(type_, id);
 		id
 	}
 	#[inline]
 	pub fn resolve<T: Borrow<TypeId>>(&self, id: T) -> &Type {
-		unsafe { self.types.get_unchecked(id.borrow().0 as usize) }
+		let slot = id.borrow().slot();
+		debug_assert!(slot < self.types.count(), "{slot} was never interned");
+		unsafe { self.types.get_unchecked(slot) }
 	}
 }
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TypeId(u32);
+pub struct TypeId(NonZero<u32>);
 
 impl TypeId {
+	#[inline]
+	fn slot(self) -> usize {
+		self.0.get() as usize - 1
+	}
 	#[inline]
 	pub fn is_dictlike(&self) -> bool {
 		type_cache().resolve(self).is_dictlike()
@@ -479,7 +572,9 @@ impl Index {
 					let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 					let key = &contents[key.byte_range()];
 					scope.update(&contents[map.byte_range()], |type_| {
-						let Type::DictBag(properties) = type_ else { return false };
+						let Type::DictBag(properties) = type_ else {
+							return false;
+						};
 						properties.set_key(key.into(), value);
 						true
 					});
@@ -564,13 +659,13 @@ impl Index {
 				{
 					if let Some(list) = call.nodes_for_capture_index(PythonBuiltinCall::AppendList as _).next() {
 						scope.update(&contents[list.byte_range()], |type_| {
-							let Type::Class(class, arguments) = type_ else {
+							let Type::Class(ReifiedClass(class, arguments)) = type_ else {
 								return false;
 							};
 							if !class.is(class::LIST) || !arguments.is_empty() {
 								return false;
 							}
-							*arguments = Box::new([tid]);
+							*arguments = [tid].into();
 							true
 						});
 					} else if let Some(map) = call.nodes_for_capture_index(PythonBuiltinCall::AppendMap as _).next() {
@@ -583,7 +678,9 @@ impl Index {
 						let key = &contents[key.byte_range()];
 
 						scope.update(&contents[map.byte_range()], |type_| {
-							let Type::DictBag(properties) = type_ else { return false };
+							let Type::DictBag(properties) = type_ else {
+								return false;
+							};
 							let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
 								DictKey::String(prop) => prop.as_str() == key && _T!(_C!(class::LIST)) == *id,
 								DictKey::Type(_) => false,
@@ -706,7 +803,7 @@ impl Index {
 					}
 					Type::Env => Some(_T!["unknown"]),
 					Type::Model(_) => Some(obj_ty),
-					Type::Class(class, arguments) if class.is(class::DICT) && arguments.len() == 2 => {
+					Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) && arguments.len() == 2 => {
 						let rhs = self.type_of(rhs, scope, contents);
 						// FIXME: We trust that the user makes the correct judgment here and returns the type requested.
 						rhs.is_none_or(|rhs| rhs == arguments[0]).then_some(arguments[1])
@@ -738,7 +835,7 @@ impl Index {
 						None
 					}
 					// FIXME: Again, just trust that the user is doing the right thing.
-					Type::Class(class, arguments) if class.is(class::LIST) => arguments.first().copied(),
+					Type::Class(ReifiedClass(class, arguments)) if class.is(class::LIST) => arguments.first().copied(),
 					_ => None,
 				}
 			}
@@ -777,9 +874,12 @@ impl Index {
 					return self.type_of(node.child_by_field_name("right")?, scope, contents);
 				};
 				let operated = || {
+					let Type::Class(class) = _TR!(left) else {
+						return None;
+					};
 					let dunder = dunder_of(node.child_by_field_name("operator")?.kind())?;
 					let right = self.type_of(node.child_by_field_name("right")?, scope, contents);
-					let returns = stub_types::eval_call_rtype(self.stubs.get()?, left, dunder, &[right])?;
+					let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[right])?;
 					Some(_T!(returns))
 				};
 				operated().or(Some(left))
@@ -874,7 +974,7 @@ impl Index {
 	pub(crate) fn type_of_iterable(&self, tid: TypeId) -> Option<TypeId> {
 		match _TR!(tid) {
 			Type::Model(_) => Some(tid),
-			Type::Class(class, arguments)
+			Type::Class(ReifiedClass(class, arguments))
 				if matches!(
 					class.qualified_name(),
 					class::LIST | class::SET | class::FROZENSET | class::ITERABLE
@@ -888,8 +988,13 @@ impl Index {
 	}
 	fn stub_iterable(&self, tid: TypeId) -> Option<TypeId> {
 		let stubs = self.stubs.get()?;
-		let iterator = stub_types::eval_call_rtype(stubs, tid, "__iter__", &[])?;
-		let element = stub_types::eval_call_rtype(stubs, _T!(iterator), "__next__", &[])?;
+		let Type::Class(class) = _TR!(tid) else {
+			return None;
+		};
+		let Type::Class(iterator) = stub_types::eval_call_rtype(stubs, class, "__iter__", &[])? else {
+			return None;
+		};
+		let element = stub_types::eval_call_rtype(stubs, &iterator, "__next__", &[])?;
 		Some(_T!(element))
 	}
 	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
@@ -1232,8 +1337,11 @@ impl Index {
 				}
 			}
 			Type::PythonMethod(receiver, method) => {
+				let Type::Class(class) = _TR!(receiver) else {
+					return None;
+				};
 				let arguments = self.argument_types(call, scope, contents);
-				let returns = stub_types::eval_call_rtype(self.stubs.get()?, *receiver, method, &arguments)?;
+				let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
 				Some(_T!(returns))
 			}
 			Type::Env | Type::HttpRequest | Type::Value | Type::Class(..) | Type::DictBag(..) | Type::Tuple(..) => None,
@@ -1321,7 +1429,10 @@ impl Index {
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
 		let Some(model) = self.try_resolve_model(type_, scope) else {
-			return self.stub_attribute(type_, attr);
+			let Type::Class(class) = type_ else {
+				return None;
+			};
+			return stub_types::attribute_of(self.stubs.get()?, class, attr);
 		};
 		let model_entry = self.models.populate_properties(model, &[])?;
 		if let Some(attr_key) = _G(attr)
@@ -1364,9 +1475,6 @@ impl Index {
 
 			None
 		}
-	}
-	fn stub_attribute(&self, type_: &Type, attr: &str) -> Option<Type> {
-		stub_types::attribute_of(self.stubs.get()?, type_, attr)
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
@@ -1413,8 +1521,8 @@ impl Index {
 					}
 				})
 			}
-			Type::Class(class, arguments) if arguments.is_empty() => Some(class.name().to_string()),
-			Type::Class(class, arguments) => Some(fomat! {
+			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => Some(class.name().to_string()),
+			Type::Class(ReifiedClass(class, arguments)) => Some(fomat! {
 				(class.name()) "["
 				for argument in arguments.iter() {
 					(self.type_display_indent(*argument, indent).as_deref().unwrap_or("..."))
@@ -1715,10 +1823,10 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type, nam
 				"dict" if arguments.len() == 2 => Some(_C!(class::DICT, arguments[0], arguments[1])),
 				"tuple" => Some(Type::Tuple(arguments)),
 				"Optional" => arguments.first().map(|inner| _TR!(*inner).clone()),
-				_ => Some(Type::Class(
+				_ => Some(Type::Class(ReifiedClass(
 					ClassId::new(&names.qualified_class(generic)?),
-					arguments.into_boxed_slice(),
-				)),
+					arguments.into_iter().collect(),
+				))),
 			}
 		}
 		_ => None,
@@ -1849,12 +1957,35 @@ mod tests {
 	use tower_lsp_server::ls_types::Position;
 	use tree_sitter::Parser;
 
-	use crate::analyze::{DictKey, Scope, Type, class, type_cache};
+	use crate::analyze::{DictKey, Scope, Type, TypeArguments, class, type_cache};
 	use crate::index::_I;
 	use crate::test_utils::index::index_with_embedded_stubs;
 
 	use crate::utils::{ByteOffset, rope_conv};
 	use crate::{index::Index, test_utils::cases::foo::prepare_foo_index};
+
+	#[test]
+	fn views_inline_and_boxed_arguments_as_one_slice() {
+		let arguments = |count| {
+			(0..count)
+				.map(|nth| _T!(Type::Model(format!("m{nth}").into())))
+				.collect::<Vec<_>>()
+		};
+
+		for count in 0..4 {
+			let held = TypeArguments::from(arguments(count).as_slice());
+			assert_eq!(&*held, arguments(count).as_slice(), "{count} arguments");
+			assert_eq!(held, arguments(count).into_iter().collect(), "{count} arguments");
+		}
+		assert!(matches!(
+			TypeArguments::from(arguments(2).as_slice()),
+			TypeArguments::Inline(_)
+		));
+		assert!(matches!(
+			TypeArguments::from(arguments(3).as_slice()),
+			TypeArguments::Boxed(_)
+		));
+	}
 
 	#[test]
 	fn test_stub_attribute() {

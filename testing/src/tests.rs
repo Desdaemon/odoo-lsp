@@ -63,6 +63,7 @@ async fn fixture_test(
 		!expected.complete.is_empty()
 			|| !expected.diag.is_empty()
 			|| !expected.r#type.is_empty()
+			|| !expected.hover.is_empty()
 			|| !expected.def.is_empty()
 			|| !expected.related.is_empty()
 	});
@@ -906,6 +907,12 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 		.map(|(position, expected)| expected_types(&server, &path, &uri, position, expected))
 		.collect();
 
+	let hovers: FuturesUnordered<_> = expected
+		.hover
+		.iter()
+		.map(|(position, expected)| expected_hovers(&server, &path, &uri, position, expected))
+		.collect();
+
 	let definitions: FuturesUnordered<_> = expected
 		.def
 		.iter()
@@ -915,6 +922,7 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 	let mut items = completions //
 		.chain(gotodefs)
 		.chain(types)
+		.chain(hovers)
 		.chain(definitions);
 	while let Some(diff) = items.next().await {
 		diffs.push(diff);
@@ -1049,6 +1057,58 @@ async fn expected_completions(
 	}
 }
 
+async fn expected_hovers(
+	server: &async_lsp::ServerSocket,
+	path: &Path,
+	uri: &Url,
+	position: &Position,
+	expected: &String,
+) -> String {
+	let mut server = server.clone();
+	let uri = uri.clone();
+	let path = path.display();
+	let hover = server
+		.hover(HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: *position,
+			},
+			work_done_progress_params: Default::default(),
+		})
+		.await;
+	let Ok(hover) = hover else {
+		return format!(
+			"[hover] failed to get hover: {hover:?}\n\tat {path}:{}:{}",
+			position.line + 1,
+			position.character + 1
+		);
+	};
+	let actual = hover.as_ref().map_or_else(|| "None".to_string(), fenced_declaration);
+	if expected == &actual {
+		return String::new();
+	}
+	format!(
+		"[hover] in {path}:{}:{}  {}",
+		position.line + 1,
+		position.character + 1,
+		StrComparison::new(expected.as_str(), &actual),
+	)
+}
+
+fn fenced_declaration(hover: &Hover) -> String {
+	let markup = match &hover.contents {
+		HoverContents::Markup(markup) => markup,
+		HoverContents::Scalar(_) | HoverContents::Array(_) => return "None".to_string(),
+	};
+	let Some(fenced) = markup.value.strip_prefix("```python\n") else {
+		return "None".to_string();
+	};
+	(fenced.split("\n```").next().unwrap_or(fenced))
+		.split('\n')
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
 async fn expected_types(
 	server: &async_lsp::ServerSocket,
 	path: &Path,
@@ -1097,6 +1157,9 @@ query! {
 	((comment) @type
 	(#match? @type "\\^type "))
 
+	((comment) @hover
+	(#match? @hover "\\^hover "))
+
 	((comment) @def
 	(#match? @def "\\^def"))
 
@@ -1144,6 +1207,7 @@ struct Expected {
 	/// Shared with `.complete`, but only when the cursor is pointed at an identifier
 	jumpdef: Vec<Position>,
 	r#type: Vec<(Position, String)>,
+	hover: Vec<(Position, String)>,
 	def: Vec<Position>,
 	related: Vec<(Position, String)>,
 }
@@ -1339,6 +1403,11 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 				last_non_related_position = Some(position);
 				i += 1;
 			}
+			"hover" => {
+				expected.hover.push((position, assertion.value.clone()));
+				last_non_related_position = Some(position);
+				i += 1;
+			}
 			"def" => {
 				expected.def.push(position);
 				last_non_related_position = Some(position);
@@ -1389,150 +1458,248 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 	}
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn probe_accepted_import_completion() {
+#[timeout(Duration::from_secs(30))]
+async fn completes_the_members_of_a_dotted_module() {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("fixtures")
 		.join("python_auto_import");
 	let mut server = server::setup_lsp_server(Some(2));
-	server.initialize(server::initialize_params(&root)).await.unwrap();
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
 	_ = server.notify::<notification::Initialized>(InitializedParams {});
 
-	let path = root.join("bakery").join("models").join("fresh.py");
+	let path = root.join("bakery").join("models").join("colander.py");
 	let uri = Url::from_file_path(&path).unwrap();
-	let text = std::fs::read_to_string(&path).unwrap();
 	_ = server.did_open(DidOpenTextDocumentParams {
 		text_document: TextDocumentItem {
 			uri: uri.clone(),
 			language_id: "python".to_string(),
 			version: 1,
-			text: text.clone(),
+			text: std::fs::read_to_string(&path).unwrap(),
 		},
 	});
 
+	let typed = completion_items(
+		&server,
+		&uri,
+		Position {
+			line: 11,
+			character: 37,
+		},
+	)
+	.await;
+	assert_eq!(
+		typed.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+		["Iterator"],
+		"a typed member resolves against the dotted module"
+	);
+	assert_eq!(typed[0].detail.as_deref(), Some("collections.abc"));
+	assert_eq!(typed[0].additional_text_edits, None);
+
+	let dotted = completion_items(
+		&server,
+		&uri,
+		Position {
+			line: 14,
+			character: 31,
+		},
+	)
+	.await;
+	assert!(
+		dotted.iter().any(|item| item.label == "Iterable"),
+		"a trailing dot offers the members of the dotted module, got {:?}",
+		dotted.iter().map(|item| &item.label).collect::<Vec<_>>()
+	);
+	assert!(
+		dotted.iter().all(|item| item.additional_text_edits.is_none()),
+		"the dotted module is already imported"
+	);
+
+	let shadowed = completion_items(
+		&server,
+		&uri,
+		Position {
+			line: 17,
+			character: 23,
+		},
+	)
+	.await;
+	assert!(
+		shadowed.is_empty(),
+		"a shadowed head names no module, got {:?}",
+		shadowed.iter().map(|item| &item.label).collect::<Vec<_>>()
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+async fn completion_items(server: &async_lsp::ServerSocket, uri: &Url, position: Position) -> Vec<CompletionItem> {
+	let mut server = server.clone();
 	let completions = server
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position: Position { line: 7, character: 24 },
+				position,
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
 			context: None,
 		})
 		.await
-		.unwrap();
-	let items = match completions {
+		.expect("completion request failed");
+	match completions {
 		Some(CompletionResponse::List(list)) => list.items,
 		Some(CompletionResponse::Array(items)) => items,
 		None => vec![],
-	};
-	let item = items.iter().find(|item| item.label == "defaultdict").unwrap();
-	println!("item text_edit: {:?}", item.text_edit);
-	println!("item additional: {:?}", item.additional_text_edits);
+	}
+}
 
-	let CompletionTextEdit::Edit(main) = item.text_edit.clone().unwrap() else {
-		panic!()
-	};
-	let extra = item.additional_text_edits.clone().unwrap();
-	let changes = vec![
-		TextDocumentContentChangeEvent {
-			range: Some(main.range),
-			range_length: None,
-			text: "defaultdict()".to_string(),
-		},
-		TextDocumentContentChangeEvent {
-			range: Some(extra[0].range),
-			range_length: None,
-			text: extra[0].new_text.clone(),
-		},
-	];
-	_ = server.did_change(DidChangeTextDocumentParams {
-		text_document: VersionedTextDocumentIdentifier {
-			uri: uri.clone(),
-			version: 2,
-		},
-		content_changes: changes,
-	});
-
-	let inspected = server
-		.request::<InspectType>(TextDocumentPositionParams {
-			text_document: TextDocumentIdentifier { uri: uri.clone() },
-			position: Position { line: 8, character: 20 },
-		})
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_a_submodule_of_a_module() {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
 		.await
-		.unwrap();
-	println!("inspected: {inspected:?}");
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
 
-	let control_uri = Url::from_file_path(root.join("bakery").join("models").join("control.py")).unwrap();
-	let control = text
-		.replace(
-			"from odoo import models\n",
-			"from odoo import models\nfrom collections import defaultdict\n",
-		)
-		.replace("defaultdi\n", "defaultdict()\n")
-		.replace("Cake", "Control")
-		.replace("bakery.cake", "bakery.control");
-	println!("control text: {control:?}");
-	_ = server.did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: control_uri.clone(),
-			language_id: "python".to_string(),
-			version: 1,
-			text: control,
-		},
-	});
-	let control_inspect = server
-		.request::<InspectType>(TextDocumentPositionParams {
-			text_document: TextDocumentIdentifier {
-				uri: control_uri.clone(),
+	let models = root.join("bakery").join("models");
+	let unimported = Url::from_file_path(models.join("strainer.py")).unwrap();
+	let imported = Url::from_file_path(models.join("colander.py")).unwrap();
+	for uri in [&unimported, &imported] {
+		_ = server.did_open(DidOpenTextDocumentParams {
+			text_document: TextDocumentItem {
+				uri: uri.clone(),
+				language_id: "python".to_string(),
+				version: 1,
+				text: std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap(),
 			},
-			position: Position { line: 8, character: 20 },
-		})
-		.await
-		.unwrap();
-	println!("control inspected: {control_inspect:?}");
-	let control_again = server
-		.completion(CompletionParams {
-			text_document_position: TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri: control_uri },
-				position: Position { line: 8, character: 22 },
-			},
-			work_done_progress_params: Default::default(),
-			partial_result_params: Default::default(),
-			context: None,
-		})
-		.await
-		.unwrap();
-	let control_labels = match control_again {
-		Some(CompletionResponse::List(list)) => list.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(),
-		Some(CompletionResponse::Array(items)) => items.iter().map(|i| i.label.clone()).collect(),
-		None => vec![],
-	};
-	println!(
-		"control completion: {:?}",
-		&control_labels.iter().take(10).collect::<Vec<_>>()
+		});
+	}
+
+	let offered = completion_items(
+		&server,
+		&unimported,
+		Position {
+			line: 10,
+			character: 29,
+		},
+	)
+	.await;
+	assert_eq!(
+		offered.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+		["abc"],
+		"a submodule of the receiver is offered over the module of the same name"
+	);
+	assert_eq!(offered[0].kind, Some(CompletionItemKind::MODULE));
+	assert_eq!(offered[0].detail.as_deref(), Some("import collections.abc"));
+	assert_eq!(
+		offered[0]
+			.additional_text_edits
+			.as_deref()
+			.map(|edits| edits[0].new_text.as_str()),
+		Some("import collections.abc\n"),
+		"the submodule carries its own import"
 	);
 
-	let again = server
-		.completion(CompletionParams {
-			text_document_position: TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri },
-				position: Position { line: 8, character: 22 },
+	let aliased = completion_items(
+		&server,
+		&unimported,
+		Position {
+			line: 13,
+			character: 22,
+		},
+	)
+	.await;
+	assert_eq!(
+		aliased.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+		["abc"],
+		"an aliased head resolves to the module it was bound to"
+	);
+	assert_eq!(aliased[0].detail.as_deref(), Some("import collections.abc"));
+
+	let already = completion_items(
+		&server,
+		&imported,
+		Position {
+			line: 20,
+			character: 29,
+		},
+	)
+	.await;
+	assert_eq!(
+		already.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+		["abc"]
+	);
+	assert_eq!(already[0].detail.as_deref(), Some("collections.abc"));
+	assert_eq!(
+		already[0].additional_text_edits, None,
+		"the submodule is already imported"
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::of_an_imported_module("join(", 10, 28)]
+#[case::of_a_class_constructor("date(", 13, 26)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #[case] character: u32) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_stubs");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join("signatures.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	let help = server
+		.signature_help(SignatureHelpParams {
+			context: None,
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line, character },
 			},
 			work_done_progress_params: Default::default(),
-			partial_result_params: Default::default(),
-			context: None,
 		})
 		.await
-		.unwrap();
-	let labels = match again {
-		Some(CompletionResponse::List(list)) => list.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>(),
-		Some(CompletionResponse::Array(items)) => items.iter().map(|i| i.label.clone()).collect(),
-		None => vec![],
-	};
-	println!("second completion: {:?}", &labels.iter().take(10).collect::<Vec<_>>());
+		.expect("signature help request failed")
+		.expect("no signature help");
+	assert!(
+		help.signatures[0].label.starts_with(expected),
+		"a module member is signed like the name it resolves to, got {:?}",
+		help.signatures[0].label
+	);
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());

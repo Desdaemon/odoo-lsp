@@ -1,7 +1,6 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use python_stubs::{ExportKind, ExportedName, ExportedNames};
+use python_stubs::{ExportKind, ExportedName};
 use ropey::RopeSlice;
 use tower_lsp_server::ls_types::*;
 use tree_sitter::Node;
@@ -10,74 +9,116 @@ use crate::analyze::SourceNames;
 use crate::backend::Backend;
 use crate::utils::{ByteOffset, MaxVec, NodeExt, RangeExt, rope_conv};
 
+pub(super) struct ParsedSource<'a> {
+	pub file: Node<'a>,
+	pub contents: &'a str,
+	pub rope: RopeSlice<'a>,
+}
+
 impl Backend {
-	pub(super) fn python_importable_completions(
+	pub(super) fn complete_imported_name(
 		&self,
-		offset: usize,
-		file: Node,
-		contents: &str,
+		site: &ImportSite,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
 		rope: RopeSlice<'_>,
 		limit: usize,
 	) -> Option<CompletionResponse> {
-		let exports = self.index.stubs.get()?.exported_names();
-		if let Some((site, needle, range)) = import_site_at_offset(offset, file, contents) {
-			let range = rope_conv(range.map_unit(ByteOffset), rope);
-			return Some(imported_completions(exports, site, needle, range, limit));
+		let exports = self.index.stubs.get()?.exported_names()?;
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let mut items = MaxVec::new(limit);
+		match site {
+			ImportSite::Module => items.extend(
+				(exports.modules_starting_with(needle))
+					.map(|module| imported_item(module.to_string(), CompletionItemKind::MODULE, range)),
+			),
+			ImportSite::Member(module) => {
+				let submodules = exports.submodules_of(module, needle);
+				items.extend(
+					(submodules.iter()).map(|name| imported_item(name.to_string(), CompletionItemKind::MODULE, range)),
+				);
+				items.extend(
+					(exports.members_of(module, needle).iter())
+						.filter(|export| !submodules.contains(&&*export.name))
+						.map(|export| imported_item(export.name.to_string(), item_kind(export.kind), range)),
+				);
+			}
 		}
-
+		Some(completion_list(items))
+	}
+	pub(super) fn complete_module_member(
+		&self,
+		module: &str,
+		import: Option<&str>,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		source: ParsedSource,
+		limit: usize,
+	) -> Option<CompletionResponse> {
+		let ParsedSource { file, contents, rope } = source;
+		let exports = self.index.stubs.get()?.exported_names()?;
 		let bound = SourceNames::of(contents);
 		let prologue = import_prologue(file);
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let import = import.map(|module| vec![import_module_edit(&prologue, rope, module)]);
+		let detail = match &import {
+			Some(_) => format!("import {module}"),
+			None => module.to_string(),
+		};
 		let mut items = MaxVec::new(limit);
-		if let Some((receiver, needle, range)) = module_member_at_offset(offset, file, contents) {
-			let (module, import) = match bound.qualified_import(receiver) {
-				Some(module) => (module, None),
-				None if bound.binds(receiver) || !exports.has_module(receiver) => return None,
-				None => (
-					Cow::Borrowed(receiver),
-					Some(vec![import_module_edit(&prologue, rope, receiver)]),
-				),
-			};
-			let detail = match &import {
-				Some(_) => format!("import {module}"),
-				None => module.to_string(),
-			};
-			let range = rope_conv(range.map_unit(ByteOffset), rope);
-			items.extend(
-				(exports.members_of(&module, needle).iter())
-					.map(|export| export_item(export, range, detail.clone(), import.clone())),
-			);
-		} else {
-			let typed = importable_name_at_offset(offset, file)?;
-			let needle = contents
-				.get(typed.start_byte()..offset)
-				.filter(|needle| !needle.is_empty())?;
-			let range = rope_conv(typed.byte_range().map_unit(ByteOffset), rope);
-			items.extend(
-				(exports.modules_starting_with(needle))
-					.filter(|module| !bound.binds(module))
-					.map(|module| module_item(module, range, &prologue, rope)),
-			);
-			items.extend(
-				(exports.starting_with(needle).iter())
-					.filter(|export| !bound.binds(&export.name))
-					.map(|export| {
-						let (import, detail) = match &*export.module {
-							"builtins" => (None, export.module.to_string()),
-							module => (
-								Some(vec![import_name_edit(&prologue, contents, rope, module, &export.name)]),
-								format!("from {module} import {}", export.name),
-							),
-						};
-						export_item(export, range, detail, import)
-					}),
-			);
-		}
-
-		Some(CompletionResponse::List(CompletionList {
-			is_incomplete: !items.has_space(),
-			items: items.into_inner(),
-		}))
+		let submodules = exports.submodules_of(module, needle);
+		items.extend((submodules.iter()).map(|name| submodule_item(module, name, range, &prologue, rope, &bound)));
+		items.extend(
+			(exports.members_of(module, needle).iter())
+				.filter(|export| !submodules.contains(&&*export.name))
+				.map(|export| export_item(export, range, detail.clone(), import.clone())),
+		);
+		Some(completion_list(items))
 	}
+	pub(super) fn complete_importable_name(
+		&self,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		source: ParsedSource,
+		limit: usize,
+	) -> Option<CompletionResponse> {
+		if needle.is_empty() {
+			return None;
+		}
+		let ParsedSource { file, contents, rope } = source;
+		let exports = self.index.stubs.get()?.exported_names()?;
+		let bound = SourceNames::of(contents);
+		let prologue = import_prologue(file);
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let mut items = MaxVec::new(limit);
+		items.extend(
+			(exports.modules_starting_with(needle))
+				.filter(|module| !bound.binds(module))
+				.map(|module| module_item(module, range, &prologue, rope)),
+		);
+		items.extend(
+			(exports.starting_with(needle).iter())
+				.filter(|export| !bound.binds(&export.name))
+				.map(|export| {
+					let (import, detail) = match &*export.module {
+						"builtins" => (None, export.module.to_string()),
+						module => (
+							Some(vec![import_name_edit(&prologue, contents, rope, module, &export.name)]),
+							format!("from {module} import {}", export.name),
+						),
+					};
+					export_item(export, range, detail, import)
+				}),
+		);
+		Some(completion_list(items))
+	}
+}
+
+pub(super) fn completion_list(items: MaxVec<CompletionItem>) -> CompletionResponse {
+	CompletionResponse::List(CompletionList {
+		is_incomplete: !items.has_space(),
+		items: items.into_inner(),
+	})
 }
 
 fn export_item(export: &ExportedName, range: Range, detail: String, import: Option<Vec<TextEdit>>) -> CompletionItem {
@@ -103,35 +144,30 @@ fn export_item(export: &ExportedName, range: Range, detail: String, import: Opti
 	}
 }
 
-fn imported_completions(
-	exports: &ExportedNames,
-	site: ImportSite,
-	needle: &str,
+fn submodule_item(
+	package: &str,
+	name: &str,
 	range: Range,
-	limit: usize,
-) -> CompletionResponse {
-	let mut items = MaxVec::new(limit);
-	match site {
-		ImportSite::Module => items.extend(
-			(exports.modules_starting_with(needle))
-				.map(|module| imported_item(module.to_string(), CompletionItemKind::MODULE, range)),
-		),
-		ImportSite::Member(module) => {
-			let submodules = exports.submodules_of(module, needle);
-			items.extend(
-				(submodules.iter()).map(|name| imported_item(name.to_string(), CompletionItemKind::MODULE, range)),
-			);
-			items.extend(
-				(exports.members_of(module, needle).iter())
-					.filter(|export| !submodules.contains(&&*export.name))
-					.map(|export| imported_item(export.name.to_string(), item_kind(export.kind), range)),
-			);
-		}
+	prologue: &[Node],
+	rope: RopeSlice<'_>,
+	bound: &SourceNames,
+) -> CompletionItem {
+	let path = format!("{package}.{name}");
+	let import = (!bound.imports_module(&path)).then(|| vec![import_module_edit(prologue, rope, &path)]);
+	CompletionItem {
+		label: name.to_string(),
+		detail: Some(match &import {
+			Some(_) => format!("import {path}"),
+			None => path,
+		}),
+		kind: Some(CompletionItemKind::MODULE),
+		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+			range,
+			new_text: name.to_string(),
+		})),
+		additional_text_edits: import,
+		..Default::default()
 	}
-	CompletionResponse::List(CompletionList {
-		is_incomplete: !items.has_space(),
-		items: items.into_inner(),
-	})
 }
 
 fn item_kind(kind: ExportKind) -> CompletionItemKind {
@@ -168,12 +204,12 @@ fn module_item(module: &Arc<str>, range: Range, prologue: &[Node], rope: RopeSli
 	}
 }
 
-enum ImportSite<'a> {
+pub(super) enum ImportSite<'a> {
 	Module,
 	Member(&'a str),
 }
 
-fn import_site_at_offset<'out>(
+pub(super) fn import_site_at_offset<'out>(
 	offset: usize,
 	file: Node<'out>,
 	contents: &'out str,
@@ -220,16 +256,7 @@ fn typed_word_range(contents: &str, offset: usize) -> core::ops::Range<usize> {
 	start..end
 }
 
-fn module_member_at_offset<'out>(
-	offset: usize,
-	file: Node<'out>,
-	contents: &'out str,
-) -> Option<(&'out str, &'out str, core::ops::Range<usize>)> {
-	let (object, needle, range) = Backend::attribute_node_at_offset(offset, file, contents)?;
-	(object.kind() == "identifier").then(|| (&contents[object.byte_range()], needle, range))
-}
-
-fn importable_name_at_offset(offset: usize, file: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn importable_name_at_offset(offset: usize, file: Node<'_>) -> Option<Node<'_>> {
 	let mut typed = file.descendant_for_byte_range(offset, offset)?;
 	if typed.kind() != "identifier" {
 		typed = file.descendant_for_byte_range(offset.checked_sub(1)?, offset - 1)?;
