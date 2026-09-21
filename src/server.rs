@@ -457,12 +457,9 @@ impl LanguageServer for Backend {
 					let Some(model) = _G(&completion.label) else {
 						break 'resolve;
 					};
-					let Some(mut entry) = self.index.models.get_mut(&model) else {
+					let Some(entry) = self.index.models.resolve_details(model.into()) else {
 						break 'resolve;
 					};
-					if let Err(err) = entry.resolve_details() {
-						error!("resolving details: {err}");
-					}
 					completion.documentation = Some(Documentation::MarkupContent(MarkupContent {
 						kind: MarkupKind::Markdown,
 						value: self.index.model_docstring(&entry, None, None),

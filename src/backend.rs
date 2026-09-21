@@ -319,10 +319,10 @@ impl Backend {
 				let old_rope = params.old_rope.clone();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
-					let mut diagnostics = update_entry(&self.documents, document_path, |document| {
-						document.diagnostics_cache.clone()
-					})
-					.unwrap_or_default();
+					let mut diagnostics = (self.documents)
+						.get(document_path)
+						.map(|document| document.diagnostics_cache.clone())
+						.unwrap_or_default();
 					let file_path = params.uri.to_file_path().unwrap();
 					self.diagnose_python(
 						file_path.to_str().unwrap(),
@@ -407,7 +407,7 @@ impl Backend {
 			Text::Full(full) => parser.parse(full, None),
 			Text::Delta(delta) => {
 				let mut ast = ok!(
-					update_entry(&self.ast_map, uri.path().as_str(), |ast| ast.clone()),
+					self.ast_map.get(uri.path().as_str()).map(|ast| ast.clone()),
 					"(update_ast) got delta but no ast"
 				);
 				let old_rope = ok!(old_rope, "delta requires old rope");
@@ -1041,10 +1041,9 @@ impl Index {
 			.and_then(|raw| serde_json::from_value(raw).ok())?;
 		let field = _G(&completion.label)?;
 		let model = _G(model)?;
-		let field_entry = update_entry(&self.models, &model, |entry| {
-			entry.fields.as_ref()?.get(&field).cloned()
-		})
-		.flatten()?;
+		let field_entry = (self.models)
+			.get(&model)
+			.and_then(|entry| entry.fields.as_ref()?.get(&field).cloned())?;
 
 		let type_ = _R(field_entry.type_);
 		let mut relation = completion

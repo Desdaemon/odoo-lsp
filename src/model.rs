@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use dashmap::DashMap;
-use dashmap::mapref::one::{Ref, RefMut};
+use dashmap::mapref::one::Ref;
 use derive_more::{Deref, DerefMut};
 use qp_trie::Trie;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -454,6 +454,17 @@ impl ModelIndex {
 			}
 		}
 	}
+	/// Reads the model's docstring off disk, away from its shard.
+	pub fn resolve_details<'model>(&'model self, model: ModelName) -> Option<Ref<'model, ModelName, ModelEntry>> {
+		let Some(location) = self.get(&model)?.undocumented_base().cloned() else {
+			return self.get(&model);
+		};
+		match docstring_at(&location) {
+			Ok(docstring) => _ = update_entry(self, &model, |entry| entry.docstring = Some(docstring)),
+			Err(err) => error!("resolving details: {err}"),
+		}
+		self.get(&model)
+	}
 	/// Recursively traverses this model's definitions and populates all of its properties, including fields and methods.
 	///
 	/// `locations_filter` can be set to an empty slice to search all definitions, or a list of specific paths to search.
@@ -876,31 +887,25 @@ query! {
         ((string_start) . (string_content) @DOCSTRING)))))
 }
 
-impl ModelEntry {
-	pub fn resolve_details(&mut self) -> anyhow::Result<()> {
-		let Some(ModelLocation(loc, byte_range)) = &self.base else {
-			return Ok(());
-		};
-		if self.docstring.is_none() {
-			let contents = std::fs::read(loc.path.to_path())?;
-			let mut parser = Parser::new();
-			parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
-			let ast = parser.parse(&contents, None).ok_or_else(|| errloc!("AST not parsed"))?;
-			let query = ModelHelp::query();
-			let mut cursor = QueryCursor::new();
-			cursor.set_byte_range(byte_range.erase());
-			let mut matches = cursor.matches(query, ast.root_node(), &contents[..]);
-			while let Some(match_) = matches.next() {
-				if let Some(docstring) = match_.nodes_for_capture_index(0).next() {
-					let contents = String::from_utf8_lossy(&contents[docstring.byte_range()]);
-					self.docstring = Some(ImStr::from(contents.trim()));
-					return Ok(());
-				}
-			}
-			self.docstring = Some("".into());
+fn docstring_at(ModelLocation(loc, byte_range): &ModelLocation) -> anyhow::Result<ImStr> {
+	let contents = test_utils::fs::read_to_string(loc.path.to_path())?;
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
+	let ast = parser.parse(&contents, None).ok_or_else(|| errloc!("AST not parsed"))?;
+	let mut cursor = QueryCursor::new();
+	cursor.set_byte_range(byte_range.erase());
+	let mut matches = cursor.matches(ModelHelp::query(), ast.root_node(), contents.as_bytes());
+	while let Some(match_) = matches.next() {
+		if let Some(docstring) = match_.nodes_for_capture_index(0).next() {
+			return Ok(ImStr::from(contents[docstring.byte_range()].trim()));
 		}
+	}
+	Ok(ImStr::from(""))
+}
 
-		Ok(())
+impl ModelEntry {
+	fn undocumented_base(&self) -> Option<&ModelLocation> {
+		self.docstring.is_none().then(|| self.base.as_ref()).flatten()
 	}
 	pub fn prop_kind(&self, prop: Spur) -> Option<PropertyInfo> {
 		if let Some(field) = self.fields.as_ref().and_then(|fields| fields.get(&prop)) {
@@ -951,8 +956,12 @@ mod tests {
 	use std::collections::HashSet;
 	use tree_sitter::{Parser, QueryCursor, StreamingIterator, StreamingIteratorMut};
 
+	use std::path::Path;
+
 	use crate::{
-		index::{_I, _R, ModelQuery},
+		index::{_I, _R, ModelQuery, PathSymbol},
+		model::ModelIndex,
+		test_utils,
 		test_utils::cases::foo::{FOO_PY, prepare_foo_index},
 		utils::acc_vec,
 	};
@@ -1033,5 +1042,26 @@ mod tests {
 		assert_eq!(bar_fields.len(), 2);
 		assert!(bar_fields.contains("baz"));
 		assert!(bar_fields.contains("bar"));
+	}
+
+	#[test]
+	fn resolves_a_docstring_off_the_base() {
+		const PATH: &str = "/addons/crumb.py";
+		const CRUMB_PY: &str = r#"
+class Crumb(Model):
+	"""A crumb of bread."""
+	_name = 'crumb'
+"#;
+		test_utils::fs::TEST_FS
+			.write()
+			.unwrap()
+			.insert(PATH.into(), CRUMB_PY.as_bytes());
+
+		let index = ModelIndex::default();
+		let path = PathSymbol::strip_root(_I("/addons"), Path::new(PATH));
+		index.append(path, false, &crate::index::index_models(CRUMB_PY).unwrap()[..]);
+
+		let entry = index.resolve_details(_I("crumb").into()).unwrap();
+		assert_eq!(entry.docstring.as_deref(), Some("A crumb of bread."));
 	}
 }
