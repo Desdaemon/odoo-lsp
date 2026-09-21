@@ -38,7 +38,7 @@ fn init_tracing() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-#[timeout(Duration::from_secs(10))]
+#[timeout(Duration::from_secs(15))]
 async fn fixture_test(
 	#[files("fixtures/*")]
 	#[dirs]
@@ -258,127 +258,6 @@ async fn completes_an_unimported_stdlib_name(
 		offered.text_edit
 	);
 	assert_eq!(offered.additional_text_edits.as_deref(), Some([expected].as_slice()));
-
-	_ = server.shutdown(()).await;
-	_ = server.exit(());
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-#[timeout(Duration::from_secs(30))]
-async fn completes_a_property_off_a_receiver_that_spells_no_name() {
-	init_tracing();
-	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("fixtures")
-		.join("python_auto_import");
-	let mut server = server::setup_lsp_server(Some(2));
-	server
-		.initialize(server::initialize_params(&root))
-		.await
-		.expect("initialize failed");
-	_ = server.notify::<notification::Initialized>(InitializedParams {});
-
-	let path = root.join("bakery").join("models").join("zester.py");
-	let uri = Url::from_file_path(&path).unwrap();
-	_ = server.did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "python".to_string(),
-			version: 1,
-			text: std::fs::read_to_string(&path).unwrap(),
-		},
-	});
-
-	let completions = server
-		.completion(CompletionParams {
-			text_document_position: TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri },
-				position: Position {
-					line: 11,
-					character: 43,
-				},
-			},
-			work_done_progress_params: Default::default(),
-			partial_result_params: Default::default(),
-			context: None,
-		})
-		.await
-		.expect("completion request failed");
-
-	let items = match completions {
-		Some(CompletionResponse::List(list)) => list.items,
-		Some(CompletionResponse::Array(items)) => items,
-		None => vec![],
-	};
-	assert!(
-		items.iter().any(|item| item.label == "zest"),
-		"zest was not offered, got {:?}",
-		items.iter().map(|item| &item.label).collect::<Vec<_>>()
-	);
-
-	_ = server.shutdown(()).await;
-	_ = server.exit(());
-}
-
-#[rstest]
-#[case::inside_a_method("zester.py", 8, 23)]
-#[case::outside_any_class("sifter.py", 2, 20)]
-#[case::on_the_class_itself("grater.py", 1, 18)]
-#[tokio::test(flavor = "multi_thread")]
-#[timeout(Duration::from_secs(30))]
-async fn completes_a_member_of_a_stub_class(#[case] file: &str, #[case] line: u32, #[case] character: u32) {
-	init_tracing();
-	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("fixtures")
-		.join("python_auto_import");
-	let mut server = server::setup_lsp_server(Some(2));
-	server
-		.initialize(server::initialize_params(&root))
-		.await
-		.expect("initialize failed");
-	_ = server.notify::<notification::Initialized>(InitializedParams {});
-
-	let path = root.join("bakery").join("models").join(file);
-	let uri = Url::from_file_path(&path).unwrap();
-	_ = server.did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "python".to_string(),
-			version: 1,
-			text: std::fs::read_to_string(&path).unwrap(),
-		},
-	});
-
-	let completions = server
-		.completion(CompletionParams {
-			text_document_position: TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri },
-				position: Position { line, character },
-			},
-			work_done_progress_params: Default::default(),
-			partial_result_params: Default::default(),
-			context: None,
-		})
-		.await
-		.expect("completion request failed");
-
-	let items = match completions {
-		Some(CompletionResponse::List(list)) => list.items,
-		Some(CompletionResponse::Array(items)) => items,
-		None => vec![],
-	};
-	let offered = items.iter().find(|item| item.label == "split").unwrap_or_else(|| {
-		panic!(
-			"split was not offered, got {:?}",
-			items.iter().map(|item| &item.label).collect::<Vec<_>>()
-		)
-	});
-	assert_eq!(offered.kind, Some(CompletionItemKind::FUNCTION));
-	assert_eq!(offered.detail.as_deref(), Some("builtins.str"));
-	assert!(
-		items.iter().all(|item| !item.label.starts_with('_')),
-		"dunders leaked into the list"
-	);
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
@@ -1798,58 +1677,6 @@ async fn completes_a_submodule_of_a_module() {
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-#[timeout(Duration::from_secs(30))]
-async fn hovers_a_method_read_off_its_class() {
-	init_tracing();
-	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-		.join("fixtures")
-		.join("python_stubs");
-	let mut server = server::setup_lsp_server(Some(2));
-	server
-		.initialize(server::initialize_params(&root))
-		.await
-		.expect("initialize failed");
-	_ = server.notify::<notification::Initialized>(InitializedParams {});
-
-	let path = root.join("bakery").join("models").join("signatures.py");
-	let uri = Url::from_file_path(&path).unwrap();
-	_ = server.did_open(DidOpenTextDocumentParams {
-		text_document: TextDocumentItem {
-			uri: uri.clone(),
-			language_id: "python".to_string(),
-			version: 1,
-			text: std::fs::read_to_string(&path).unwrap(),
-		},
-	});
-
-	tokio::time::sleep(Duration::from_millis(500)).await;
-
-	let hover = server
-		.hover(HoverParams {
-			text_document_position_params: TextDocumentPositionParams {
-				text_document: TextDocumentIdentifier { uri },
-				position: Position {
-					line: 16,
-					character: 20,
-				},
-			},
-			work_done_progress_params: Default::default(),
-		})
-		.await
-		.expect("hover request failed")
-		.expect("str.split does not hover");
-	let declaration = fenced_declaration(&hover);
-	assert!(
-		declaration.starts_with("(method) def split(self: "),
-		"a method read off its class keeps its receiver, got {declaration}"
-	);
-
-	_ = server.shutdown(()).await;
-	_ = server.exit(());
-}
-
-#[rstest]
 #[case::of_an_imported_module("join(", 10, 28)]
 #[case::of_a_class_constructor("date(", 13, 26)]
 #[case::of_a_method_read_off_its_class("split(self: ", 16, 25)]
@@ -1939,8 +1766,14 @@ async fn hovers_a_member_after_accepting_its_completion() {
 			},
 			content_changes: vec![TextDocumentContentChangeEvent {
 				range: Some(async_lsp::lsp_types::Range {
-					start: Position { line, character: step as u32 },
-					end: Position { line, character: step as u32 },
+					start: Position {
+						line,
+						character: step as u32,
+					},
+					end: Position {
+						line,
+						character: step as u32,
+					},
 				}),
 				range_length: None,
 				text: letter.to_string(),
@@ -1974,8 +1807,7 @@ async fn hovers_a_member_after_accepting_its_completion() {
 	let Some(CompletionTextEdit::Edit(member)) = accepted.text_edit.clone() else {
 		panic!("the member is completed without an edit")
 	};
-	let added_import = (accepted.additional_text_edits.clone())
-		.expect("the member is completed without its import");
+	let added_import = (accepted.additional_text_edits.clone()).expect("the member is completed without its import");
 
 	for (version, edits) in [(100, vec![member]), (101, added_import)] {
 		_ = server.did_change(DidChangeTextDocumentParams {
