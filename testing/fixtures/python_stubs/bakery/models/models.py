@@ -4,13 +4,24 @@ from itertools import groupby
 from datetime import date
 from datetime import date as baking_day
 
-from odoo import models
-from odoo.tools import format_amount
+from odoo import fields, models
+from odoo.tools import format_amount, groupby as odoo_groupby
 from odoo.tools.misc import Collector, next_workday
+
+def local_groupby(iterable, key=None):
+    if key is None:
+        key = lambda arg: arg
+    groups = defaultdict(list)
+    for elem in iterable:
+        groups[key(elem)].append(elem)
+    return groups.items()
+
 
 
 class Bread(models.Model):
     _name = 'bakery.bread'
+
+    name = fields.Char()
 
     def flavours(self) -> list[str]:
         return []
@@ -77,7 +88,7 @@ class Bread(models.Model):
 
         for letter in 'sourdough':
             letter
-            #^type Value
+            #^type str
 
     def test_bare_calls(self):
         total = len(self.flavours())
@@ -115,15 +126,26 @@ class Bread(models.Model):
 
         by_length = groupby(self.flavours(), key=len)
         #^type groupby[int, str]
-        for length, batch in groupby(self.flavours(), key=len):
-            length
-            #^type int
-            batch
-            #^type Iterator[str]
+        for (flavor, length), batch in groupby(self.flavours(), key=lambda it: (it, len(it))):
+            #^type str
+            #        ^type int
+            #                 ^type Iterator[str]
 
         for initial, batch in groupby(self.flavours(), key=lambda flavour: flavour[0]):
             initial
             #^type str
+
+    def test_local_groupby(self):
+        for name, what in local_groupby(self, lambda it: it.name):
+            #^type str
+            #     ^type Model("bakery.bread")
+            pass
+
+    def test_odoo_groupby(self):
+        for name, what in odoo_groupby(self, lambda it: it.name):
+            #^type str
+            #     ^type Model("bakery.bread")
+            pass
 
     def pairs(self) -> list[tuple[str, int]]:
         return []

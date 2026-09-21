@@ -10,7 +10,7 @@ class Foo(Model):
     #                           ^complete bar derived.bar foo foob
 
     def completions(self):
-        #^type Method(Symbol<ModelEntry>("foo"), "completions")
+        #^type Method(Model("foo"), "completions")
         self.env["bar"]
         #         ^complete bar derived.bar foo foob
         self.env['bogus']
@@ -52,6 +52,7 @@ class Foob(Model):
     hoeh = fields.Char('Hoeh', compute="_wunderbar")
     #                                   ^diag Model `foob` has no method `_wunderbar`
 
+    @api.depends_context("uid")
     @api.depends("foo_id")
     #             ^complete barb foo_id hoeh
     @api.constrains("foo_id.wah")

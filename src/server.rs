@@ -107,6 +107,7 @@ impl LanguageServer for Backend {
 						label_details_support: Some(true),
 					}),
 				}),
+				inlay_hint_provider: Some(OneOf::Left(true)),
 				signature_help_provider: Some(SignatureHelpOptions {
 					trigger_characters: Some(['('].iter().map(char::to_string).collect()),
 					retrigger_characters: Some([','].iter().map(char::to_string).collect()),
@@ -511,6 +512,26 @@ impl LanguageServer for Backend {
 		};
 		match hover {
 			Ok(ret) => Ok(ret),
+			Err(err) => {
+				error!("{err}");
+				Ok(None)
+			}
+		}
+	}
+	#[instrument(skip_all)]
+	async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+		self.root_setup.wait(loc!()).await;
+
+		let path = params.text_document.uri.path().as_str();
+		if !path.ends_with(".py") {
+			return Ok(None);
+		}
+		await_did_open_document!(self, path);
+
+		let document = some!(self.documents.get(path));
+		let rope = document.rope.slice(..);
+		match self.python_inlay_hints(params, rope) {
+			Ok(hints) => Ok(hints),
 			Err(err) => {
 				error!("{err}");
 				Ok(None)

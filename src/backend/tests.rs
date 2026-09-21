@@ -149,17 +149,32 @@ class Foo(models.Model):
 	assert!(!refs.is_empty());
 }
 
+fn marked_source(source: &str) -> (&'static str, Position) {
+	let target = source.find('^').expect("the declaration is marked with ^");
+	let source: &'static str = format!("{}{}", &source[..target], &source[target + 1..]).leak();
+	(source, rope_conv(ByteOffset(target), Rope::from_str(source).slice(..)))
+}
+
 #[test]
-fn test_jump_def_property_name_field() {
-	let py = r#"
-class Foo(models.Model):
-    _name = 'foo.model'
-    foo_field = fields.Char()
-"#;
+fn jumps_to_the_field_a_model_declares() {
+	let (py, declaration) =
+		marked_source("class Foo(models.Model):\n    _name = 'foo.model'\n    ^foo_field = fields.Char()\n");
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let loc = index.jump_def_property_name("foo_field", "foo.model").unwrap();
-	assert!(loc.is_some());
+	let located = index.jump_def_property_name("foo_field", "foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
+}
+
+#[test]
+fn jumps_to_the_method_a_model_declares() {
+	let (py, declaration) =
+		marked_source("class Foo(models.Model):\n    _name = 'foo.model'\n\n    ^def heat(self):\n        pass\n");
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+	let located = index.jump_def_property_name("heat", "foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
 }
 
 #[test]
@@ -183,16 +198,47 @@ class Foo(models.Model):
 }
 
 #[test]
-fn test_jump_def_model() {
-	let py = r#"
-class Foo(models.Model):
-    _name = 'foo.model'
-    foo_field = fields.Char()
-"#;
+fn jumps_to_the_class_that_declares_a_model() {
+	let (py, declaration) =
+		marked_source("^class Foo(models.Model):\n    _name = 'foo.model'\n    foo_field = fields.Char()\n");
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let loc = index.jump_def_model("foo.model").unwrap();
-	assert!(loc.is_some());
+	let located = index.jump_def_model("foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
+}
+
+#[test]
+fn jumps_to_a_declaration_of_an_indexed_module() {
+	let (oven, declaration) = marked_source("import abc\n\n\n^class Oven:\n\tdef heat(self): ...\n");
+	let root = std::env::temp_dir().join("odoo_lsp_indexed_declaration");
+	let module = root.join("bakery_oven.py");
+	std::fs::create_dir_all(&root).unwrap();
+	std::fs::write(&module, oven).unwrap();
+	crate::test_utils::fs::TEST_FS
+		.write()
+		.unwrap()
+		.insert(module.clone(), oven.as_bytes());
+
+	let index = Index::default();
+	index.install_stubs(Interpreter {
+		executable: Default::default(),
+		stdlib: Default::default(),
+		site: vec![],
+		version: (3, 12),
+		platform: "linux".into(),
+	});
+	index.stubs.get().unwrap().add_source(&root);
+	let jump = |module, name| index.jump_def_declaration(module, name).map(|located| located.range);
+
+	assert_eq!(jump("bakery_oven", None), Some(Range::default()), "the module itself");
+	assert_eq!(
+		jump("bakery_oven", Some("Oven")).map(|range| range.start),
+		Some(declaration),
+		"the class it declares"
+	);
+	assert_eq!(jump("bakery_oven", Some("Pantry")), None);
+	assert_eq!(jump("bakery_pantry", None), None);
 }
 
 #[test]

@@ -88,6 +88,18 @@ mod tests {
 		})
 	}
 
+	fn receiver_of(source: &str) -> Option<String> {
+		let offset = source.find('^').expect("the cursor is written as ^");
+		let source = format!("{}{}", &source[..offset], &source[offset + 1..]);
+		let mut parser = Parser::new();
+		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+		let ast = parser.parse(source.as_bytes(), None).unwrap();
+		match site_at_offset(offset, ast.root_node(), &source)? {
+			CursorSite::Attribute { receiver, .. } => Some(source[receiver.byte_range()].to_string()),
+			CursorSite::Import { .. } | CursorSite::Name { .. } => None,
+		}
+	}
+
 	fn import(module: &str, needle: &str, replaced: &str) -> Option<Shape> {
 		Some(("import", module.to_string(), needle.to_string(), replaced.to_string()))
 	}
@@ -164,6 +176,31 @@ mod tests {
 		assert_eq!(site_of("class Oven(^"), None);
 		assert_eq!(site_of("def heat(self, ^"), None);
 		assert_eq!(site_of("x = (os.^"), attribute("os", "", ""));
+	}
+
+	#[test]
+	fn reads_a_receiver_that_spells_no_name() {
+		let in_a_method = |receiver| receiver_of(&format!("class Oven:\n    def heat(self):\n        {receiver}\n"));
+
+		assert_eq!(in_a_method("''.^").as_deref(), Some("''"));
+		assert_eq!(in_a_method("[].^").as_deref(), Some("[]"));
+		assert_eq!(in_a_method("{}.^").as_deref(), Some("{}"));
+		assert_eq!(in_a_method("().^").as_deref(), Some("()"));
+		assert_eq!(in_a_method("'ab'.^").as_deref(), Some("'ab'"));
+		assert_eq!(in_a_method("self.sudo().^").as_deref(), Some("self.sudo()"));
+		assert_eq!(
+			in_a_method("self.env['bakery.bread'].^").as_deref(),
+			Some("self.env['bakery.bread']"),
+			"the string it subscripts is not the receiver"
+		);
+		assert_eq!(in_a_method("self.^").as_deref(), Some("self"));
+		assert_eq!(
+			receiver_of(
+				"class Oven:\n    def heat(self):\n        self.env[\n            'bakery.bread'\n        ].^\n"
+			),
+			None,
+			"a receiver tree-sitter reads across lines is no receiver"
+		);
 	}
 
 	#[test]

@@ -1,4 +1,4 @@
-use tree_sitter::{Node, QueryMatch};
+use tree_sitter::Node;
 
 use std::borrow::Cow;
 use std::sync::atomic::Ordering::Relaxed;
@@ -245,9 +245,8 @@ impl Backend {
 							}
 
 							// Normal case - not an ERROR node
-							return self.python_completions_for_prop(
+							if let Some(completions) = self.python_completions_for_prop(
 								root,
-								match_,
 								offset,
 								capture.node,
 								this_model.inner,
@@ -256,19 +255,16 @@ impl Backend {
 								Some(PropertyKind::Field),
 								None,
 								rope,
-							);
+								MappedSite::Argument,
+							)? {
+								return Ok(Some(completions));
+							}
+							continue;
 						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
 							&& Backend::is_commandlist(cmdlist, offset)
-							&& let Some((needle, range, model)) = self.gather_commandlist(
-								cmdlist,
-								root,
-								match_,
-								offset,
-								range,
-								this_model.inner,
-								&contents,
-								true,
-							) {
+							&& let Some((needle, range, model)) =
+								self.gather_commandlist(cmdlist, root, offset, range, this_model.inner, &contents, true)
+						{
 							let mut items = MaxVec::new(completions_limit);
 							self.index.complete_property_name(
 								needle,
@@ -320,7 +316,6 @@ impl Backend {
 									};
 									return self.python_completions_for_prop(
 										root,
-										match_,
 										offset,
 										desc_value,
 										mapped_model,
@@ -329,6 +324,7 @@ impl Backend {
 										Some(prop_kind),
 										field_model_filter,
 										rope,
+										some!(descriptor.mapped_site()),
 									);
 								}
 								Ok(FD::ComodelName) => {
@@ -406,12 +402,10 @@ impl Backend {
 							items: items.into_inner(),
 						})));
 					}
-					Some(PyCompletions::Depends)
-					| Some(PyCompletions::MappedTarget)
+					Some(PyCompletions::MappedTarget)
 					| Some(PyCompletions::XmlId)
 					| Some(PyCompletions::Prop)
 					| Some(PyCompletions::Scope)
-					| Some(PyCompletions::ReadFn)
 					| Some(PyCompletions::FieldType)
 					| Some(PyCompletions::ConfigParameter)
 					| None => {}
@@ -450,7 +444,6 @@ impl Backend {
 
 				return self.python_completions_for_prop(
 					root,
-					match_,
 					offset,
 					mapped,
 					comodel_name,
@@ -459,6 +452,7 @@ impl Backend {
 					Some(PropertyKind::Field),
 					None,
 					rope,
+					MappedSite::FieldPath,
 				);
 			}
 		}
@@ -616,23 +610,12 @@ impl Backend {
 				Some(Receiver::Module { module, import }) => {
 					Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit))
 				}
-				Some(Receiver::Value(type_)) => match type_cache().resolve(type_) {
-					Type::Class(class) | Type::ClassObject(class) => {
+				Some(Receiver::Value(type_)) => match type_cache().resolve(type_).accessed_class() {
+					Some((class, _)) => {
 						Ok(self.complete_class_member(class, member, replaced, rope, completions_limit))
 					}
 					// TODO: complete a dict bag by its keys, and a tuple by its members
-					Type::Env
-					| Type::RefFn
-					| Type::ModelFn(_)
-					| Type::Model(_)
-					| Type::Super
-					| Type::Method(..)
-					| Type::PythonMethod(..)
-					| Type::Callable(_)
-					| Type::HttpRequest
-					| Type::DictBag(_)
-					| Type::Tuple(_)
-					| Type::Value => Ok(None),
+					None => Ok(None),
 				},
 				None => Ok(None),
 			},
@@ -647,7 +630,6 @@ impl Backend {
 	fn python_completions_for_prop(
 		&self,
 		root: Node,
-		match_: &QueryMatch,
 		offset: usize,
 		node: Node,
 		this_model: Option<&str>,
@@ -656,22 +638,14 @@ impl Backend {
 		prop_type: Option<PropertyKind>,
 		field_model_filter: Option<&str>,
 		rope: RopeSlice<'_>,
+		site: MappedSite,
 	) -> anyhow::Result<Option<CompletionResponse>> {
 		let Mapped {
 			mut needle,
 			model,
 			single_field,
 			range,
-		} = some!(self.gather_mapped(
-			root,
-			match_,
-			Some(offset),
-			node.byte_range(),
-			this_model,
-			contents,
-			true,
-			matches!(prop_type, Some(PropertyKind::Method)).then_some(true)
-		));
+		} = some!(self.gather_mapped(root, Some(offset), node.byte_range(), this_model, contents, true, site));
 
 		// range:  foo.bar.baz
 		// needle: foo.ba

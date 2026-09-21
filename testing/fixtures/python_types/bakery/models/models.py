@@ -180,6 +180,31 @@ class Wine(models.Model):
             value
             #^type float
 
+    def _test_read_group_aggregates(self):
+        for group, count, average, names, bunch in self._read_group(
+            [], ['id'], ['__count', 'value:avg', 'name:array_agg', 'value:recordset']
+        ):
+            group
+            #^type Model("bakery.wine")
+            count
+            #^type int
+            average
+            #^type float
+            names
+            #^type list[str]
+            bunch
+            #^type Model("bakery.wine")
+
+    def _test_read_group_unknown(self):
+        for total, in self._read_group([], [], ['value:stddev']):
+            total
+            #^type Value
+
+    def _test_read_group_alias(self):
+        self.read_group([], ['total:sum(value)'], ['name'])
+        self.read_group([], ['total:sum(bogus)'], ['name'])
+        #                               ^diag Model `bakery.wine` has no field `bogus`
+
     def _test_mapped(self):
         foo = self.mapped('make')
         #^type list[str]

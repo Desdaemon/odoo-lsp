@@ -120,6 +120,18 @@ impl Function {
 }
 
 impl Symbol {
+	pub fn range(&self) -> Range<usize> {
+		match self {
+			Symbol::Class(class) => class.range.clone(),
+			Symbol::Functions(overloads) => match overloads.as_slice() {
+				[] => 0..0,
+				[first, ..] => first.range.clone(),
+			},
+			Symbol::Variable(declaration) | Symbol::Alias(declaration) | Symbol::TypeVar(declaration) => {
+				declaration.range.clone()
+			}
+		}
+	}
 	pub fn declared_type(&self) -> Option<&TypeExpr> {
 		match self {
 			Symbol::Variable(declaration) | Symbol::Alias(declaration) => declaration.type_expr.as_ref(),
@@ -783,6 +795,24 @@ mod tests {
 		let path = parse("os.path", (3, 12), "linux");
 		assert_eq!(&*path.star_imports, &["posixpath".into()]);
 		assert!(path.symbols.is_empty());
+	}
+
+	#[test]
+	fn spans_the_declaration_of_every_symbol() {
+		let source = "x: int = 1\n\ndef bake(dough): ...\n\nclass Oven:\n\tdef heat(self): ...\n\nAlias = Oven\n";
+		let parsed = StubModule::parse(&Guards {
+			source,
+			version: None,
+			platform: None,
+		})
+		.unwrap();
+		let spanned = |name: &str| Some(&source[parsed.symbols.get(name)?.range()]);
+
+		assert_eq!(spanned("x"), Some("x: int = 1"));
+		assert_eq!(spanned("bake"), Some("def bake(dough): ..."));
+		assert_eq!(spanned("Oven"), Some("class Oven:\n\tdef heat(self): ..."));
+		assert_eq!(spanned("Alias"), Some("Alias = Oven"));
+		assert_eq!(spanned("absent"), None);
 	}
 
 	#[test]

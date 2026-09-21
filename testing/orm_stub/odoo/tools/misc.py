@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date
 
 
@@ -8,6 +9,16 @@ def format_amount(amount, currency=None) -> str:
 
 def next_workday(day: date) -> date:
     return day
+
+
+def groupby(iterable, key=None):
+    """Groups `iterable` by the value of `key`."""
+    if key is None:
+        key = lambda arg: arg
+    groups = defaultdict(list)
+    for elem in iterable:
+        groups[key(elem)].append(elem)
+    return groups.items()
 
 
 def groups_of(records, size=10):

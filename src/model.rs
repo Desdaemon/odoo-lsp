@@ -19,7 +19,7 @@ use ts_macros::query;
 use crate::analyze::TypeId;
 use crate::prelude::*;
 
-use crate::analyze::{FunctionParam, function_parameters};
+use crate::analyze::{FunctionParam, method_parameters};
 use crate::{ImStr, errloc, format_loc, test_utils};
 
 pub const BASE_MODEL: &str = "base";
@@ -625,7 +625,7 @@ impl ModelIndex {
 							.map(|scope| span_conv(scope.range()));
 						methods.push((
 							method,
-							function_parameters(body, &contents),
+							method_parameters(body, &contents),
 							top_level_scope,
 							calls_super,
 							MinLoc {

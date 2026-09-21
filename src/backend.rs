@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use derive_more::{Deref, DerefMut};
 use fomat_macros::fomat;
 use globwalk::FileType;
-use python_stubs::{Discovery, Interpreter};
+use python_stubs::{Discovery, Guards, Interpreter, StubModule};
 use serde_json::Value;
 use smart_default::SmartDefault;
 use tower_lsp_server::Client;
@@ -1004,8 +1004,8 @@ impl Index {
 		type_: TypeId,
 		range: Option<Range>,
 	) -> anyhow::Result<Option<Hover>> {
-		if let Type::PythonMethod(receiver, method) = type_cache().resolve(type_)
-			&& let Some((class, access)) = type_cache().resolve(receiver).accessed_class()
+		if let Type::Method(receiver, method) = type_cache().resolve(type_)
+			&& let Some((class, access)) = type_cache().resolve(*receiver).accessed_class()
 			&& let Some(value) = self.stub_docstring(class, method, access)
 		{
 			return Ok(Some(Hover {
@@ -1017,7 +1017,10 @@ impl Index {
 			}));
 		}
 		let type_fragment = match type_cache().resolve(type_) {
-			Type::Method(model, method) => return self.hover_property_name(method, _R(model), range),
+			method_type @ Type::Method(_, method) => match method_type.model_method() {
+				Some((model, _)) => return self.hover_property_name(method, _R(model), range),
+				None => self.type_display(type_),
+			},
 			_ => self.type_display(type_),
 		};
 		let type_fragment = type_fragment.as_deref().unwrap_or("Unknown");
@@ -1339,6 +1342,29 @@ impl Index {
 				value: self.model_docstring(&model, definition.then_some(model_str_key), identifier),
 			}),
 		}))
+	}
+	pub fn jump_def_declaration(&self, module: &str, name: Option<&str>) -> Option<Location> {
+		let path = self.resolve_py_module(module)?;
+		let source = test_utils::fs::read_to_string(&path).ok()?;
+		let uri = Uri::from_file_path(&path)?;
+		let Some(name) = name else {
+			return Some(Location {
+				uri,
+				range: Range::default(),
+			});
+		};
+		let interpreter = self.stubs.get()?.interpreter();
+		let parsed = StubModule::parse(&Guards {
+			source: &source,
+			version: Some(interpreter.version),
+			platform: Some(&interpreter.platform),
+		})?;
+		let declaration = parsed.symbols.get(name)?.range();
+		let declared: Position = rope_conv(ByteOffset(declaration.start), Rope::from_str(&source).slice(..));
+		Some(Location {
+			uri,
+			range: Range::new(declared, declared),
+		})
 	}
 	pub fn jump_def_model(&self, model: &str) -> anyhow::Result<Option<Location>> {
 		let model = some!(_G(model));

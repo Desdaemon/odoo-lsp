@@ -1046,8 +1046,7 @@ impl Index {
 			}
 		}
 
-		debug!("Module resolution failed for: {}", module_path);
-		None
+		self.stubs.get()?.resolve_module(module_path)
 	}
 }
 

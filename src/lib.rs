@@ -1,6 +1,7 @@
 // #![warn(clippy::cognitive_complexity)]
 #![deny(clippy::unused_async)]
 #![deny(clippy::await_holding_invalid_type)]
+#![forbid(unused_must_use)]
 
 pub mod config;
 pub mod index;

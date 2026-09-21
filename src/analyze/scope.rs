@@ -1,8 +1,8 @@
-use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator};
+use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator, sync::Arc};
 
 use tracing::instrument;
 
-use super::{Type, TypeId, type_cache};
+use super::{Series, SourceNames, Type, TypeId, type_cache};
 use crate::ImStr;
 
 /// The current environment, populated from the AST statement by statement.
@@ -12,6 +12,9 @@ pub struct Scope {
 	pub parent: Option<Box<Scope>>,
 	/// TODO: Allow super(_, \<self>)
 	pub super_: Option<ImStr>,
+	/// TODO: Seed this from `odoo/release.py`'s `version_info`; only `__odoolsp_override` sets it today.
+	pub series: Option<Series>,
+	names: Option<Arc<SourceNames>>,
 }
 
 impl Debug for Scope {
@@ -23,9 +26,19 @@ impl Debug for Scope {
 impl Scope {
 	pub fn new(parent: Option<Scope>) -> Self {
 		Self {
+			names: parent.as_ref().and_then(|parent| parent.names.clone()),
+			series: parent.as_ref().and_then(|parent| parent.series),
 			parent: parent.map(Box::new),
 			..Default::default()
 		}
+	}
+	pub fn read_names_of(&mut self, source: &str) {
+		if self.names.is_none() {
+			self.names = Some(Arc::new(SourceNames::of(source)));
+		}
+	}
+	pub fn names(&self) -> Option<&SourceNames> {
+		self.names.as_deref()
 	}
 	#[inline]
 	pub fn get(&self, key: impl Borrow<str>) -> Option<TypeId> {

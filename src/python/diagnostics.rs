@@ -1,8 +1,9 @@
+use std::str::FromStr;
 use std::{borrow::Cow, cmp::Ordering, ops::ControlFlow, path::Path};
 
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location};
 use tracing::{debug, warn};
-use tree_sitter::{Node, QueryCursor, QueryMatch};
+use tree_sitter::{Node, QueryCursor};
 
 use crate::analyze::type_cache;
 use crate::index::{_R, Index};
@@ -14,7 +15,7 @@ use crate::{
 	model::{ModelName, ResolveMappedError},
 };
 
-use super::{Mapped, PyCompletions, PyImports, ThisModel, top_level_stmt};
+use super::{FieldDescriptors, Mapped, MappedSite, PropertyKind, PyCompletions, PyImports, ThisModel, top_level_stmt};
 
 /// Python extensions.
 impl Backend {
@@ -203,9 +204,8 @@ impl Backend {
 						&contents,
 						root,
 						this_model.inner,
-						match_,
 						capture.node.byte_range(),
-						true,
+						MappedSite::Argument,
 					),
 					Some(PyCompletions::Scope) => {
 						if !in_active_root(capture.node.byte_range()) {
@@ -217,9 +217,7 @@ impl Backend {
 					| Some(PyCompletions::ForXmlId)
 					| Some(PyCompletions::HasGroups)
 					| Some(PyCompletions::MappedTarget)
-					| Some(PyCompletions::Depends)
 					| Some(PyCompletions::Prop)
-					| Some(PyCompletions::ReadFn)
 					| Some(PyCompletions::FieldType)
 					| Some(PyCompletions::ConfigParameter)
 					| None => {}
@@ -235,9 +233,14 @@ impl Backend {
 						&contents,
 						root,
 						this_model.inner,
-						match_,
 						node.byte_range(),
-						descriptor == "related",
+						match FieldDescriptors::from_str(descriptor)
+							.ok()
+							.and_then(|it| it.mapped_site())
+						{
+							Some(site) => site,
+							None => continue,
+						},
 					),
 					"comodel_name" => {
 						let range = node.byte_range().shrink(1);
@@ -292,9 +295,8 @@ impl Backend {
 								&contents,
 								root,
 								Some(comodel_name),
-								match_,
 								mapped.byte_range(),
-								true,
+								MappedSite::FieldPath,
 							);
 						}
 					}
@@ -337,13 +339,8 @@ impl Backend {
 			}
 
 			let attribute = attribute.unwrap();
-			#[rustfmt::skip]
-			static MODEL_BUILTINS: phf::Set<&str> = phf::phf_set!(
-				"env", "id", "ids", "display_name", "create_date", "write_date",
-				"create_uid", "write_uid", "pool",
-			);
 			let prop = &contents[attribute.byte_range()];
-			if prop.starts_with('_') || MODEL_BUILTINS.contains(prop) || FORM_METHODS.contains(prop) {
+			if prop.starts_with('_') || FORM_METHODS.contains(prop) {
 				return ControlFlow::Continue(entered);
 			}
 
@@ -455,25 +452,15 @@ impl Backend {
 		contents: &str,
 		root: Node<'_>,
 		model: Option<&str>,
-		match_: &QueryMatch<'_, '_>,
 		mapped_range: std::ops::Range<usize>,
-		expect_field: bool,
+		site: MappedSite,
 	) {
 		let Some(Mapped {
 			mut needle,
 			model,
 			single_field,
 			mut range,
-		}) = self.gather_mapped(
-			root,
-			match_,
-			None,
-			mapped_range,
-			model,
-			contents,
-			false,
-			(!expect_field).then_some(true),
-		)
+		}) = self.gather_mapped(root, None, mapped_range, model, contents, false, site)
 		else {
 			return;
 		};
@@ -525,12 +512,15 @@ impl Backend {
 				return;
 			}
 			if let Some(key) = _G(needle) {
-				if expect_field {
-					let Some(fields) = entry.fields.as_ref() else { return };
-					has_property = fields.contains_key(&key)
-				} else {
-					let Some(methods) = entry.methods.as_ref() else { return };
-					has_property = methods.contains_key(&key);
+				match site.expects() {
+					PropertyKind::Field => {
+						let Some(fields) = entry.fields.as_ref() else { return };
+						has_property = fields.contains_key(&key)
+					}
+					PropertyKind::Method => {
+						let Some(methods) = entry.methods.as_ref() else { return };
+						has_property = methods.contains_key(&key);
+					}
 				}
 			}
 		}
@@ -541,7 +531,10 @@ impl Backend {
 				message: format!(
 					"Model `{}` has no {} `{needle}`",
 					_R(model),
-					if expect_field { "field" } else { "method" }
+					match site.expects() {
+						PropertyKind::Field => "field",
+						PropertyKind::Method => "method",
+					}
 				),
 				..Default::default()
 			});

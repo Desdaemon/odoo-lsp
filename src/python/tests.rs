@@ -69,8 +69,10 @@ foo = fields.Char()
 	let mut cursor = QueryCursor::new();
 	let expected = vec![
 		(0, vec!["env", "ref", "'ref'"]),
+		(3, vec!["self.env", "'ref'"]),
 		(1, vec!["env", "'model'"]),
 		(0, vec!["request", "render", "'template'"]),
+		(3, vec!["request", "'template'"]),
 	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
@@ -152,11 +154,11 @@ class Foo(models.AbstractModel):
 			(None, "domain"),
 		],
 		// api.constrains('mapped', 'meh')
-		&[(None, "api"), (None, "constrains"), (None, "'mapped'")],
-		&[(None, "api"), (None, "constrains"), (None, "'meh'")],
+		&[(None, "api"), (None, "'mapped'")],
+		&[(None, "api"), (None, "'meh'")],
 		// scope detection with no .depends
 		// note that it goes later
-		&[(None, "self.sudo()"), (None, "mapped"), (None, "'ha.ha'")],
+		&[(None, "self.sudo()"), (None, "'ha.ha'")],
 		&[(None, "api.constrains('mapped', 'meh')"), (None, "<scope>")],
 		&[
 			(Some(PyCompletions::Prop), "foo"),
@@ -165,8 +167,9 @@ class Foo(models.AbstractModel):
 		],
 		// scope detection with both .depends and non-.depends
 		// first, each of the original MAPPED rules are triggered
-		&[(None, "api"), (None, "depends"), (None, "'mapped2'")],
-		&[(None, "api"), (None, "depends"), (None, "'mapped3'")],
+		&[(None, "api"), (None, "'uid'")],
+		&[(None, "api"), (None, "'mapped2'")],
+		&[(None, "api"), (None, "'mapped3'")],
 		&[
 			(None, "api"),
 			(None, "depends"),
@@ -207,7 +210,13 @@ icp.set_param('other.key', '1')
 	let ast = parser.parse(&contents[..], None).unwrap();
 	let query = PyCompletions::query();
 	let mut cursor = QueryCursor::new();
-	let expected: &[&[&str]] = &[&["get_param", "'some.key'"], &["set_param", "'other.key'"]];
+	let expected: &[&[&str]] = &[
+		&["icp.sudo()", "'some.key'"],
+		&["get_param", "'some.key'"],
+		&["icp", "'other.key'"],
+		&["set_param", "'other.key'"],
+		&["icp", "'1'"],
+	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
 		.map(|match_| {
@@ -572,4 +581,59 @@ fn test_extract_comodel_name() {
 		}
 	}
 	assert_eq!(matched, 2);
+}
+
+#[test]
+fn inlay_hints_name_only_what_the_value_hides() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+
+	let py: &'static str = r#"
+class Line(models.Model):
+    _name = 'sale.order.line'
+    price = fields.Float()
+
+class Order(models.Model):
+    _name = 'sale.order'
+    order_line = fields.One2many('sale.order.line')
+
+    def check(self):
+        first = self.order_line[0]
+        for line in self.order_line:
+            pass
+        partner = self.env['sale.order.line']
+        total: int = 1
+        left, right = self.order_line, 2
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let actual = hints
+		.into_iter()
+		.map(|(ByteOffset(at), label)| (&py[..at], label))
+		.map(|(before, label)| (before.rsplit_once('\n').unwrap().1.trim().to_string(), label))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		actual,
+		vec![
+			("first".to_string(), r#": Model["sale.order.line"]"#.to_string()),
+			("for line".to_string(), r#": Model["sale.order.line"]"#.to_string()),
+		]
+	);
+
+	let loop_ = py.find("for line").unwrap();
+	let narrowed = index.python_inlay_hints(ast.root_node(), py, (loop_..loop_ + 8).map_unit(ByteOffset));
+	assert_eq!(
+		narrowed,
+		vec![(
+			ByteOffset(py.find("line in").unwrap() + 4),
+			r#": Model["sale.order.line"]"#.to_string()
+		)]
+	);
 }

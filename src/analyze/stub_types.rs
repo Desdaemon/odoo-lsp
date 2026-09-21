@@ -141,7 +141,7 @@ pub fn attribute_of(stubs: &Stubs, class: &ReifiedClass, attr: &str, access: Acc
 	let member = declaring.member(attr)?;
 	let Some(type_expr) = member.declared_type() else {
 		let receiver = type_cache().get_or_intern(access.receiver(&declaring.class));
-		return matches!(member, Symbol::Functions(_)).then(|| Type::PythonMethod(receiver, attr.into()));
+		return matches!(member, Symbol::Functions(_)).then(|| Type::Method(receiver, attr.into()));
 	};
 	let bindings = declaring.bindings(stubs);
 	declaring.type_of(stubs, type_expr, &bindings)
@@ -195,12 +195,16 @@ pub enum Declaration {
 	Variable(String),
 }
 
-pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration> {
+pub fn resolved_declaration(stubs: &Stubs, qualified_name: &str) -> Option<Declared> {
 	if stubs.module(qualified_name).is_some() {
-		return Some(Declaration::Module(qualified_name.into()));
+		return Some(Declared::Module(qualified_name.into()));
 	}
 	let (module, name) = qualified_name.rsplit_once('.')?;
-	let (module, name) = match stubs.declaration_of(module, name)? {
+	stubs.declaration_of(module, name)
+}
+
+pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration> {
+	let (module, name) = match resolved_declaration(stubs, qualified_name)? {
 		Declared::Module(path) => return Some(Declaration::Module(path)),
 		Declared::Symbol { module, name } => (module, name),
 	};
@@ -210,16 +214,23 @@ pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration
 			overloads,
 			|function| &function.parameters,
 		))),
-		Symbol::Class(_) => {
+		Symbol::Class(declared) => {
 			let class = ReifiedClass(ClassId::new(&format!("{module}.{name}")), TypeArguments::default());
-			let (declaring, ctor) = ["__init__", "__new__"]
-				.into_iter()
-				.find_map(|ctor| Some((DeclaringClass::of(stubs, &class, ctor)?, ctor)))?;
-			let Symbol::Functions(overloads) = declaring.member(ctor)? else {
-				return None;
-			};
 			let head = parameterized_head(stubs, &module, &name);
-			Some(Declaration::Class(constructor_signatures(&head, overloads)))
+			let constructor = ["__init__", "__new__"].into_iter().find_map(|ctor| {
+				let declaring = DeclaringClass::of(stubs, &class, ctor)?;
+				let Symbol::Functions(overloads) = declaring.member(ctor)? else {
+					return None;
+				};
+				Some(constructor_signatures(&head, overloads))
+			});
+			Some(Declaration::Class(constructor.unwrap_or_else(|| {
+				vec![StubSignature {
+					label: format!("{head}()"),
+					parameters: Box::default(),
+					docstring: declared.docstring.clone(),
+				}]
+			})))
 		}
 		Symbol::Variable(declaration) => Some(Declaration::Variable(match &declaration.type_expr {
 			Some(type_expr) => format!("{name}: {type_expr}"),
@@ -292,6 +303,33 @@ fn signature_of(name: &str, parameters: &[Parameter], function: &Function, retur
 	}
 }
 
+pub fn declared_type(stubs: &Stubs, names: &SourceNames, name: &str) -> Option<Type> {
+	let qualified_name = names.qualified_declaration(name)?;
+	let Declared::Symbol { module, name } = resolved_declaration(stubs, &qualified_name)? else {
+		return None;
+	};
+	let bindings = Bindings::new();
+	match stubs.module(&module)?.symbols.get(&name)? {
+		Symbol::Class(_) => Some(Type::ClassObject(ReifiedClass::of(&format!("{module}.{name}")))),
+		Symbol::Functions(overloads) => {
+			let returns = overloads
+				.iter()
+				.find_map(|overload| type_of_expr(stubs, &module, overload.returns.as_ref()?, None, &bindings))
+				.unwrap_or(Type::Value);
+			Some(Type::Callable(type_cache().get_or_intern(returns)))
+		}
+		Symbol::Variable(declaration) => type_of_expr(stubs, &module, declaration.type_expr.as_ref()?, None, &bindings),
+		Symbol::Alias(declaration) => {
+			let aliased = type_of_expr(stubs, &module, declaration.type_expr.as_ref()?, None, &bindings)?;
+			Some(match aliased {
+				Type::Class(class) => Type::ClassObject(class),
+				aliased => aliased,
+			})
+		}
+		Symbol::TypeVar(_) => None,
+	}
+}
+
 pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Option<TypeId>]) -> Option<Type> {
 	let (module, name) = qualified_name.rsplit_once('.')?;
 	let Declared::Symbol { module, name } = stubs.declaration_of(module, name)? else {
@@ -306,7 +344,24 @@ pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Opt
 			let bound = inferred_bindings(stubs, &module, &chosen.parameters, arguments, Bindings::new());
 			type_of_expr(stubs, &module, chosen.returns.as_ref()?, None, &bound)
 		}
-		Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+		Symbol::Alias(declaration) => {
+			let Type::Class(ReifiedClass(aliased, _)) =
+				type_of_expr(stubs, &module, declaration.type_expr.as_ref()?, None, &Bindings::new())?
+			else {
+				return None;
+			};
+			let (module, name) = aliased.qualified_name().rsplit_once('.')?;
+			eval_ctor_rtype(stubs, module, name, arguments)
+		}
+		Symbol::Variable(declaration) => {
+			let Type::Class(receiver) =
+				type_of_expr(stubs, &module, declaration.type_expr.as_ref()?, None, &Bindings::new())?
+			else {
+				return None;
+			};
+			eval_call_rtype(stubs, &receiver, "__call__", arguments)
+		}
+		Symbol::TypeVar(_) => None,
 	}
 }
 
@@ -511,10 +566,13 @@ fn bind_type_parameters(
 			let Some((class_module, class_name)) = class.0.qualified_name().rsplit_once('.') else {
 				return;
 			};
-			let Some(mro) = stubs.ancestry(class_module, class_name, (&ancestor_module, &ancestor_class)) else {
+			let inherited = stubs.ancestry(class_module, class_name, (&ancestor_module, &ancestor_class));
+			let Some(resolved) = inherited
+				.map(|mro| bindings(stubs, &mro, class))
+				.or_else(|| protocol_bindings(stubs, &ancestor_module, &ancestor_class, class, budget - 1))
+			else {
 				return;
 			};
-			let resolved = bindings(stubs, &mro, class);
 			let parameters = stubs.type_parameters(&ancestor_module, &ancestor_class);
 			for (nested, parameter) in arguments.iter().zip(parameters) {
 				if let Some(bound) = resolved.get(&parameter) {
@@ -523,6 +581,38 @@ fn bind_type_parameters(
 			}
 		}
 		_ => {}
+	}
+}
+
+fn protocol_bindings(stubs: &Stubs, module: &str, name: &str, argument: &ReifiedClass, budget: u8) -> Option<Bindings> {
+	let declaring = stubs.module(module)?;
+	let Symbol::Class(protocol) = declaring.symbols.get(name)? else {
+		return None;
+	};
+	if !protocol.bases.iter().any(declares_a_protocol) {
+		return None;
+	}
+	let (method, declared) = protocol.members.iter().find_map(|(method, member)| match member {
+		Symbol::Functions(overloads) => Some((method, overloads.first()?)),
+		Symbol::Class(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+	})?;
+	let arity = bound_parameters(declared)
+		.iter()
+		.filter(|parameter| matches!(parameter.kind, ParameterKind::Required))
+		.count();
+	let returns = eval_call_rtype(stubs, argument, method, &vec![None; arity])?;
+	let mut bound = Bindings::new();
+	bind_type_parameters(stubs, module, declared.returns.as_ref()?, &returns, &mut bound, budget);
+	Some(bound)
+}
+
+fn declares_a_protocol(base: &TypeExpr) -> bool {
+	match base {
+		TypeExpr::Name(name) | TypeExpr::Forward(name) => last_segment(name) == "Protocol",
+		TypeExpr::Generic(head, _) => last_segment(head) == "Protocol",
+		TypeExpr::Union(_) | TypeExpr::Literal(_) | TypeExpr::NoneType | TypeExpr::Ellipsis | TypeExpr::Group(_) => {
+			false
+		}
 	}
 }
 
@@ -610,6 +700,7 @@ impl StubTypeResolver<'_> {
 		match name {
 			"Self" => return Some(Type::Class(self.receiver?.clone())),
 			"Any" => return Some(Type::Value),
+			"LiteralString" => return Some(class_type(class::STR)),
 			_ => {}
 		}
 		if let Some((prefix, last)) = name.rsplit_once('.') {
@@ -645,6 +736,7 @@ impl StubTypeResolver<'_> {
 			"Optional" | "ClassVar" | "Final" | "Annotated" => return first(),
 			"Union" => return self.union(module, arguments, budget),
 			"Literal" => return literal_argument(arguments.first()?),
+			"TypeIs" | "TypeGuard" => return Some(class_type(class::BOOL)),
 			"Callable" => return None,
 			_ => {}
 		}
@@ -728,6 +820,30 @@ mod tests {
 
 	fn generic(head: &str, arguments: impl IntoIterator<Item = TypeExpr>) -> TypeExpr {
 		TypeExpr::Generic(head.into(), arguments.into_iter().collect())
+	}
+
+	#[test]
+	fn signs_a_class_that_declares_no_constructor() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let heads = |qualified_name| match declaration_of(stubs, qualified_name)? {
+			Declaration::Class(overloads) => Some(overloads.into_iter().map(|overload| overload.label).collect()),
+			Declaration::Module(_) | Declaration::Function(_) | Declaration::Variable(_) => None,
+		};
+
+		assert_eq!(heads("abc.ABC"), Some(vec!["ABC()".to_string()]));
+		assert_eq!(
+			heads("os.PathLike"),
+			Some(vec!["PathLike[AnyStr_co]()".to_string()]),
+			"a class names its type parameters even without a constructor"
+		);
+		let timedelta = heads("datetime.timedelta").unwrap_or_default();
+		assert!(
+			timedelta
+				.first()
+				.is_some_and(|head| head.starts_with("timedelta(days: float")),
+			"a declared constructor still signs the class: {timedelta:?}"
+		);
 	}
 
 	#[test]
@@ -1063,10 +1179,7 @@ mod tests {
 		let list_of_str = reified(class::LIST, &[intern(class_type(class::STR))]);
 		assert_eq!(
 			attribute_of(stubs, &list_of_str, "pop", Access::OnInstance),
-			Some(Type::PythonMethod(
-				intern(Type::Class(list_of_str.clone())),
-				"pop".into()
-			)),
+			Some(Type::Method(intern(Type::Class(list_of_str.clone())), "pop".into())),
 			"a plain method becomes callable, not a value"
 		);
 		assert_eq!(

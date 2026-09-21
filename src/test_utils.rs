@@ -56,7 +56,6 @@ pub mod index {
 		use std::sync::atomic::{AtomicU64, Ordering};
 		static TEST_ID: AtomicU64 = AtomicU64::new(0);
 		let test_id = TEST_ID.fetch_add(1, Ordering::SeqCst);
-		use crate::model::ModelEntry;
 		use crate::prelude::*;
 		use std::path::Path;
 
@@ -77,23 +76,13 @@ pub mod index {
 		} else {
 			panic!("can't modify test_utils::fs::TEST_FS");
 		}
-		// Index the model from the file
 		let py = py.expect("Python source required");
 		let models = crate::index::index_models(py).unwrap();
-		for model in models {
+		let path = crate::index::PathSymbol::strip_root(_I(&root), Path::new(&py_path));
+		index.models.append(path, true, &models);
+		for model in &models {
 			if let crate::model::ModelType::Base { name, .. } = &model.type_ {
-				let entry = ModelEntry {
-					base: Some(crate::model::ModelLocation(
-						crate::utils::MinLoc {
-							path: crate::index::PathSymbol::strip_root(_I(&root), Path::new(&py_path)),
-							range: Range::default(),
-						},
-						ByteOffset(0)..ByteOffset(0),
-					)),
-					..Default::default()
-				};
-				index.models.insert(_I(name.as_str()).into(), entry);
-				let _ = index.models.populate_properties(_I(name.as_str()).into(), &[]);
+				_ = index.models.populate_properties(_I(name.as_str()).into(), &[]);
 			}
 		}
 		// Optionally index JS and XML if needed by your backend (add logic here)
@@ -148,6 +137,9 @@ class Quux(Model):
 
 	def test(self):
 		return super().test()
+
+	def search(self, domain):
+		return self.env['bar']
 
 	def _identity(self, foo=123):
 		return foo

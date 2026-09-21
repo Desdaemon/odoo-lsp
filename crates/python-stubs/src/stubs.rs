@@ -192,7 +192,7 @@ impl Stubs {
 			package,
 		})
 	}
-	fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
+	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		(self.interpreter.resolve_module(dotted_path))
 			.or_else(|| module_file(self.sources.read().unwrap().iter(), dotted_path))
 	}

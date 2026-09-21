@@ -1,16 +1,8 @@
 //! Methods related to type analysis. The two most important methods are
 //! [`Index::model_of_range`] and [`Index::type_of`].
 
-use core::borrow::Borrow;
-use std::{
-	fmt::{Debug, Write},
-	hash::{Hash, Hasher},
-	num::NonZero,
-	ops::{ControlFlow, Deref},
-	sync::{Arc, OnceLock},
-};
+use std::{ops::ControlFlow, path::PathBuf, sync::Arc};
 
-use dashmap::DashMap;
 use fomat_macros::fomat;
 use lasso::Spur;
 use ropey::Rope;
@@ -18,7 +10,7 @@ use scopeguard::defer;
 use tracing::instrument;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
-use crate::index::{_G, _I, _R, Index, Symbol};
+use crate::index::{_G, _R, Index, Symbol};
 use crate::model::{Method, ModelName, PropertyInfo};
 use crate::prelude::*;
 use crate::test_utils;
@@ -29,13 +21,9 @@ mod scope;
 mod stub_types;
 pub use scope::Scope;
 pub(crate) use stub_types::{
-	Access, Binding, Declaration, SourceNames, StubSignature, declaration_of, method_signatures,
+	Access, Binding, Declaration, SourceNames, StubSignature, declaration_of, declared_type, method_signatures,
+	resolved_declaration,
 };
-
-pub fn type_cache() -> &'static TypeCache {
-	static CACHE: OnceLock<TypeCache> = OnceLock::new();
-	CACHE.get_or_init(TypeCache::default)
-}
 
 macro_rules! _C {
 	($name:expr) => {
@@ -67,402 +55,32 @@ macro_rules! _TR {
 	};
 }
 
-pub static FORM_METHODS: phf::Set<&str> = phf::phf_set!("new", "edit", "save");
+mod calls;
+mod field_site;
+mod recordset;
+mod types;
+pub use calls::{Aggregate, aggregate_spec};
+pub use field_site::{FieldArgument, FieldSite};
+pub use recordset::{Availability, FORM_METHODS, MemberType, RECORDSET_MEMBERS, RecordsetMember, Series};
+use recordset::{member_at, recordset_call, recordset_member};
+pub use types::{
+	ClassId, DictKey, FunctionParam, Properties, ReifiedClass, Type, TypeArguments, TypeCache, TypeId, class,
+	type_cache,
+};
+use types::{PrepareCallScopeError, class_of, hooked_attribute};
 
-/// The subset of types that may resolve to a model.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum Type {
-	Env,
-	/// \*.env.ref()
-	RefFn,
-	/// Functions that return another model, regardless of input.
-	ModelFn(ImStr),
-	Model(ImStr),
-	Super,
-	Method(ModelName, ImStr),
-	/// To hardcode some methods, such as dict.items()
-	PythonMethod(TypeId, ImStr),
-	/// Anything callable, carrying only what it returns.
-	Callable(TypeId),
-	/// `odoo.http.request`
-	HttpRequest,
-	Class(ReifiedClass),
-	/// The class itself rather than an instance of it, e.g. `str`
-	ClassObject(ReifiedClass),
-	/// A bag of enumerated properties and their types
-	DictBag(Properties),
-	Tuple(Vec<TypeId>),
-	/// Can never be resolved, useful for non-model bindings.
-	Value,
-}
-
-/// A Python object class reified with its type arguments.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct ReifiedClass(pub ClassId, pub TypeArguments);
-
-impl ReifiedClass {
-	pub fn of(qualified_name: &str) -> Self {
-		Self(ClassId::new(qualified_name), TypeArguments::default())
+fn overridden_series(call: Node<'_>, contents: &str) -> Option<Series> {
+	let callee = call.python_nth_named_child::<0>()?;
+	if callee.kind() != "identifier" || &contents[callee.byte_range()] != "__odoolsp_override" {
+		return None;
 	}
-}
-
-#[derive(Clone)]
-pub enum TypeArguments {
-	Inline([Option<TypeId>; 2]),
-	Boxed(Box<[TypeId]>),
-}
-
-const _: () = assert!(size_of::<Option<TypeId>>() == size_of::<TypeId>());
-const _: () = assert!(size_of::<TypeArguments>() == size_of::<Box<[TypeId]>>());
-
-impl Deref for TypeArguments {
-	type Target = [TypeId];
-	fn deref(&self) -> &[TypeId] {
-		match self {
-			TypeArguments::Inline([None, None]) => &[],
-			TypeArguments::Inline([Some(inner), None]) => std::slice::from_ref(inner),
-			TypeArguments::Inline([None, Some(_)]) => unreachable!(),
-			TypeArguments::Inline(inline @ [Some(_), Some(_)]) => {
-				let inline = inline.as_ptr().cast();
-				// SAFETY: TypeId's valid bit patterns are a strict subset of Option<TypeId>
-				unsafe { std::slice::from_raw_parts(inline, 2) }
-			}
-			TypeArguments::Boxed(boxed) => boxed,
-		}
-	}
-}
-
-impl Default for TypeArguments {
-	fn default() -> Self {
-		Self::Inline([None; 2])
-	}
-}
-
-impl FromIterator<TypeId> for TypeArguments {
-	fn from_iter<I: IntoIterator<Item = TypeId>>(arguments: I) -> Self {
-		let mut arguments = arguments.into_iter();
-		let inline = [arguments.next(), arguments.next()];
-		let Some(third) = arguments.next() else {
-			return Self::Inline(inline);
-		};
-		Self::Boxed(inline.into_iter().flatten().chain([third]).chain(arguments).collect())
-	}
-}
-
-impl From<&[TypeId]> for TypeArguments {
-	fn from(arguments: &[TypeId]) -> Self {
-		arguments.iter().copied().collect()
-	}
-}
-
-impl<const N: usize> From<[TypeId; N]> for TypeArguments {
-	fn from(arguments: [TypeId; N]) -> Self {
-		arguments.into_iter().collect()
-	}
-}
-
-impl PartialEq for TypeArguments {
-	fn eq(&self, other: &Self) -> bool {
-		**self == **other
-	}
-}
-
-impl Eq for TypeArguments {}
-
-impl Hash for TypeArguments {
-	fn hash<H: Hasher>(&self, state: &mut H) {
-		(**self).hash(state);
-	}
-}
-
-impl Debug for TypeArguments {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		(**self).fmt(f)
-	}
-}
-
-impl Debug for Type {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Type::Env => f.write_str("Env"),
-			Type::RefFn => f.write_str("RefFn"),
-			Type::ModelFn(model) => f.debug_tuple("ModelFn").field(model).finish(),
-			Type::Model(model) => f.debug_tuple("Model").field(model).finish(),
-			Type::Super => f.write_str("Super"),
-			Type::Method(model, method) => f.debug_tuple("Method").field(model).field(method).finish(),
-			Type::PythonMethod(receiver, method) => {
-				f.debug_tuple("PythonMethod").field(receiver).field(method).finish()
-			}
-			Type::Callable(returns) => f.debug_tuple("Callable").field(returns).finish(),
-			Type::HttpRequest => f.write_str("HttpRequest"),
-			Type::ClassObject(class) => f.debug_tuple("ClassObject").field(&Type::Class(class.clone())).finish(),
-			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => f.write_str(class.name()),
-			Type::Class(ReifiedClass(class, arguments)) => {
-				f.write_str(class.name())?;
-				f.write_char('[')?;
-				for (index, argument) in arguments.iter().enumerate() {
-					if index > 0 {
-						f.write_str(", ")?;
-					}
-					argument.fmt(f)?;
-				}
-				f.write_char(']')
-			}
-			Type::DictBag(properties) => f.debug_tuple("DictBag").field(properties).finish(),
-			Type::Tuple(items) => f.debug_tuple("Tuple").field(items).finish(),
-			Type::Value => f.write_str("Value"),
-		}
-	}
-}
-
-impl Type {
-	#[inline]
-	fn is_dictlike(&self) -> bool {
-		matches!(self, Type::DictBag(..)) || self.arguments_of(class::DICT).is_some()
-	}
-	#[inline]
-	fn arguments_of(&self, qualified_name: &str) -> Option<&[TypeId]> {
-		match self {
-			Type::Class(ReifiedClass(class, arguments)) if class.is(qualified_name) => Some(arguments),
-			_ => None,
-		}
-	}
-}
-
-impl Type {
-	/// The class a member is read from, and which side it is read from.
-	pub fn accessed_class(&self) -> Option<(&ReifiedClass, Access)> {
-		match self {
-			Type::Class(class) => Some((class, Access::OnInstance)),
-			Type::ClassObject(class) => Some((class, Access::OnClass)),
-			Type::Env
-			| Type::RefFn
-			| Type::ModelFn(_)
-			| Type::Model(_)
-			| Type::Super
-			| Type::Method(..)
-			| Type::PythonMethod(..)
-			| Type::Callable(_)
-			| Type::HttpRequest
-			| Type::DictBag(_)
-			| Type::Tuple(_)
-			| Type::Value => None,
-		}
-	}
-}
-
-pub mod class {
-	pub const STR: &str = "builtins.str";
-	pub const INT: &str = "builtins.int";
-	pub const FLOAT: &str = "builtins.float";
-	pub const BOOL: &str = "builtins.bool";
-	pub const BYTES: &str = "builtins.bytes";
-	pub const LIST: &str = "builtins.list";
-	pub const DICT: &str = "builtins.dict";
-	pub const DATE: &str = "datetime.date";
-	pub const DATETIME: &str = "datetime.datetime";
-	pub const SET: &str = "builtins.set";
-	pub const TUPLE: &str = "builtins.tuple";
-	pub const FROZENSET: &str = "builtins.frozenset";
-	pub const ITERABLE: &str = "typing.Iterable";
-	pub const ID: &str = "odoo.Id";
-
-	/// The classes an annotation may name without importing them.
-	pub fn qualify(name: &str) -> Option<&'static str> {
-		Some(match name {
-			"str" => STR,
-			"int" => INT,
-			"float" => FLOAT,
-			"bool" => BOOL,
-			"bytes" => BYTES,
-			"list" => LIST,
-			"dict" => DICT,
-			"set" => SET,
-			"frozenset" => FROZENSET,
-			_ => return None,
-		})
-	}
-}
-
-fn class_of(qualified_name: &str, element: Option<TypeId>) -> Type {
-	match element {
-		Some(element) => _C!(qualified_name, element),
-		None => _C!(qualified_name),
-	}
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClassId(Spur);
-
-impl ClassId {
-	#[inline]
-	pub fn new(qualified_name: &str) -> Self {
-		Self(_I(qualified_name))
-	}
-	#[inline]
-	pub fn qualified_name(self) -> &'static str {
-		_R(self.0)
-	}
-	#[inline]
-	pub fn name(self) -> &'static str {
-		let qualified_name = self.qualified_name();
-		qualified_name.rsplit('.').next().unwrap_or(qualified_name)
-	}
-	#[inline]
-	pub fn is(self, qualified_name: &str) -> bool {
-		self.qualified_name() == qualified_name
-	}
-}
-
-impl Debug for ClassId {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(self.name())
-	}
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum DictKey {
-	String(ImStr),
-	Type(TypeId),
-}
-
-impl Debug for DictKey {
-	#[inline]
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::String(key) => key.fmt(f),
-			Self::Type(key) => key.fmt(f),
-		}
-	}
-}
-
-#[derive(Clone, Debug)]
-pub enum FunctionParam {
-	Param(ImStr),
-	/// `(positional_separator)`, a single slash `/`
-	PosEnd,
-	/// `(keyword_separator)` or `(list_splat_pattern)`
-	/// a star `*` optionally followed by a catch-all argument
-	EitherEnd(Option<ImStr>),
-	/// `(default_parameter)`
-	Named(ImStr),
-	Kwargs(ImStr),
-}
-
-impl core::fmt::Display for FunctionParam {
-	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			FunctionParam::Param(param) => f.write_str(param),
-			FunctionParam::PosEnd => f.write_char('/'),
-			FunctionParam::EitherEnd(None) => f.write_char('*'),
-			FunctionParam::EitherEnd(Some(param)) => write!(f, "*{param}"),
-			FunctionParam::Named(param) => write!(f, "{param}=..."),
-			FunctionParam::Kwargs(param) => write!(f, "**{param}"),
-		}
-	}
-}
-
-#[derive(Default)]
-pub struct TypeCache {
-	types: boxcar::Vec<Type>,
-	ids: DashMap<Type, TypeId>,
-}
-
-#[derive(Debug)]
-enum PrepareCallScopeError {
-	NeedsArguments,
-}
-
-impl TypeCache {
-	#[inline]
-	pub fn get_or_intern(&self, type_: Type) -> TypeId {
-		if let Some(id) = self.ids.get(&type_) {
-			return *id;
-		}
-		self.intern(type_)
-	}
-	fn intern(&self, type_: Type) -> TypeId {
-		let slot: u32 = self.types.push(type_.clone()).try_into().unwrap();
-		let id = TypeId(NonZero::new(slot + 1).unwrap());
-		self.ids.insert(type_, id);
-		id
-	}
-	#[inline]
-	pub fn resolve<T: Borrow<TypeId>>(&self, id: T) -> &Type {
-		let slot = id.borrow().slot();
-		debug_assert!(slot < self.types.count(), "{slot} was never interned");
-		unsafe { self.types.get_unchecked(slot) }
-	}
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TypeId(NonZero<u32>);
-
-impl TypeId {
-	#[inline]
-	fn slot(self) -> usize {
-		self.0.get() as usize - 1
-	}
-	#[inline]
-	pub fn is_dictlike(&self) -> bool {
-		type_cache().resolve(self).is_dictlike()
-	}
-	#[inline]
-	pub fn is_dict(&self) -> bool {
-		type_cache().resolve(self).arguments_of(class::DICT).is_some()
-	}
-	#[inline]
-	pub fn is_dictbag(&self) -> bool {
-		matches!(type_cache().resolve(self), Type::DictBag(..))
-	}
-}
-
-impl Debug for TypeId {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		_TR!(*self).fmt(f)
-	}
-}
-
-#[derive(Default, Clone, PartialEq, Eq, Hash)]
-pub struct Properties(Vec<(DictKey, TypeId)>);
-
-impl Debug for Properties {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		self.0.fmt(f)
-	}
-}
-
-impl Properties {
-	pub fn set(&mut self, key: DictKey, val: TypeId) {
-		if let Some(pos) = self.0.iter().position(|(prop, _)| *prop == key) {
-			self.0[pos].1 = val;
-		} else {
-			self.0.push((key, val));
-		}
-	}
-	#[inline]
-	pub fn set_key(&mut self, key: ImStr, val: TypeId) {
-		self.set(DictKey::String(key), val)
-	}
-	pub fn merge(&mut self, other: &Self) {
-		for (key, val) in &other.0 {
-			self.set(key.clone(), *val);
-		}
-	}
-	#[inline]
-	pub fn is_empty(&self) -> bool {
-		self.0.is_empty()
-	}
-	#[inline]
-	pub fn splay(&self) -> &[(DictKey, TypeId)] {
-		&self.0
-	}
-	#[inline]
-	pub fn splay_mut(&mut self) -> &mut [(DictKey, TypeId)] {
-		&mut self.0
-	}
+	let arguments = call.python_nth_named_child::<1>()?;
+	let mut cursor = arguments.walk();
+	let mut spelled = arguments
+		.named_children(&mut cursor)
+		.filter(|argument| argument.kind() == "integer")
+		.map(|argument| contents[argument.byte_range()].parse().ok());
+	Some(Series(spelled.next()??, spelled.next()??))
 }
 
 pub fn normalize<'r, 'n>(node: &'r mut Node<'n>) -> &'r mut Node<'n> {
@@ -499,7 +117,7 @@ query! {
 // value.append(...) OR value['foobar'].append(...)
 (call
   (attribute
-    (subscript (identifier) @APPEND_MAP (string (string_content) @APPEND_MAP_KEY))
+    (subscript value: (identifier) @APPEND_MAP subscript: (_) @APPEND_MAP_KEY)
     (identifier) @_append)
   (argument_list . (_) @APPEND_VALUE)
   (#eq? @_append "append"))
@@ -558,7 +176,7 @@ impl Index {
 		if node_at_cursor.kind() == "identifier" && body.child_by_field_name("name") == Some(node_at_cursor) {
 			return Some((
 				_T!(Type::Method(
-					_I(self_type?).into(),
+					_T!(Type::Model(self_type?.into())),
 					contents[node_at_cursor.byte_range()].into()
 				)),
 				scope,
@@ -575,7 +193,8 @@ impl Index {
 		range: ByteRange,
 		contents: &str,
 	) -> Option<(TypeId, Scope)> {
-		let scope = scope.unwrap_or_default();
+		let mut scope = scope.unwrap_or_default();
+		scope.read_names_of(contents);
 		let (orig_scope, scope) = Self::walk_scope(node, Some(scope), |scope, node| {
 			self.build_scope(scope, node, range.end.0, contents)
 		});
@@ -592,6 +211,7 @@ impl Index {
 	/// [ControlFlow::Break]. Otherwise, [ControlFlow::Continue] has a continuation value
 	/// that must be passed up the chain, since it indicates whether [Scope::enter] was called.
 	pub fn build_scope(&self, scope: &mut Scope, node: Node, offset: usize, contents: &str) -> ScopeControlFlow {
+		scope.read_names_of(contents);
 		if node.start_byte() > offset {
 			return ControlFlow::Break(Some(core::mem::take(scope)));
 		}
@@ -716,20 +336,17 @@ impl Index {
 						else {
 							return ControlFlow::Continue(false);
 						};
-						let key = &contents[key.byte_range()];
+						let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+						let key = self.type_of(key, scope, contents);
 
-						scope.update(&contents[map.byte_range()], |type_| {
-							let Type::DictBag(properties) = type_ else {
-								return false;
-							};
-							let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
-								DictKey::String(prop) => prop.as_str() == key && _T!(_C!(class::LIST)) == *id,
-								DictKey::Type(_) => false,
-							}) else {
-								return false;
-							};
-							*slot = _T!(_C!(class::LIST, tid));
-							true
+						scope.update(&contents[map.byte_range()], |type_| match type_ {
+							Type::DictBag(properties) => {
+								spelled_key.is_some_and(|spelled| appended_into_bag(properties, spelled, tid))
+							}
+							Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) => {
+								appended_into_dict(arguments, key, tid)
+							}
+							_ => false,
 						});
 					}
 				} else if let Some(map) = call.nodes_for_capture_index(PythonBuiltinCall::UpdateMap as _).next() {
@@ -769,6 +386,13 @@ impl Index {
 				}
 			}
 			"with_statement" => {
+				if let Some(call) = dig!(node, with_clause.with_item.call)
+					&& let Some(series) = overridden_series(call, contents)
+				{
+					scope.enter(false);
+					scope.series = Some(series);
+					return ControlFlow::Continue(true);
+				}
 				// with Form(self.env['..']) as alias:
 				// TODO: Support more structures as needed
 				// (with_statement
@@ -899,8 +523,8 @@ impl Index {
 				if key == "request" {
 					return Some(_T!(Type::HttpRequest));
 				}
-				// TODO: read an imported class through the file's own bindings, not just the ambient ones
-				self.ambient_class(key)
+				let declared = declared_type(self.stubs.get()?, scope.names()?, key)?;
+				Some(_T!(declared))
 			}
 			"assignment" => {
 				let rhs = node.python_nth_named_child::<1>()?;
@@ -926,6 +550,20 @@ impl Index {
 				};
 				operated().or(Some(left))
 			}
+			"unary_operator" => {
+				let operand = node.child_by_field_name("argument")?;
+				let operand = self.type_of(operand, scope, contents)?;
+				let operated = || {
+					let Type::Class(class) = _TR!(operand) else {
+						return None;
+					};
+					let dunder = unary_dunder_of(node.child_by_field_name("operator")?.kind())?;
+					let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[])?;
+					Some(_T!(returns))
+				};
+				operated().or(Some(operand))
+			}
+			"not_operator" => Some(_T!(_C!(class::BOOL))),
 			"conditional_expression" => {
 				// a if b else c
 				let ty = node
@@ -989,6 +627,18 @@ impl Index {
 					.find_map(|child| self.type_of(child, scope, contents));
 				Some(_T!(class_of(class::LIST, element)))
 			}
+			"set" => {
+				let element = node
+					.named_children(&mut node.walk())
+					.find_map(|child| self.type_of(child, scope, contents));
+				Some(_T!(class_of(class::SET, element)))
+			}
+			"set_comprehension" => {
+				let body = node.python_nth_named_child::<0>()?;
+				let comprehension_scope = self.comprehension_scope(node, scope, contents)?;
+				let element = self.type_of(body, &comprehension_scope, contents);
+				Some(_T!(class_of(class::SET, element)))
+			}
 			"expression_list" | "tuple" => {
 				let mut cursor = node.walk();
 				let value_id = _T!(Type::Value);
@@ -1006,7 +656,7 @@ impl Index {
 				let body_ty = self.type_of(body, &comprehension_scope, contents);
 				Some(_T!(class_of(class::ITERABLE, body_ty)))
 			}
-			"string" => Some(_T!(_C!(class::STR))),
+			"string" => Some(_T!(_C!(spelled_string_class(&contents[node.byte_range()])))),
 			"integer" => Some(_T!(_C!(class::INT))),
 			"float" => Some(_T!(_C!(class::FLOAT))),
 			"true" | "false" | "comparison_operator" => Some(_T!(_C!(class::BOOL))),
@@ -1055,402 +705,6 @@ impl Index {
 			_ => producer(type_),
 		}
 	}
-	fn argument_types(&self, call: Node<'_>, scope: &Scope, contents: &str) -> Vec<Option<TypeId>> {
-		let Some(arguments) = call.python_nth_named_child::<1>() else {
-			return vec![];
-		};
-		let arguments = arguments
-			.named_children(&mut arguments.walk())
-			.filter(|argument| !argument.is_extra())
-			.collect::<Vec<_>>();
-		let mut types = arguments
-			.iter()
-			.map(|argument| self.type_of(*argument, scope, contents))
-			.collect::<Vec<_>>();
-		let element = types.iter().flatten().find_map(|type_| self.type_of_iterable(*type_));
-		for (argument, type_) in arguments.iter().zip(&mut types) {
-			match type_.map(|type_| _TR!(type_)) {
-				Some(Type::Method(model, method)) => {
-					let returns = self.eval_method_rtype(_I(method).into(), (*model).into(), None);
-					*type_ = Some(_T!(Type::Callable(returns.unwrap_or_else(|| _T!(Type::Value)))));
-				}
-				None => *type_ = self.type_of_callable(*argument, element, scope, contents),
-				Some(_) => {}
-			}
-		}
-		types
-	}
-	fn type_of_callable(
-		&self,
-		argument: Node<'_>,
-		element: Option<TypeId>,
-		scope: &Scope,
-		contents: &str,
-	) -> Option<TypeId> {
-		let argument = match argument.kind() {
-			"keyword_argument" => argument.child_by_field_name("value")?,
-			_ => argument,
-		};
-		if argument.kind() == "lambda" {
-			let mut scope = Scope::new(Some(scope.clone()));
-			if let Some(parameter) = dig!(argument, :parameters.identifier) {
-				scope.insert(contents[parameter.byte_range()].to_string(), element?);
-			}
-			let body = argument.child_by_field_name("body")?;
-			let returns = self.type_of(body, &scope, contents)?;
-			return Some(_T!(Type::Callable(returns)));
-		}
-		if argument.kind() != "identifier" {
-			return None;
-		}
-		let stubs = self.stubs.get()?;
-		let names = SourceNames::of(contents);
-		let qualified_name = names.qualified_declaration(&contents[argument.byte_range()])?;
-		let returns = stub_types::eval_declared_rtype(stubs, &qualified_name, &[element])?;
-		Some(_T!(Type::Callable(_T!(returns))))
-	}
-	fn eval_declared_call(&self, call: Node<'_>, name: &str, scope: &Scope, contents: &str) -> Option<TypeId> {
-		let stubs = self.stubs.get()?;
-		let names = SourceNames::of(contents);
-		let qualified_name = names.qualified_declaration(name)?;
-		let arguments = self.argument_types(call, scope, contents);
-		Some(_T!(stub_types::eval_declared_rtype(
-			stubs,
-			&qualified_name,
-			&arguments
-		)?))
-	}
-	fn type_of_call_node(&self, call: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
-		let func = call.python_nth_named_child::<0>()?;
-		if func.kind() == "identifier" {
-			match &contents[func.byte_range()] {
-				"dict" => {
-					if let Some(pairs) = dig!(call, [1].[0])
-						&& let Some(pairs) = self.type_of(pairs, scope, contents)
-						&& let Some(pair) = self.type_of_iterable(pairs)
-					{
-						if let Type::Tuple(pair) = _TR!(pair)
-							&& let [key, value] = &pair[..]
-						{
-							return Some(_T!(_C!(class::DICT, *key, *value)));
-						}
-						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
-					}
-					return self.eval_declared_call(call, "dict", scope, contents);
-				}
-				"defaultdict" => {
-					let arg = dig!(call, [1].[0])?;
-					if let Some(Type::ClassObject(class)) =
-						self.type_of(arg, scope, contents).map(|arg| _TR!(arg).clone())
-					{
-						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Class(class)))));
-					}
-					if arg.kind() != "lambda" {
-						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
-					}
-					// (lambda body: (_))
-					let body = arg.child_by_field_name("body")?;
-					let body_ty = self.type_of(body, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-					return Some(_T!(_C!(class::DICT, _T!(Type::Value), body_ty)));
-				}
-				"next" => {
-					let arg = dig!(call, generator_expression[1]).or_else(|| dig!(call, [1].[0]))?;
-					let arg = self.type_of(arg, scope, contents)?;
-					let iter = self.type_of_iterable(arg)?;
-					return Some(iter);
-				}
-				"super" => {}
-				name => return self.eval_declared_call(call, name, scope, contents),
-			};
-		}
-
-		let func = self.type_of(func, scope, contents)?;
-		match _TR!(func) {
-			Type::Callable(returns) => Some(*returns),
-			Type::RefFn => {
-				let xml_id = dig!(call, [1].[0].string_content[1])?;
-				let record = self.records.get(&_G(&contents[xml_id.byte_range()])?)?;
-				let model = match record.model {
-					Some(model) => _R(model).into(),
-					None => "_unknown".into(),
-				};
-				Some(_T!(Type::Model(model)))
-			}
-			Type::ModelFn(model) => Some(_T!(Type::Model(model.clone()))),
-			Type::Model(model) => Some(_T!(Type::Model(model.clone()))),
-			Type::Super => scope.get(scope.super_.as_deref()?),
-			Type::Method(model, mapped) if mapped.as_str() == "mapped" => {
-				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
-				let mapped = dig!(call, [1].[0])?;
-				match mapped.kind() {
-					"string" => {
-						let mut model: Spur = (*model).into();
-						let mut mapped = &contents[mapped.byte_range().shrink(1)];
-						self.models.resolve_mapped(&mut model, &mut mapped, None).ok()?;
-						let type_ = self.type_of_attribute(&Type::Model(_R(model).into()), mapped, scope)?;
-						let type_ = Index::wrap_in_container(type_, |it| _C!(class::LIST, _T!(it)));
-						Some(_T!(type_))
-					}
-					"lambda" => {
-						// (lambda (lambda_parameters)? body: (_))
-						let mut scope = Scope::new(Some(scope.clone()));
-						if let Some(first_arg) = dig!(mapped, :parameters.identifier) {
-							let first_arg = &contents[first_arg.byte_range()];
-							scope.insert(first_arg.to_string(), _T!(Type::Model(_R(model).into())));
-						}
-						let body = mapped.child_by_field_name(b"body")?;
-						let type_ = self.type_of(body, &scope, contents).unwrap_or_else(|| _T!(Type::Value));
-						let type_ = Index::wrap_in_container(_TR!(type_).clone(), |it| _C!(class::LIST, _T!(it)));
-						Some(_T!(type_))
-					}
-					_ => None,
-				}
-			}
-			Type::Method(model, grouped) if grouped.as_str() == "grouped" => {
-				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
-				let grouped = dig!(call, [1].[0])?;
-				match grouped.kind() {
-					"string" => {
-						let mut model: Spur = (*model).into();
-						let mut grouped = &contents[grouped.byte_range().shrink(1)];
-						self.models.resolve_mapped(&mut model, &mut grouped, None).ok()?;
-						let model = Type::Model(_R(model).into());
-						let groupby = self.type_of_attribute(&model, grouped, scope)?;
-						Some(_T!(_C!(class::DICT, _T!(groupby), _T!(model))))
-					}
-					"lambda" => {
-						let mut scope = Scope::new(Some(scope.clone()));
-						if let Some(first_arg) = dig!(grouped, :parameters.identifier) {
-							let first_arg = &contents[first_arg.byte_range()];
-							scope.insert(first_arg.to_string(), _T!(Type::Model(_R(model).into())));
-						}
-						let body = grouped.child_by_field_name(b"body")?;
-						let groupby = self.type_of(body, &scope, contents).unwrap_or_else(|| _T!(Type::Value));
-						let model = Type::Model(_R(model).into());
-						Some(_T!(_C!(class::DICT, groupby, _T!(model))))
-					}
-					_ => None,
-				}
-			}
-			Type::Method(model, read_group) if read_group.as_str() == "_read_group" => {
-				let mut groupby = vec![];
-				let mut aggs = vec![];
-				let args = call.python_nth_named_child::<1>()?;
-
-				#[derive(PartialEq, Eq)]
-				enum Aggregation<'a> {
-					Recordset,
-					Raw(&'a str),
-				}
-
-				fn gather_attributes<'out>(
-					contents: &'out str,
-					arg: Node,
-					out: &mut Vec<(&'out str, Option<Aggregation<'out>>)>,
-				) {
-					let mut cursor = arg.walk();
-					for field in arg.named_children(&mut cursor) {
-						if let Some(field) = dig!(field, string_content[1]) {
-							let mut field = &contents[field.byte_range()];
-							let mut agg = None;
-							if let Some((inner, raw_agg)) = field.split_once(':') {
-								field = inner;
-								match raw_agg {
-									"recordset" => agg = Some(Aggregation::Recordset),
-									_ => agg = Some(Aggregation::Raw(raw_agg)),
-								}
-							}
-							out.push((field, agg));
-						}
-					}
-				}
-
-				for (idx, arg) in args.named_children(&mut args.walk()).enumerate().take(3) {
-					if let Some((arg, value)) = arg.as_keyword_argument() {
-						let out = match &contents[arg.byte_range()] {
-							"groupby" => &mut groupby,
-							"aggregates" => &mut aggs,
-							_ => continue,
-						};
-						if value.kind() != "list" {
-							continue;
-						}
-						gather_attributes(contents, value, out);
-						continue;
-					}
-
-					if arg.kind() != "list" || idx > 2 || idx == 0 {
-						continue;
-					}
-
-					let out = if idx == 1 { &mut groupby } else { &mut aggs };
-					gather_attributes(contents, arg, out);
-				}
-
-				groupby.extend(aggs);
-				groupby.dedup();
-				let model = Type::Model(_R(*model).into());
-				let model_tid = _T!(model.clone());
-				let value_id = _T!(Type::Value);
-				// FIXME: This is not quite correct as only recordset and numeric aggregations make sense.
-				let aggs = groupby.into_iter().map(|(attr, agg)| {
-					if attr == "id"
-						&& let Some(Aggregation::Recordset) = agg
-					{
-						return model_tid;
-					}
-					match self.type_of_attribute(&model, attr, scope) {
-						Some(type_) => _T!(type_),
-						None => value_id,
-					}
-				});
-				let tuple = _T!(Type::Tuple(aggs.collect()));
-				Some(_T!(_C!(class::LIST, tuple)))
-			}
-			Type::Method(model, read) if read.as_str() == "read" => {
-				let model = Type::Model(_R(model).into());
-				let fields = dig!(call, [1].list)?;
-				let mut dict = Properties::default();
-				for field in fields.named_children(&mut fields.walk()) {
-					let Some(field) = dig!(field, string_content[1]) else {
-						continue;
-					};
-					let key = &contents[field.byte_range()];
-					if let Some(field_ty) = self.type_of_attribute(&model, key, scope) {
-						dict.set_key(key.into(), _T!(field_ty));
-					}
-				}
-				Some(_T!(_C!(class::LIST, _T!(Type::DictBag(dict)))))
-			}
-			Type::Method(model, method) => {
-				let method = _G(method)?;
-				let args = self.prepare_call_scope(*model, method.into(), call, scope, contents);
-				match args {
-					Ok(args) => Some(self.eval_method_rtype(method.into(), **model, args)?),
-					Err(PrepareCallScopeError::NeedsArguments) => {
-						self.eval_method_rtype(method.into(), **model, None);
-						let args = self
-							.prepare_call_scope(*model, method.into(), call, scope, contents)
-							.inspect_err(|_| {
-								error!(
-									"bug: eval_method_rtype could not prepare args after first eval for {}::{}",
-									_R(**model),
-									_R(method)
-								)
-							})
-							.unwrap_or_default();
-						Some(self.eval_method_rtype(method.into(), **model, args)?)
-					}
-				}
-			}
-			Type::PythonMethod(dict, method) if dict.is_dict() && matches!(method.as_str(), "items" | "get") => {
-				let Some([lhs, rhs]) = _TR!(dict).arguments_of(class::DICT) else {
-					unreachable!()
-				};
-				match method.as_str() {
-					"items" => {
-						let tuple = _T!(Type::Tuple(vec![*lhs, *rhs]));
-						Some(_T!(_C!(class::ITERABLE, tuple)))
-					}
-					"get" => Some(*rhs),
-					_ => None,
-				}
-			}
-			Type::PythonMethod(dictbag, method) if dictbag.is_dictbag() => {
-				let Type::DictBag(items) = _TR!(dictbag) else {
-					unreachable!()
-				};
-				match method.as_str() {
-					"get" => {
-						let args = call.python_nth_named_child::<1>()?;
-						let arg_as_string = dig!(args, string.string_content[1]);
-						let argtype = args
-							.python_nth_named_child::<0>()
-							.and_then(|node| self.type_of(node, scope, contents))
-							.unwrap_or_else(|| _T!(Type::Value));
-						items.splay().iter().find_map(|(key, val)| match key {
-							DictKey::String(key) => match arg_as_string {
-								None => None,
-								Some(arg) => (key.as_str() == &contents[arg.byte_range()]).then_some(*val),
-							},
-							DictKey::Type(key) => (*key == argtype).then_some(*val),
-						})
-					}
-					_ => None,
-				}
-			}
-			Type::PythonMethod(receiver, method) => {
-				let (class, access) = _TR!(receiver).accessed_class()?;
-				match access {
-					Access::OnInstance => {
-						let arguments = self.argument_types(call, scope, contents);
-						let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
-						Some(_T!(returns))
-					}
-					// TODO: evaluate an unbound call by matching its first argument against the receiver
-					Access::OnClass => None,
-				}
-			}
-			Type::ClassObject(class) => {
-				let arguments = self.argument_types(call, scope, contents);
-				let returns = stub_types::eval_declared_rtype(self.stubs.get()?, class.0.qualified_name(), &arguments)?;
-				Some(_T!(returns))
-			}
-			Type::Env | Type::HttpRequest | Type::Value | Type::Class(..) | Type::DictBag(..) | Type::Tuple(..) => None,
-		}
-	}
-
-	#[instrument(level = "trace", skip_all, fields(model, method), ret)]
-	fn prepare_call_scope(
-		&self,
-		model: ModelName,
-		method: Symbol<Method>,
-		call: Node,
-		scope: &Scope,
-		contents: &str,
-	) -> Result<Option<(Vec<ImStr>, Scope)>, PrepareCallScopeError> {
-		// (call
-		//   (arguments_list
-		//     (_)
-		//     (keyword_argument (identifier) (_))))
-		let arguments_list = some!(dig!(call, argument_list[1]));
-
-		let model = some!(self.models.populate_properties(model, &[]));
-		let method = some!(some!(model.methods.as_ref()).get(&method));
-		let arguments = method.arguments.clone().ok_or(PrepareCallScopeError::NeedsArguments)?;
-		if arguments.is_empty() {
-			return Ok(None);
-		}
-
-		drop(model);
-		let mut argtypes = Scope::new(None);
-		let mut args = vec![];
-		for (idx, arg) in arguments_list.named_children(&mut arguments_list.walk()).enumerate() {
-			if let Some((arg, value)) = arg.as_keyword_argument() {
-				let key = &contents[arg.byte_range()];
-				if !arguments.iter().any(|arg| match arg {
-					FunctionParam::Named(arg) => arg.as_str() == key,
-					_ => false,
-				}) {
-					continue;
-				}
-				let Some(tid) = self.type_of(value, scope, contents) else {
-					continue;
-				};
-				args.push(key.into());
-				argtypes.insert(key.to_string(), tid);
-			} else if let Some(FunctionParam::Param(argname)) = arguments.get(idx)
-				&& let Some(tid) = self.type_of(arg, scope, contents)
-			{
-				args.push(argname.clone());
-				argtypes.insert(argname.to_string(), tid);
-			} else {
-				continue;
-			}
-		}
-
-		Ok(Some((args, argtypes)))
-	}
 	#[instrument(level = "debug", skip_all, ret)]
 	fn type_of_attribute_node(&self, attribute: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let lhs = attribute.python_nth_named_child::<0>()?;
@@ -1459,17 +713,12 @@ impl Index {
 		let rhs = attribute.python_nth_named_child::<1>()?;
 		let attrname = &contents[rhs.byte_range()];
 		match &contents[rhs.byte_range()] {
-			"env" if matches!(lhs, Type::Model(..) | Type::HttpRequest) => Some(Type::Env),
 			"__class__" if matches!(lhs, Type::Model(..)) => Some(lhs.clone()),
-			"website" if matches!(lhs, Type::HttpRequest) => Some(Type::Model("website".into())),
-			"ref" if matches!(lhs, Type::Env) => Some(Type::RefFn),
-			"user" if matches!(lhs, Type::Env) => Some(Type::Model("res.users".into())),
-			"company" | "companies" if matches!(lhs, Type::Env) => Some(Type::Model("res.company".into())),
 			"mapped" | "grouped" | "_read_group" | "read" => {
 				let model = self.try_resolve_model(lhs, scope)?;
-				Some(Type::Method(model, attrname.into()))
+				Some(Type::Method(_T!(Type::Model(_R(model).into())), attrname.into()))
 			}
-			dict_method @ ("items" | "get") if lhs.is_dictlike() => Some(Type::PythonMethod(lhsid, dict_method.into())),
+			dict_method @ ("items" | "get") if lhs.is_dictlike() => Some(Type::Method(lhsid, dict_method.into())),
 			func if FORM_METHODS.contains(func) => self
 				.try_resolve_model(lhs, scope)
 				.map(|model| Type::ModelFn(_R(model).into())),
@@ -1478,13 +727,11 @@ impl Index {
 		}
 		.map(|it| _T!(it))
 	}
-	fn ambient_class(&self, name: &str) -> Option<TypeId> {
-		let stubs = self.stubs.get()?;
-		(stubs.declares_class("builtins", name))
-			.then(|| _T!(Type::ClassObject(ReifiedClass::of(&format!("builtins.{name}")))))
-	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
+		if let Some(hooked) = hooked_attribute(type_, attr) {
+			return Some(hooked);
+		}
 		let Some(model) = self.try_resolve_model(type_, scope) else {
 			let (class, access) = type_.accessed_class()?;
 			return stub_types::attribute_of(self.stubs.get()?, class, attr, access);
@@ -1509,31 +756,18 @@ impl Index {
 						_ => None,
 					}
 				}
-				PropertyInfo::Method => Some(Type::Method(model, attr.into())),
+				PropertyInfo::Method => Some(Type::Method(_T!(Type::Model(_R(model).into())), attr.into())),
 			}
 		} else {
-			if matches!(type_, Type::Model(..) | Type::HttpRequest) && attr == "env" {
-				return Some(Type::Env);
-			}
-
-			if matches!(type_, Type::Model(..)) {
-				return match attr {
-					"id" => Some(_C!(class::ID)),
-					"ids" => Some(_C!(class::LIST, _T!(_C!(class::ID)))),
-					"display_name" => Some(_C!(class::STR)),
-					"create_date" | "write_date" => Some(_C!(class::DATETIME)),
-					"create_uid" | "write_uid" => Some(Type::Model("res.users".into())),
-					"_fields" => Some(_C!(class::DICT, _T!(_C!(class::STR)), _T!["ir.model.fields"])),
-					_ => None,
-				};
-			}
-
-			None
+			recordset_member(model, attr, scope.series)
 		}
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
 			let model = self.try_resolve_model(type_, scope)?;
+			if hooked_attribute(type_, attr).is_some() || member_at(attr, scope.series).is_some() {
+				return Some(());
+			}
 			let entry = self.models.populate_properties(model, &[])?;
 			let attr = _G(attr)?;
 			entry.prop_kind(attr).map(|_| ())
@@ -1543,9 +777,8 @@ impl Index {
 	/// Call this method if it's unclear whether `type_` is a [`Type::Model`] and you just want the model's name.
 	pub fn try_resolve_model(&self, type_: &Type, scope: &Scope) -> Option<ModelName> {
 		match type_ {
-			Type::Model(model) => Some(_G(model)?.into()),
 			Type::Super => self.try_resolve_model(scope.resolve(scope.super_.as_deref()?)?, scope),
-			_ => None,
+			type_ => type_.model(),
 		}
 	}
 	#[inline]
@@ -1596,14 +829,13 @@ impl Index {
 				} sep { ", " }
 				"]"
 			}),
-			Type::Method(..) => unreachable!("Bug: this function should not handle methods"),
 			Type::Callable(returns) => Some(fomat! {
 				"Callable[..., " (self.type_display_indent(*returns, indent).as_deref().unwrap_or("Unknown")) "]"
 			}),
-			Type::PythonMethod(receiver, method) => Some(fomat! {
+			Type::Method(receiver, method) => Some(fomat! {
 				(self.type_display_indent(*receiver, indent).as_deref().unwrap_or("Unknown")) "." (method)
 			}),
-			Type::RefFn | Type::ModelFn(_) | Type::Super | Type::HttpRequest | Type::Value => {
+			Type::ModelFn(_) | Type::Super | Type::HttpRequest | Type::Value => {
 				if cfg!(debug_assertions) {
 					Some(format!("{type_:?}"))
 				} else {
@@ -1663,8 +895,8 @@ impl Index {
 		}
 
 		_ = self.models.populate_properties(model.into(), &[]);
-		let mut model_entry = self.models.get_mut(&model)?;
-		let method_obj = model_entry.methods.as_mut()?.get_mut(&method)?;
+		let model_entry = self.models.get(&model)?;
+		let method_obj = model_entry.methods.as_ref()?.get(&method)?;
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
 		let cache_key = argnames
@@ -1681,84 +913,19 @@ impl Index {
 		drop(model_entry);
 		let location = location?;
 
-		let ast;
-		let contents;
-		let end_offset: ByteOffset;
-		let path = location.path.to_path();
-		if let Some(cached) = self.ast_cache.get(&path) {
-			end_offset = rope_conv(location.range.end, cached.rope.slice(..));
-			ast = cached.tree.clone();
-			contents = String::from(cached.rope.clone());
-		} else {
-			contents = test_utils::fs::read_to_string(location.path.to_path()).unwrap();
-			let rope = Rope::from_str(&contents);
-			end_offset = rope_conv(location.range.end, rope.slice(..));
-			let mut parser = Parser::new();
-			parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
-			ast = parser.parse(contents.as_bytes(), None)?;
-			self.ast_cache.insert(
-				path,
-				Arc::new(crate::index::AstCacheItem {
-					tree: ast.clone(),
-					rope,
-				}),
-			);
-		}
+		let parsed = self.parsed_source(location.path.to_path())?;
+		let end_offset: ByteOffset = rope_conv(location.range.end, parsed.rope.slice(..));
+		let contents = String::from(parsed.rope.clone());
 
-		// TODO: Improve this heuristic
-		fn is_toplevel_return(mut node: Node) -> bool {
-			while node.kind() != "function_definition" {
-				tracing::trace!("{}", node.kind());
-				match node.parent() {
-					Some(parent) => node = parent,
-					None => return false,
-				}
-			}
-
-			fn is_block_of_class(node: Node) -> bool {
-				node.kind() == "block" && node.parent().is_some_and(|parent| parent.kind() == "class_definition")
-			}
-
-			if let Some(decoration) = node.parent()
-				&& decoration.kind() == "decorated_definition"
-			{
-				return decoration.parent().is_some_and(is_block_of_class);
-			}
-
-			node.parent().is_some_and(is_block_of_class)
-		}
-
-		let (receiver, fn_scope) = match determine_scope(ast.root_node(), &contents, end_offset.0)? {
+		let (receiver, fn_scope) = match determine_scope(parsed.tree.root_node(), &contents, end_offset.0)? {
 			ScopeAnchor::Method { receiver, body, .. } => (receiver, body),
 			ScopeAnchor::Standalone(_) => return None,
 		};
 		let self_model = Type::Model(_R(model).into());
 		scope.super_ = Some(receiver.into());
 		scope.insert(receiver.to_string(), _T!(self_model.clone()));
-		let offset = fn_scope.end_byte();
-		let type_ = declared_rtype(fn_scope, &contents, &self_model).or_else(|| {
-			Self::walk_scope(fn_scope, Some(scope), |scope, node| {
-				let entered = self.build_scope(scope, node, offset, &contents).map_break(|_| None)?;
-				// TODO: When implementing freestanding functions, make the toplevel check optional
-				if node.kind() == "return_statement" && is_toplevel_return(node) {
-					let Some(child) = node.python_nth_named_child::<0>() else {
-						return ControlFlow::Continue(entered);
-					};
-					let Some(type_) = self.type_of(child, scope, &contents) else {
-						return ControlFlow::Continue(entered);
-					};
-
-					let type_ = _TR!(type_);
-					return match self.try_resolve_model(type_, scope) {
-						Some(resolved) => ControlFlow::Break(Some(Type::Model(ImStr::from(_R(resolved))))),
-						None => ControlFlow::Break(Some(type_.clone())),
-					};
-				}
-
-				ControlFlow::Continue(entered)
-			})
-			.1
-		});
+		let type_ = declared_rtype(fn_scope, &contents, &self_model)
+			.or_else(|| self.eval_body_rtype(fn_scope, scope, &contents));
 
 		let mut model = self.models.get_mut(&model)?;
 		let method = Arc::make_mut(model.methods.as_mut()?.get_mut(&method)?);
@@ -1774,6 +941,42 @@ impl Index {
 		} else {
 			None
 		}
+	}
+	pub(super) fn parsed_source(&self, path: PathBuf) -> Option<Arc<crate::index::AstCacheItem>> {
+		if let Some(cached) = self.ast_cache.get(&path) {
+			return Some(cached);
+		}
+		let contents = test_utils::fs::read_to_string(&path).ok()?;
+		let rope = Rope::from_str(&contents);
+		let mut parser = Parser::new();
+		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+		let parsed = Arc::new(crate::index::AstCacheItem {
+			tree: parser.parse(contents.as_bytes(), None)?,
+			rope,
+		});
+		self.ast_cache.insert(path, parsed.clone());
+		Some(parsed)
+	}
+	pub(super) fn eval_body_rtype(&self, function: Node, scope: Scope, contents: &str) -> Option<Type> {
+		let offset = function.end_byte();
+		Self::walk_scope(function, Some(scope), |scope, node| {
+			let entered = self.build_scope(scope, node, offset, contents).map_break(|_| None)?;
+			if node.kind() != "return_statement" || !returns_from(node, function) {
+				return ControlFlow::Continue(entered);
+			}
+			let Some(child) = node.python_nth_named_child::<0>() else {
+				return ControlFlow::Continue(entered);
+			};
+			let Some(type_) = self.type_of(child, scope, contents) else {
+				return ControlFlow::Continue(entered);
+			};
+			let type_ = _TR!(type_);
+			match self.try_resolve_model(type_, scope) {
+				Some(resolved) => ControlFlow::Break(Some(Type::Model(ImStr::from(_R(resolved))))),
+				None => ControlFlow::Break(Some(type_.clone())),
+			}
+		})
+		.1
 	}
 	/// `pattern` is `(identifier | pattern_list | tuple_pattern)`, the `a, b` in `for a, b in ...`.
 	fn destructure_into_patternlist_like(&self, pattern: Node, tid: TypeId, scope: &mut Scope, contents: &str) {
@@ -1804,6 +1007,44 @@ impl Index {
 		let block = fn_scope.child_by_field_name("body")?;
 		dig!(block, expression_statement.string.string_content[1]).map(|node| &contents[node.byte_range()])
 	}
+}
+
+fn appended_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> bool {
+	let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
+		DictKey::String(prop) => prop.as_str() == key && _T!(_C!(class::LIST)) == *id,
+		DictKey::Type(_) => false,
+	}) else {
+		return false;
+	};
+	*slot = _T!(_C!(class::LIST, value));
+	true
+}
+
+fn appended_into_dict(arguments: &mut TypeArguments, key: Option<TypeId>, value: TypeId) -> bool {
+	let &[keys, values] = &arguments[..] else {
+		return false;
+	};
+	let keys = match _TR!(keys) {
+		Type::Value => key.unwrap_or(keys),
+		_ => keys,
+	};
+	let appended = Index::wrap_in_container(_TR!(value).clone(), |it| _C!(class::LIST, _T!(it)));
+	let values = match _TR!(values) {
+		Type::Class(ReifiedClass(class, listed)) if class.is(class::LIST) && listed.is_empty() => _T!(appended),
+		_ => values,
+	};
+	*arguments = [keys, values].into();
+	true
+}
+
+fn returns_from(mut node: Node, function: Node) -> bool {
+	while node.kind() != "function_definition" {
+		let Some(parent) = node.parent() else {
+			return false;
+		};
+		node = parent;
+	}
+	node.id() == function.id()
 }
 
 /// Returns `(self_type, fn_scope, self_param)`.
@@ -1900,6 +1141,23 @@ fn dunder_of(operator: &str) -> Option<&'static str> {
 	})
 }
 
+fn spelled_string_class(spelled: &str) -> &'static str {
+	let prefix = spelled.split(['\'', '"']).next().unwrap_or_default();
+	match prefix.contains(['b', 'B']) {
+		true => class::BYTES,
+		false => class::STR,
+	}
+}
+
+fn unary_dunder_of(operator: &str) -> Option<&'static str> {
+	Some(match operator {
+		"-" => "__neg__",
+		"+" => "__pos__",
+		"~" => "__invert__",
+		_ => return None,
+	})
+}
+
 fn is_method_of_class(node: Node) -> bool {
 	let owner = match node.parent() {
 		Some(parent) if parent.kind() == "decorated_definition" => parent.parent(),
@@ -1933,6 +1191,10 @@ thread_local! {
 	static EVALUATING: std::cell::RefCell<std::collections::HashSet<(Spur, Symbol<Method>)>> = Default::default();
 }
 
+thread_local! {
+	static EVALUATING_FUNCTIONS: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
+}
+
 fn deepest_node_at<'node>(node: Node<'node>, offset: usize) -> Node<'node> {
 	let mut deepest = node;
 	'descend: loop {
@@ -1946,7 +1208,11 @@ fn deepest_node_at<'node>(node: Node<'node>, offset: usize) -> Node<'node> {
 	}
 }
 
-pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[FunctionParam]>> {
+pub fn method_parameters(function: Node<'_>, contents: &str) -> Option<Box<[FunctionParam]>> {
+	Some(function_parameters(function, contents)?.into_iter().skip(1).collect())
+}
+
+pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Vec<FunctionParam>> {
 	// python parameters can be delineated by three separators:
 	// - parameters before `/` are positional only (`positional_separator`)
 	// - parameters between `/` and `*` can be either positional or named
@@ -1958,7 +1224,6 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[Fu
 	Some(
 		params
 			.named_children(&mut cursor)
-			.skip(1)
 			.filter_map(|param| {
 				Some(match param.kind() {
 					"identifier" => FunctionParam::Param(ImStr::from(&contents[param.byte_range()])),
@@ -2022,7 +1287,10 @@ pub fn determine_scope<'out, 'node>(
 	}
 }
 
-fn method_anchor<'out, 'node>(function: Node<'node>, contents: &'out str) -> Option<ScopeAnchor<'out, 'node>> {
+pub(crate) fn method_anchor<'out, 'node>(
+	function: Node<'node>,
+	contents: &'out str,
+) -> Option<ScopeAnchor<'out, 'node>> {
 	if !is_method_of_class(function) {
 		return None;
 	}
@@ -2039,286 +1307,4 @@ fn method_anchor<'out, 'node>(function: Node<'node>, contents: &'out str) -> Opt
 }
 
 #[cfg(test)]
-mod tests {
-
-	use pretty_assertions::assert_eq;
-	use ropey::Rope;
-	use tower_lsp_server::ls_types::Position;
-	use tree_sitter::Parser;
-
-	use crate::analyze::{DictKey, Scope, Type, TypeArguments, class, type_cache};
-	use crate::index::_I;
-	use crate::test_utils::index::index_with_embedded_stubs;
-
-	use crate::utils::{ByteOffset, rope_conv};
-	use crate::{index::Index, test_utils::cases::foo::prepare_foo_index};
-
-	#[test]
-	fn views_inline_and_boxed_arguments_as_one_slice() {
-		let arguments = |count| {
-			(0..count)
-				.map(|nth| _T!(Type::Model(format!("m{nth}").into())))
-				.collect::<Vec<_>>()
-		};
-
-		for count in 0..4 {
-			let held = TypeArguments::from(arguments(count).as_slice());
-			assert_eq!(&*held, arguments(count).as_slice(), "{count} arguments");
-			assert_eq!(held, arguments(count).into_iter().collect(), "{count} arguments");
-		}
-		assert!(matches!(
-			TypeArguments::from(arguments(2).as_slice()),
-			TypeArguments::Inline(_)
-		));
-		assert!(matches!(
-			TypeArguments::from(arguments(3).as_slice()),
-			TypeArguments::Boxed(_)
-		));
-	}
-
-	#[test]
-	fn test_stub_attribute() {
-		let index = index_with_embedded_stubs((3, 12));
-		let scope = Scope::default();
-		let attribute = |type_: Type, attr: &str| index.type_of_attribute(&type_, attr, &scope);
-
-		assert_eq!(attribute(_C!(class::DATE), "year"), Some(_C!(class::INT)));
-		assert_eq!(attribute(_C!(class::DATETIME), "year"), Some(_C!(class::INT)));
-		assert_eq!(
-			attribute(_C!(class::DATE), "resolution"),
-			Some(_C!("datetime.timedelta"))
-		);
-		assert_eq!(attribute(_C!(class::DATETIME), "min"), Some(_C!(class::DATETIME)));
-		assert_eq!(
-			attribute(_C!("builtins.ValueError"), "__cause__"),
-			Some(_C!("builtins.BaseException"))
-		);
-		assert_eq!(attribute(_C!(class::DATE), "not_a_member"), None);
-		assert_eq!(attribute(Type::Value, "year"), None);
-	}
-
-	fn type_of_expression(index: &Index, contents: &str, scope: &Scope) -> Option<Type> {
-		let mut parser = Parser::new();
-		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
-		let ast = parser.parse(contents, None).unwrap();
-		let expression = ast.root_node().child(0)?.child(0)?;
-		index.type_of(expression, scope, contents).map(|it| _TR!(it).clone())
-	}
-
-	#[test]
-	fn test_stub_call() {
-		let index = index_with_embedded_stubs((3, 12));
-		let mut scope = Scope::default();
-		scope.insert("xs".to_string(), _T!(_C!(class::LIST, _T!(_C!(class::STR)))));
-		scope.insert(
-			"counts".to_string(),
-			_T!(_C!("collections.Counter", _T!(_C!(class::STR)))),
-		);
-		scope.insert(
-			"mapping".to_string(),
-			_T!(_C!(class::DICT, _T!(_C!(class::STR)), _T!(_C!(class::INT)))),
-		);
-		let type_of = |source| type_of_expression(&index, source, &scope);
-
-		assert_eq!(type_of("xs.pop()"), Some(_C!(class::STR)));
-		assert_eq!(type_of("xs.pop(0)"), Some(_C!(class::STR)));
-		assert_eq!(
-			type_of("counts.popitem()"),
-			Some(Type::Tuple(vec![_T!(_C!(class::STR)), _T!(_C!(class::INT))]))
-		);
-		assert_eq!(
-			type_of("mapping.pop(key)"),
-			Some(_C!(class::INT)),
-			"the hardcoded dict arm answers items and get only"
-		);
-		assert_eq!(type_of("mapping.get(key)"), Some(_C!(class::INT)));
-		assert_eq!(type_of("xs.not_a_method()"), None);
-	}
-
-	#[test]
-	fn test_stub_attribute_without_an_interpreter() {
-		let index = Index::default();
-		assert_eq!(
-			index.type_of_attribute(&_C!(class::DATE), "year", &Scope::default()),
-			None
-		);
-	}
-
-	#[test]
-	fn test_type_display() {
-		let index = Index::default();
-		let display = |type_: Type| index.type_display(_T!(type_));
-
-		assert_eq!(display(_C!(class::STR)).as_deref(), Some("str"));
-		assert_eq!(display(_C!(class::ID)).as_deref(), Some("Id"));
-		assert_eq!(display(_C!(class::LIST)).as_deref(), Some("list"));
-		assert_eq!(
-			display(_C!(class::LIST, _T!(_C!(class::STR)))).as_deref(),
-			Some("list[str]")
-		);
-		assert_eq!(
-			display(Type::Callable(_T!(_C!(class::INT)))).as_deref(),
-			Some("Callable[..., int]")
-		);
-		assert_eq!(
-			display(_C!(class::DICT, _T!(_C!(class::STR)), _T!(Type::Model("foo".into())))).as_deref(),
-			Some(r#"dict[str, Model["foo"]]"#)
-		);
-		assert_eq!(
-			display(Type::Tuple(vec![_T!(_C!(class::INT)), _T!(_C!(class::STR))])).as_deref(),
-			Some("tuple[int, str]")
-		);
-		assert_eq!(
-			display(Type::PythonMethod(
-				_T!(_C!(class::LIST, _T!(_C!(class::STR)))),
-				"pop".into()
-			))
-			.as_deref(),
-			Some("list[str].pop")
-		);
-		assert_eq!(display(_C!(class::ITERABLE)).as_deref(), Some("Iterable"));
-		assert_eq!(
-			display(_C!(class::ITERABLE, _T!(_C!(class::INT)))).as_deref(),
-			Some("Iterable[int]")
-		);
-	}
-
-	#[test]
-	fn test_determine_scope() {
-		let mut parser = Parser::new();
-		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
-		let contents = r#"
-class Foo(models.Model):
-	_name = 'foo'
-	def scope(self):
-		pass
-"#;
-		let ast = parser.parse(contents, None).unwrap();
-		let rope = Rope::from(contents);
-		let fn_start: ByteOffset = rope_conv(Position { line: 3, character: 1 }, rope.slice(..));
-		let fn_scope = ast
-			.root_node()
-			.named_descendant_for_byte_range(fn_start.0, fn_start.0)
-			.unwrap();
-		super::determine_scope(ast.root_node(), contents, fn_start.0)
-			.unwrap_or_else(|| panic!("{}", fn_scope.to_sexp()));
-	}
-
-	#[test]
-	fn types_an_ambient_class_as_the_class_itself() {
-		let index = index_with_embedded_stubs((3, 12));
-		let mut parser = Parser::new();
-		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
-
-		let mut type_at = |contents: &str, needle: &str| {
-			let ast = parser.parse(contents, None).unwrap();
-			let start = contents.rfind(needle).unwrap();
-			let range = (ByteOffset(start)..ByteOffset(start + needle.len())).into();
-			let (type_, _) = index.type_of_range(ast.root_node(), range, contents)?;
-			index.type_display(type_)
-		};
-
-		assert_eq!(type_at("def f():\n\tstr\n", "str").as_deref(), Some("type[str]"));
-		assert_eq!(
-			type_at("def f():\n\tValueError\n", "ValueError").as_deref(),
-			Some("type[ValueError]"),
-			"every builtin class, not a hardcoded few"
-		);
-		assert_eq!(
-			type_at("def f():\n\tlen\n", "len"),
-			None,
-			"a builtin function is not a class"
-		);
-		assert_eq!(type_at("def f():\n\tnot_a_name\n", "not_a_name"), None);
-		assert_eq!(
-			type_at("def f():\n\tstr()\n", "str()").as_deref(),
-			Some("str"),
-			"calling the class builds an instance"
-		);
-		assert_eq!(
-			type_at("def f():\n\tstr.split\n", "str.split").as_deref(),
-			Some("type[str].split"),
-			"a method read off the class"
-		);
-	}
-
-	#[test]
-	fn types_a_name_outside_any_class() {
-		let index = index_with_embedded_stubs((3, 12));
-		let mut parser = Parser::new();
-		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
-
-		let mut type_at = |contents: &str, needle: &str| {
-			let ast = parser.parse(contents, None).unwrap();
-			let start = contents.rfind(needle).unwrap();
-			let range = (ByteOffset(start)..ByteOffset(start + needle.len())).into();
-			let (type_, _) = index.type_of_range(ast.root_node(), range, contents)?;
-			index.type_display(type_)
-		};
-
-		assert_eq!(
-			type_at("def helper():\n\tgreeting = 'hi'\n\tgreeting\n", "greeting").as_deref(),
-			Some("str"),
-			"a plain function"
-		);
-		assert_eq!(
-			type_at("def outer():\n\tcount = 1\n\tdef inner():\n\t\tcount\n", "count").as_deref(),
-			Some("int"),
-			"a function nested in a plain function"
-		);
-		assert_eq!(
-			type_at("names = ['a']\nnames\n", "names").as_deref(),
-			Some("list[str]"),
-			"module level"
-		);
-	}
-
-	#[test]
-	fn test_resolve_method_returntype() {
-		let index = Index {
-			models: prepare_foo_index(),
-			..Default::default()
-		};
-
-		assert_eq!(
-			index.eval_method_rtype(_I("test").into(), _I("bar"), None),
-			Some(type_cache().get_or_intern(Type::Model("foo".into())))
-		)
-	}
-
-	#[test]
-	fn test_super_analysis() {
-		let index = Index {
-			models: prepare_foo_index(),
-			..Default::default()
-		};
-
-		assert_eq!(
-			index.eval_method_rtype(_I("test").into(), _I("quux"), None),
-			Some(type_cache().get_or_intern(Type::Model("foo".into())))
-		);
-	}
-
-	#[test]
-	fn test_scope_prep() {
-		let index = Index {
-			models: prepare_foo_index(),
-			..Default::default()
-		};
-
-		let test_identity_ret = index
-			.eval_method_rtype(_I("test_identity").into(), _I("quux"), None)
-			.unwrap();
-		let Type::DictBag(props) = _TR!(test_identity_ret) else {
-			panic!("not a DictBag!");
-		};
-
-		assert_eq!(
-			props.splay(),
-			[
-				(DictKey::String("int".into()), _T!(Type::Value)), // intentional, we aren't saving the default exprs yet
-				(DictKey::String("self".into()), _T!(Type::Model("quux".into()))),
-			],
-		)
-	}
-}
+mod tests;

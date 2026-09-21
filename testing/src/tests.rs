@@ -78,7 +78,7 @@ async fn fixture_test(
 
 	let mut expected: FuturesUnordered<_> = expected
 		.into_iter()
-		.map(|(path, expected)| gather_expecteds(server.clone(), path, expected))
+		.map(|(path, expected)| gather_expecteds(server.clone(), root.clone(), path, expected))
 		.collect();
 
 	let mut messages = vec![];
@@ -801,7 +801,12 @@ async fn settle_document(mut server: async_lsp::ServerSocket, path: &Path) {
 		.await;
 }
 
-async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, expected: Expected) -> Vec<String> {
+async fn gather_expecteds(
+	mut server: async_lsp::ServerSocket,
+	root: PathBuf,
+	path: PathBuf,
+	expected: Expected,
+) -> Vec<String> {
 	let mut diffs = vec![];
 	let uri = Url::from_file_path(&path).unwrap();
 
@@ -939,7 +944,7 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 	let definitions: FuturesUnordered<_> = expected
 		.def
 		.iter()
-		.map(|position| expected_definitions(&server, &path, &uri, position))
+		.map(|(position, declaration)| expected_definitions(&server, &root, &path, &uri, position, declaration))
 		.collect();
 
 	let mut items = completions //
@@ -956,10 +961,20 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 	diffs
 }
 
-async fn expected_definitions(server: &async_lsp::ServerSocket, path: &Path, uri: &Url, position: &Position) -> String {
+async fn expected_definitions(
+	server: &async_lsp::ServerSocket,
+	root: &Path,
+	path: &Path,
+	uri: &Url,
+	position: &Position,
+	declaration: &str,
+) -> String {
 	let mut server = server.clone();
 	let uri = uri.clone();
-	let path = path.display();
+	let at = format!("{}:{}:{}", path.display(), position.line + 1, position.character + 1);
+	if declaration.is_empty() {
+		return format!("[def] {at}\n\nthe marker names no declaration, write `^def <path>:<line>:<character>`");
+	}
 	let definition = server
 		.definition(GotoDefinitionParams {
 			text_document_position_params: TextDocumentPositionParams {
@@ -970,49 +985,46 @@ async fn expected_definitions(server: &async_lsp::ServerSocket, path: &Path, uri
 			partial_result_params: Default::default(),
 		})
 		.await;
-	match definition {
-		Ok(Some(GotoDefinitionResponse::Scalar(location))) => {
-			// Check if the definition points to a valid file
-			if location.uri.to_file_path().is_ok() {
-				String::new()
-			} else {
-				format!(
-					"[def] invalid file path in {path}:{}:{}",
-					position.line + 1,
-					position.character + 1
-				)
-			}
-		}
-		Ok(Some(GotoDefinitionResponse::Array(locations))) => {
-			if !locations.is_empty() && locations[0].uri.to_file_path().is_ok() {
-				String::new()
-			} else {
-				format!(
-					"[def] no valid definitions in {path}:{}:{}",
-					position.line + 1,
-					position.character + 1
-				)
-			}
-		}
-		Ok(Some(GotoDefinitionResponse::Link(_))) => {
-			// For now, just accept any link response as valid
-			String::new()
-		}
-		Ok(None) => {
-			format!(
-				"[def] no definition found in {path}:{}:{}",
-				position.line + 1,
-				position.character + 1
-			)
-		}
-		Err(e) => {
-			format!(
-				"[def] failed to get definition: {e:?}\n\tat {path}:{}:{}",
-				position.line + 1,
-				position.character + 1
-			)
-		}
+	let located = match definition {
+		Ok(Some(GotoDefinitionResponse::Scalar(location))) => vec![location],
+		Ok(Some(GotoDefinitionResponse::Array(locations))) => locations,
+		Ok(Some(GotoDefinitionResponse::Link(links))) => links
+			.into_iter()
+			.map(|link| Location {
+				uri: link.target_uri,
+				range: link.target_selection_range,
+			})
+			.collect(),
+		Ok(None) => return format!("[def] {at}\n\nExpected {declaration} but no definition was found"),
+		Err(err) => return format!("[def] {at}\n\nfailed to get definition: {err:?}"),
+	};
+	let declared = located
+		.iter()
+		.map(|location| spelled_declaration(root, location))
+		.collect::<Vec<_>>();
+	if declared.iter().any(|declared| declared == declaration) {
+		return String::new();
 	}
+	format!(
+		"[def] {at}\n\nExpected {declaration} but jumped to:\n{}",
+		declared
+			.iter()
+			.map(|declared| format!("  - {declared}"))
+			.collect::<Vec<_>>()
+			.join("\n")
+	)
+}
+
+fn spelled_declaration(root: &Path, location: &Location) -> String {
+	let path = location.uri.to_file_path();
+	let path = path.as_deref().unwrap_or(Path::new(location.uri.path()));
+	let path = path.strip_prefix(root).unwrap_or(path);
+	format!(
+		"{}:{}:{}",
+		path.display(),
+		location.range.start.line + 1,
+		location.range.start.character + 1
+	)
 }
 
 async fn expected_gotodefs(mut server: async_lsp::ServerSocket, path: &Path, uri: &Url, position: &Position) -> String {
@@ -1231,7 +1243,7 @@ struct Expected {
 	jumpdef: Vec<Position>,
 	r#type: Vec<(Position, String)>,
 	hover: Vec<(Position, String)>,
-	def: Vec<Position>,
+	def: Vec<(Position, String)>,
 	related: Vec<(Position, String)>,
 }
 
@@ -1281,6 +1293,7 @@ impl request::Request for InspectType {
 #[derive(Debug, Clone)]
 struct ParsedAssertion {
 	line: u32,
+	target: u32,
 	character: u32,
 	kind: String,
 	value: String,
@@ -1288,17 +1301,15 @@ struct ParsedAssertion {
 }
 
 impl ParsedAssertion {
-	/// Creates a Position pointing to the line above this assertion
 	fn target_position(&self) -> Position {
 		Position {
-			line: self.line.saturating_sub(1),
+			line: self.target,
 			character: self.character,
 		}
 	}
 
-	/// Checks if this assertion is on the line immediately after another
-	fn is_consecutive_to(&self, other: &ParsedAssertion) -> bool {
-		self.line == other.line + 1
+	fn is_stacked_with(&self, other: &ParsedAssertion) -> bool {
+		self.target == other.target
 	}
 }
 
@@ -1377,24 +1388,42 @@ fn parse_assertion_from_capture(
 	let line: u32 = range.start_point.row as _;
 	// The character position is where the caret appears in the original line
 	let character = (range.start_point.column + caret_pos_in_node) as u32;
+	let target = target_line(lang, rope, line);
 
-	// is the character one line above alphanumeric?
 	let ByteOffset(above_caret) = rope_conv(
 		tower_lsp_server::ls_types::Position {
-			line: line.saturating_sub(1),
+			line: target,
 			character,
 		},
 		rope,
 	);
-	let is_alphanumeric = rope.char(above_caret).is_alphanumeric();
+	let is_alphanumeric = rope.get_char(above_caret).is_ok_and(char::is_alphanumeric);
 
 	Some(ParsedAssertion {
 		line,
+		target,
 		character,
 		kind,
 		value,
 		is_alphanumeric,
 	})
+}
+
+fn target_line(lang: &TestLanguages, rope: RopeSlice<'_>, line: u32) -> u32 {
+	let mut target = line;
+	while target > 0 && starts_a_comment(lang, rope, target - 1) {
+		target -= 1;
+	}
+	target.saturating_sub(1)
+}
+
+fn starts_a_comment(lang: &TestLanguages, rope: RopeSlice<'_>, line: u32) -> bool {
+	let Some(line) = rope.get_line(line as usize, LINE_TYPE) else {
+		return false;
+	};
+	std::borrow::Cow::from(line)
+		.trim_start()
+		.starts_with(lang.comment_prefix())
 }
 
 /// Process parsed assertions and populate the Expected struct
@@ -1432,7 +1461,7 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 				i += 1;
 			}
 			"def" => {
-				expected.def.push(position);
+				expected.def.push((position, assertion.value.clone()));
 				last_non_related_position = Some(position);
 				i += 1;
 			}
@@ -1445,7 +1474,7 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 					let mut j = i + 1;
 
 					while j < assertions.len() && assertions[j].kind == "related" {
-						if assertions[j].is_consecutive_to(&assertions[j - 1]) {
+						if assertions[j].is_stacked_with(&assertions[j - 1]) {
 							related_group.push(assertions[j].value.clone());
 							j += 1;
 						} else {
