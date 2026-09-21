@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::{Availability, Index, Series};
+use super::Index;
 use crate::model::ModelName;
 use crate::prelude::*;
 
@@ -24,33 +24,33 @@ static DECORATOR_ARGUMENTS: phf::Map<&str, FieldArgument> = phf::phf_map! {
 type ArgumentRoles = &'static [(usize, &'static str, FieldArgument)];
 
 #[rustfmt::skip]
-static FIELD_ARGUMENTS: phf::Map<&str, (Availability, ArgumentRoles)> = phf::phf_map! {
-	"mapped" => (Availability::Always, &[(0, "func", FieldArgument::Path)]),
-	"filtered" => (Availability::Always, &[(0, "func", FieldArgument::Path)]),
-	"sorted" => (Availability::Always, &[(0, "key", FieldArgument::Path)]),
-	"grouped" => (Availability::Always, &[(0, "key", FieldArgument::Path)]),
-	"filtered_domain" => (Availability::Always, &[(0, "domain", FieldArgument::Path)]),
-	"_where_calc" => (Availability::Removed(Series(19, 0), "_search"), &[(0, "domain", FieldArgument::Path)]),
-	"search" => (Availability::Always, &[(0, "domain", FieldArgument::Path)]),
-	"search_count" => (Availability::Always, &[(0, "domain", FieldArgument::Path)]),
-	"search_fetch" => (Availability::Always, &[(0, "domain", FieldArgument::Path)]),
-	"search_read" => (Availability::Always, &[(0, "domain", FieldArgument::Path), (1, "fields", FieldArgument::Name)]),
-	"read" => (Availability::Always, &[(0, "fields", FieldArgument::Name)]),
-	"flush_model" => (Availability::Always, &[(0, "fnames", FieldArgument::Name)]),
-	"_read" => (Availability::Removed(Series(17, 0), "fetch"), &[(0, "fields", FieldArgument::Name)]),
-	"read_group" => (Availability::Always, &[
+static FIELD_ARGUMENTS: phf::Map<&str, ArgumentRoles> = phf::phf_map! {
+	"mapped" => &[(0, "func", FieldArgument::Path)],
+	"filtered" => &[(0, "func", FieldArgument::Path)],
+	"sorted" => &[(0, "key", FieldArgument::Path)],
+	"grouped" => &[(0, "key", FieldArgument::Path)],
+	"filtered_domain" => &[(0, "domain", FieldArgument::Path)],
+	"_where_calc" => &[(0, "domain", FieldArgument::Path)],
+	"search" => &[(0, "domain", FieldArgument::Path)],
+	"search_count" => &[(0, "domain", FieldArgument::Path)],
+	"search_fetch" => &[(0, "domain", FieldArgument::Path)],
+	"search_read" => &[(0, "domain", FieldArgument::Path), (1, "fields", FieldArgument::Name)],
+	"read" => &[(0, "fields", FieldArgument::Name)],
+	"flush_model" => &[(0, "fnames", FieldArgument::Name)],
+	"_read" => &[(0, "fields", FieldArgument::Name)],
+	"read_group" => &[
 		(0, "domain", FieldArgument::Path),
 		(1, "fields", FieldArgument::Aggregate),
 		(2, "groupby", FieldArgument::Name),
-	]),
-	"_read_group" => (Availability::Always, &[
+	],
+	"_read_group" => &[
 		(0, "domain", FieldArgument::Path),
 		(1, "groupby", FieldArgument::Name),
 		(2, "aggregates", FieldArgument::Aggregate),
-	]),
-	"write" => (Availability::Always, &[(0, "vals", FieldArgument::Name)]),
-	"create" => (Availability::Always, &[(0, "vals", FieldArgument::Name)]),
-	"copy" => (Availability::Always, &[(0, "default", FieldArgument::Name)]),
+	],
+	"write" => &[(0, "vals", FieldArgument::Name)],
+	"create" => &[(0, "vals", FieldArgument::Name)],
+	"copy" => &[(0, "default", FieldArgument::Name)],
 };
 
 enum CallArgument<'out> {
@@ -100,12 +100,8 @@ impl Index {
 		if decorates_a_method(callee) {
 			return DECORATOR_ARGUMENTS.get(spelled).map(FieldSite::OnSelf);
 		}
-		let (availability, arguments) = FIELD_ARGUMENTS.get(spelled)?;
-		let (called, scope) = self.type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents)?;
-		if !availability.allows(scope.series) {
-			return None;
-		}
-		let role = field_argument(arguments, &argument, contents)?;
+		let role = field_argument(FIELD_ARGUMENTS.get(spelled)?, &argument, contents)?;
+		let (called, _) = self.type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents)?;
 		let (model, _) = _TR!(called).model_method()?;
 		Some(FieldSite::OnModel(model, role))
 	}

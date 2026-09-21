@@ -42,7 +42,7 @@ pub enum Availability {
 }
 
 impl Availability {
-	pub(super) fn allows(&self, series: Option<Series>) -> bool {
+	fn allows(&self, series: Option<Series>) -> bool {
 		let Some(series) = series else {
 			return true;
 		};

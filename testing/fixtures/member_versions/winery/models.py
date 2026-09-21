@@ -25,5 +25,4 @@ class Winery(models.Model):
 
         with __odoolsp_override(19, 0):
             self._where_calc([('bogus', '=', 1)])
-            self.search([('bogus', '=', 1)])
-            #              ^diag Model `winery` has no field `bogus`
+            #                   ^diag Model `winery` has no field `bogus`
