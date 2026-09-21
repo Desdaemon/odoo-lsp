@@ -502,6 +502,7 @@ impl LanguageServer for Backend {
 	}
 	#[instrument(skip_all, fields(uri = params.text_document_position_params.text_document.uri.as_str()))]
 	async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+		self.root_setup.wait(loc!()).await;
 		match self.python_signature_help(params) {
 			Ok(ret) => Ok(ret),
 			Err(err) => {
