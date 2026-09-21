@@ -7,7 +7,7 @@ use std::{
 	hash::{Hash, Hasher},
 	num::NonZero,
 	ops::{ControlFlow, Deref},
-	sync::{Arc, OnceLock, atomic::Ordering},
+	sync::{Arc, OnceLock},
 };
 
 use dashmap::DashMap;
@@ -1656,26 +1656,16 @@ impl Index {
 		model: Spur,
 		parameters: Option<(Vec<ImStr>, Scope)>,
 	) -> Option<TypeId> {
+		if !EVALUATING.with_borrow_mut(|evaluating| evaluating.insert((model, method))) {
+			return None;
+		}
+		defer! {
+			EVALUATING.with_borrow_mut(|evaluating| evaluating.remove(&(model, method)));
+		}
+
 		_ = self.models.populate_properties(model.into(), &[]);
 		let mut model_entry = self.models.get_mut_blocking(&model, loc!())?;
 		let method_obj = model_entry.methods.as_mut()?.get_mut(&method)?;
-
-		if method_obj
-			.pending_eval
-			.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-			.is_err()
-		{
-			return None;
-		}
-
-		defer! {
-			if let Some(model_entry) = self.models.get_mut_blocking(&model, loc!())
-				&& let Some(methods) = model_entry.methods.as_ref()
-				&& let Some(method) = methods.get(&method)
-			{
-				method.pending_eval.store(false, Ordering::Relaxed);
-			}
-		}
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
 		let cache_key = argnames
@@ -1687,10 +1677,7 @@ impl Index {
 			return Some(tid);
 		}
 
-		// Drop `model_entry` before the `?` may early-return: locals drop in reverse
-		// declaration order, so an early return here would otherwise run the `defer!`
-		// (which re-locks `self.models.get_mut_blocking(&model, loc!())`) while `model_entry` is still
-		// held — a reentrant same-key deadlock.
+		// The parse below must not hold a `models` shard guard, or it stalls every writer.
 		let location = method_obj.locations.first().cloned();
 		drop(model_entry);
 		let location = location?;
@@ -1940,6 +1927,11 @@ fn model_name_of_class<'node>(class: Node<'node>, contents: &str) -> Option<Node
 				_ => None,
 			}
 		})
+}
+
+thread_local! {
+	/// A method already under evaluation on this stack; re-entering it would not terminate.
+	static EVALUATING: std::cell::RefCell<std::collections::HashSet<(Spur, Symbol<Method>)>> = Default::default();
 }
 
 fn deepest_node_at<'node>(node: Node<'node>, offset: usize) -> Node<'node> {

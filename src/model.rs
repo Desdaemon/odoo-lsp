@@ -7,7 +7,6 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
 use dashmap::mapref::one::RefMut;
@@ -111,7 +110,6 @@ pub struct Method {
 	pub locations: Vec<TrackedMinLoc>,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
-	pub pending_eval: AtomicBool,
 	pub eval_cache: EvalCache,
 }
 
@@ -142,7 +140,6 @@ impl Clone for Method {
 			locations: self.locations.clone(),
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
-			pending_eval: AtomicBool::new(false),
 			eval_cache: EvalCache::default(),
 		}
 	}
