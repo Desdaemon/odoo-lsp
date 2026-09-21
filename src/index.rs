@@ -15,6 +15,7 @@ use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
 use python_stubs::Stubs;
 use smart_default::SmartDefault;
+use tokio::sync::watch;
 use tower_lsp_server::{Client, ls_types::*};
 use xmlparser::{Token, Tokenizer};
 
@@ -86,6 +87,8 @@ pub struct Index {
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) loading_modules: DashMap<ModuleName, watch::Receiver<()>>,
 	pub stubs: OnceLock<Arc<Stubs>>,
 }
 
@@ -600,15 +603,19 @@ impl Index {
 	}
 
 	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
-		{
+		let claimed = {
 			let root = self.find_root_from_module(module_name)?;
 			let root = self.roots.get(&root)?;
-			let path_module = root.get(&module_name)?;
-
-			if path_module.loaded.load(Relaxed) {
-				return None;
+			root.get(&module_name)?.loaded.load(Relaxed)
+		};
+		if claimed {
+			let in_flight = self.loading_modules.get(&module_name).map(|load| load.clone());
+			if let Some(mut in_flight) = in_flight {
+				_ = in_flight.changed().await;
 			}
+			return None;
 		}
+		let (loaded_all, loading) = watch::channel(());
 
 		let mut visited = std::collections::HashSet::new();
 		// (module_key, root_key, module_dir) for modules that still need loading.
@@ -648,6 +655,7 @@ impl Index {
 					let root_display = root.key().to_string_lossy();
 					let root_key = _I(&root_display);
 					let module_dir = Path::new(&*root_display).join(&module.path);
+					self.loading_modules.insert(module_key, loading.clone());
 					work.push((module_key, root_key, module_dir));
 					break;
 				}
@@ -757,6 +765,9 @@ impl Index {
 			}
 		}
 
+		drop(loaded_all);
+		self.loading_modules.retain(|_, load| !load.same_channel(&loading));
+
 		// After loading all requested modules, check for auto_install modules
 		let mut all_loaded_modules = HashSet::new();
 		for root in self.roots.iter() {
@@ -853,7 +864,7 @@ impl Index {
 	pub(crate) async fn load_modules_dependent_on(&self, module_name: ModuleName) -> Option<()> {
 		let root = self.find_root_from_module(module_name)?;
 		{
-			let root = self.roots.try_get_mut(&root).try_unwrap()?;
+			let root = self.roots.get_mut_blocking(&root, loc!())?;
 			let module = root.get(&module_name)?;
 			if module.loaded_dependents.load(Relaxed) {
 				return None;

@@ -546,7 +546,7 @@ impl Backend {
 					&& let Some(lhs) = parent.python_nth_named_child::<0>()
 					&& let Some((tid, _)) =
 						self.index
-							.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents)
+							.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
 					&& let Type::DictBag(dict) = type_cache().resolve(tid)
 				{
 					let mut items = MaxVec::new(completions_limit);
@@ -616,6 +616,24 @@ impl Backend {
 				Some(Receiver::Module { module, import }) => {
 					Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit))
 				}
+				Some(Receiver::Value(type_)) => match type_cache().resolve(type_) {
+					Type::Class(class) | Type::ClassObject(class) => {
+						Ok(self.complete_class_member(class, member, replaced, rope, completions_limit))
+					}
+					// TODO: complete a dict bag by its keys, and a tuple by its members
+					Type::Env
+					| Type::RefFn
+					| Type::ModelFn(_)
+					| Type::Model(_)
+					| Type::Super
+					| Type::Method(..)
+					| Type::PythonMethod(..)
+					| Type::Callable(_)
+					| Type::HttpRequest
+					| Type::DictBag(_)
+					| Type::Tuple(_)
+					| Type::Value => Ok(None),
+				},
 				None => Ok(None),
 			},
 			CursorSite::Name { needle, replaced } => {

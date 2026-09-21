@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use dashmap::{DashMap, DashSet};
 
-use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names};
+use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names, is_public, kind_of};
 use crate::stub::{Class, Symbol, TypeExpr};
 use crate::{Guards, Interpreter, StubModule, module_file, typeshed};
 
@@ -208,6 +208,60 @@ impl Stubs {
 			format!("{dotted_path}.{class}.{name}"),
 			TraceTarget::Member(name),
 		)
+	}
+	pub fn members_of_class(&self, dotted_path: &str, class: &str, prefix: &str) -> Vec<ExportedName> {
+		let mut members = vec![];
+		self.collect_members(
+			dotted_path,
+			class,
+			prefix,
+			&mut members,
+			&mut HashSet::new(),
+			&mut HashSet::new(),
+		);
+		members.sort_by(|left, right| left.name.cmp(&right.name));
+		members
+	}
+	fn collect_members(
+		&self,
+		dotted_path: &str,
+		class: &str,
+		prefix: &str,
+		members: &mut Vec<ExportedName>,
+		visited: &mut HashSet<Arc<str>>,
+		bound: &mut HashSet<Arc<str>>,
+	) {
+		let Some(Declared::Symbol { module, name }) = self.declaration_of(dotted_path, class) else {
+			return;
+		};
+		if !visited.insert(qualified_name(&module, &name)) {
+			return;
+		}
+		let Some(stub) = self.module(&module) else {
+			return;
+		};
+		let Some(Symbol::Class(declared)) = stub.symbols.get(&name) else {
+			// TODO: an alias used as a base names a class of its own
+			return;
+		};
+		for (member, symbol) in &declared.members {
+			let Some(kind) = kind_of(symbol) else { continue };
+			if !is_public(member) || !member.starts_with(prefix) || !bound.insert(member.clone()) {
+				continue;
+			}
+			members.push(ExportedName {
+				name: member.clone(),
+				module: module.clone(),
+				kind,
+			});
+		}
+		for base in &declared.bases {
+			let base = match base {
+				TypeExpr::Name(base) | TypeExpr::Generic(base, _) => base,
+				_ => continue,
+			};
+			self.collect_members(&module, base, prefix, members, visited, bound);
+		}
 	}
 	pub fn ancestry(&self, dotted_path: &str, class: &str, ancestor: (&str, &str)) -> Option<Box<[Ancestor]>> {
 		let (module, name) = ancestor;
@@ -477,6 +531,28 @@ mod tests {
 			panic!("{} is not a class", ancestor.class)
 		};
 		declared.members.get(name).unwrap().declared_type().cloned()
+	}
+
+	#[test]
+	fn lists_the_members_a_class_inherits() {
+		let stubs = stubs();
+		let names = |module, class, prefix: &str| {
+			(stubs.members_of_class(module, class, prefix).into_iter())
+				.map(|member| member.name.to_string())
+				.collect::<Vec<_>>()
+		};
+
+		let split = names("builtins", "str", "split");
+		assert_eq!(split, ["split", "splitlines"]);
+
+		let inherited = names("builtins", "ValueError", "with_");
+		assert_eq!(inherited, ["with_traceback"], "declared on BaseException");
+
+		assert!(
+			!names("builtins", "str", "").iter().any(|name| name.starts_with('_')),
+			"dunders stay out of a completion list"
+		);
+		assert!(names("builtins", "not_a_class", "").is_empty());
 	}
 
 	fn ancestors(stubs: &Stubs, module: &str, class: &str, name: &str) -> Vec<String> {

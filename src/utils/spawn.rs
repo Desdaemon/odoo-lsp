@@ -11,11 +11,12 @@
 //! so the multi-threaded runtime actually runs handlers in parallel and a heavy
 //! `did_open` no longer blocks completion/hover/goto for other files.
 
+use std::collections::HashMap;
 use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::Map;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tower::Service;
 use tower_lsp_server::jsonrpc::{Request, Response};
@@ -29,27 +30,24 @@ type HandlerResult<E> = Result<Option<Response>, E>;
 /// router hands out `BoxFuture<'static, _>` built from an `Arc<Backend>`), which
 /// is exactly what `tokio::spawn` requires.
 ///
-/// Document synchronization is chained rather than spawned freely: a delta applied out of
-/// turn lands at a position the client computed against text it no longer describes.
+/// Everything naming a document is ordered against that document: a notification waits out the
+/// notifications before it, and a request waits out every notification that arrived before it.
 pub struct Spawn<S> {
 	inner: S,
-	preceding_sync: Option<oneshot::Receiver<()>>,
+	document_tails: HashMap<Box<str>, watch::Receiver<()>>,
 }
 
 impl<S> Spawn<S> {
 	pub fn new(inner: S) -> Self {
 		Self {
 			inner,
-			preceding_sync: None,
+			document_tails: HashMap::new(),
 		}
 	}
 }
 
-fn synchronizes_a_document(method: &str) -> bool {
-	matches!(
-		method,
-		"textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave"
-	)
+fn document_uri_of(req: &Request) -> Option<&str> {
+	req.params()?.get("textDocument")?.get("uri")?.as_str()
 }
 
 impl<S> Service<Request> for Spawn<S>
@@ -71,22 +69,21 @@ where
 	}
 
 	fn call(&mut self, req: Request) -> Self::Future {
-		let (preceding, handled) = match synchronizes_a_document(req.method()) {
-			true => {
-				let (handled, next) = oneshot::channel();
-				(self.preceding_sync.replace(next), Some(handled))
+		let (preceding, handled) = match (document_uri_of(&req), req.id()) {
+			(Some(uri), None) => {
+				let (handled, tail) = watch::channel(());
+				(self.document_tails.insert(uri.into(), tail), Some(handled))
 			}
-			false => (None, None),
+			(Some(uri), Some(_)) => (self.document_tails.get(uri).cloned(), None),
+			(None, _) => (None, None),
 		};
 		let call = self.inner.call(req);
 		let handler = async move {
-			if let Some(preceding) = preceding {
-				_ = preceding.await;
+			if let Some(mut preceding) = preceding {
+				_ = preceding.changed().await;
 			}
 			let response = call.await;
-			if let Some(handled) = handled {
-				_ = handled.send(());
-			}
+			drop(handled);
 			response
 		};
 		tokio::spawn(handler).map(|res| {

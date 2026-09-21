@@ -9,7 +9,7 @@ use tower::ServiceBuilder;
 use tower_lsp_server::{LspService, Server};
 
 use odoo_lsp::backend::Backend;
-use odoo_lsp::utils::CatchPanic;
+use odoo_lsp::utils::{CatchPanic, Spawn};
 
 pub fn setup_lsp_server(concurrency_level: Option<usize>) -> async_lsp::ServerSocket {
 	let (service, socket) = LspService::build(Backend::new)
@@ -18,6 +18,7 @@ pub fn setup_lsp_server(concurrency_level: Option<usize>) -> async_lsp::ServerSo
 
 	let service = ServiceBuilder::new()
 		.layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(30)))
+		.layer_fn(Spawn::new)
 		.layer_fn(CatchPanic)
 		.service(service);
 

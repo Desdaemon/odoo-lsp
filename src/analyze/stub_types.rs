@@ -51,6 +51,7 @@ impl SourceNames {
 		let head = match self.binding_of(head) {
 			Binding::Declared => return None,
 			Binding::Imported(path) => path,
+			// TODO: look a free name up in the stubs; an annotation is lowered without them
 			Binding::Free => Cow::Borrowed(class::qualify(head)?),
 		};
 		Some(qualified(head, member))
@@ -113,11 +114,33 @@ pub fn type_of_expr(
 	.type_of(module, expr, DEPTH_BUDGET)
 }
 
-pub fn attribute_of(stubs: &Stubs, class: &ReifiedClass, attr: &str) -> Option<Type> {
+/// Which side of `str.split` versus `"text".split` a member is read from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+	OnInstance,
+	OnClass,
+}
+
+impl Access {
+	fn receiver(self, class: &ReifiedClass) -> Type {
+		match self {
+			Access::OnInstance => Type::Class(class.clone()),
+			Access::OnClass => Type::ClassObject(class.clone()),
+		}
+	}
+	fn parameters(self) -> fn(&Function) -> &[Parameter] {
+		match self {
+			Access::OnInstance => bound_parameters,
+			Access::OnClass => |function: &Function| &function.parameters,
+		}
+	}
+}
+
+pub fn attribute_of(stubs: &Stubs, class: &ReifiedClass, attr: &str, access: Access) -> Option<Type> {
 	let declaring = DeclaringClass::of(stubs, class, attr)?;
 	let member = declaring.member(attr)?;
 	let Some(type_expr) = member.declared_type() else {
-		let receiver = type_cache().get_or_intern(Type::Class(declaring.class.clone()));
+		let receiver = type_cache().get_or_intern(access.receiver(&declaring.class));
 		return matches!(member, Symbol::Functions(_)).then(|| Type::PythonMethod(receiver, attr.into()));
 	};
 	let bindings = declaring.bindings(stubs);
@@ -152,12 +175,17 @@ pub struct StubSignature {
 	pub docstring: Option<Arc<str>>,
 }
 
-pub fn method_signatures(stubs: &Stubs, class: &ReifiedClass, method: &str) -> Option<Vec<StubSignature>> {
+pub fn method_signatures(
+	stubs: &Stubs,
+	class: &ReifiedClass,
+	method: &str,
+	access: Access,
+) -> Option<Vec<StubSignature>> {
 	let declaring = DeclaringClass::of(stubs, class, method)?;
 	let Symbol::Functions(overloads) = declaring.member(method)? else {
 		return None;
 	};
-	Some(rendered_signatures(method, overloads, bound_parameters))
+	Some(rendered_signatures(method, overloads, access.parameters()))
 }
 
 pub enum Declaration {
@@ -881,7 +909,7 @@ mod tests {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
 		let labels = |class: &str, method| {
-			method_signatures(stubs, &reified(class, &[]), method)
+			method_signatures(stubs, &reified(class, &[]), method, Access::OnInstance)
 				.unwrap()
 				.into_iter()
 				.map(|signature| signature.label)
@@ -909,7 +937,7 @@ mod tests {
 			"{:?}",
 			labels(class::STR, "format")
 		);
-		assert!(method_signatures(stubs, &reified(class::DATE, &[]), "not_a_member").is_none());
+		assert!(method_signatures(stubs, &reified(class::DATE, &[]), "not_a_member", Access::OnInstance).is_none());
 	}
 
 	#[test]
@@ -953,10 +981,25 @@ mod tests {
 	}
 
 	#[test]
+	fn keeps_the_receiver_of_a_method_read_off_the_class() {
+		let index = index_with_embedded_stubs((3, 12));
+		let stubs = index.stubs.get().unwrap();
+		let label = |access| {
+			method_signatures(stubs, &reified(class::STR, &[]), "split", access)
+				.unwrap()
+				.remove(0)
+				.label
+		};
+
+		assert!(label(Access::OnClass).starts_with("split(self: "), "{}", label(Access::OnClass));
+		assert!(!label(Access::OnInstance).contains("self"), "{}", label(Access::OnInstance));
+	}
+
+	#[test]
 	fn spans_the_parameters_of_the_label_it_renders() {
 		let index = index_with_embedded_stubs((3, 12));
 		let stubs = index.stubs.get().unwrap();
-		let signature = method_signatures(stubs, &reified(class::STR, &[]), "split")
+		let signature = method_signatures(stubs, &reified(class::STR, &[]), "split", Access::OnInstance)
 			.unwrap()
 			.remove(0);
 		let spans = signature
@@ -994,7 +1037,7 @@ mod tests {
 		let stubs = index.stubs.get().unwrap();
 		let list_of_str = reified(class::LIST, &[intern(class_type(class::STR))]);
 		assert_eq!(
-			attribute_of(stubs, &list_of_str, "pop"),
+			attribute_of(stubs, &list_of_str, "pop", Access::OnInstance),
 			Some(Type::PythonMethod(
 				intern(Type::Class(list_of_str.clone())),
 				"pop".into()
@@ -1002,10 +1045,10 @@ mod tests {
 			"a plain method becomes callable, not a value"
 		);
 		assert_eq!(
-			attribute_of(stubs, &reified(class::DATE, &[]), "year"),
+			attribute_of(stubs, &reified(class::DATE, &[]), "year", Access::OnInstance),
 			Some(class_type(class::INT))
 		);
-		assert_eq!(attribute_of(stubs, &list_of_str, "not_a_member"), None);
+		assert_eq!(attribute_of(stubs, &list_of_str, "not_a_member", Access::OnInstance), None);
 	}
 
 	#[test]

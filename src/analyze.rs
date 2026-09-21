@@ -28,7 +28,9 @@ use ts_macros::query;
 mod scope;
 mod stub_types;
 pub use scope::Scope;
-pub(crate) use stub_types::{Binding, Declaration, SourceNames, StubSignature, declaration_of, method_signatures};
+pub(crate) use stub_types::{
+	Access, Binding, Declaration, SourceNames, StubSignature, declaration_of, method_signatures,
+};
 
 pub fn type_cache() -> &'static TypeCache {
 	static CACHE: OnceLock<TypeCache> = OnceLock::new();
@@ -85,6 +87,8 @@ pub enum Type {
 	/// `odoo.http.request`
 	HttpRequest,
 	Class(ReifiedClass),
+	/// The class itself rather than an instance of it, e.g. `str`
+	ClassObject(ReifiedClass),
 	/// A bag of enumerated properties and their types
 	DictBag(Properties),
 	Tuple(Vec<TypeId>),
@@ -95,6 +99,12 @@ pub enum Type {
 /// A Python object class reified with its type arguments.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ReifiedClass(pub ClassId, pub TypeArguments);
+
+impl ReifiedClass {
+	pub fn of(qualified_name: &str) -> Self {
+		Self(ClassId::new(qualified_name), TypeArguments::default())
+	}
+}
 
 #[derive(Clone)]
 pub enum TypeArguments {
@@ -185,6 +195,7 @@ impl Debug for Type {
 			}
 			Type::Callable(returns) => f.debug_tuple("Callable").field(returns).finish(),
 			Type::HttpRequest => f.write_str("HttpRequest"),
+			Type::ClassObject(class) => f.debug_tuple("ClassObject").field(&Type::Class(class.clone())).finish(),
 			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => f.write_str(class.name()),
 			Type::Class(ReifiedClass(class, arguments)) => {
 				f.write_str(class.name())?;
@@ -218,6 +229,28 @@ impl Type {
 	}
 }
 
+impl Type {
+	/// The class a member is read from, and which side it is read from.
+	pub fn accessed_class(&self) -> Option<(&ReifiedClass, Access)> {
+		match self {
+			Type::Class(class) => Some((class, Access::OnInstance)),
+			Type::ClassObject(class) => Some((class, Access::OnClass)),
+			Type::Env
+			| Type::RefFn
+			| Type::ModelFn(_)
+			| Type::Model(_)
+			| Type::Super
+			| Type::Method(..)
+			| Type::PythonMethod(..)
+			| Type::Callable(_)
+			| Type::HttpRequest
+			| Type::DictBag(_)
+			| Type::Tuple(_)
+			| Type::Value => None,
+		}
+	}
+}
+
 pub mod class {
 	pub const STR: &str = "builtins.str";
 	pub const INT: &str = "builtins.int";
@@ -234,6 +267,7 @@ pub mod class {
 	pub const ITERABLE: &str = "typing.Iterable";
 	pub const ID: &str = "odoo.Id";
 
+	/// The classes an annotation may name without importing them.
 	pub fn qualify(name: &str) -> Option<&'static str> {
 		Some(match name {
 			"str" => STR,
@@ -248,6 +282,7 @@ pub mod class {
 			_ => return None,
 		})
 	}
+
 }
 
 fn class_of(qualified_name: &str, element: Option<TypeId>) -> Type {
@@ -495,7 +530,8 @@ impl Index {
 	}
 	pub fn type_of_range(&self, root: Node<'_>, range: ByteRange, contents: &str) -> Option<(TypeId, Scope)> {
 		// Phase 1: Determine the scope.
-		let (self_type, fn_scope, self_param) = determine_scope(root, contents, range.start.0)?;
+		let anchor = determine_scope(root, contents, range.start.0)?;
+		let body = anchor.body();
 
 		// Phase 2: Build the scope up to offset
 		// What contributes to a method scope's variables?
@@ -505,16 +541,22 @@ impl Index {
 		// 3. Parameters, e.g. self which always has a fixed type
 		// 4. Assignments (including walrus-assignment)
 		let mut scope = Scope::default();
-		let self_type = self_type.map(|type_| &contents[type_.byte_range().shrink(1)]);
-		if let Some(self_type) = self_type {
-			scope.insert(self_param.to_string(), _T!(Type::Model(self_type.into())));
-			scope.super_ = Some(self_param.into());
-		}
+		let self_type = match anchor {
+			ScopeAnchor::Method { model, receiver, .. } => {
+				let model = model.map(|model| &contents[model.byte_range().shrink(1)]);
+				if let Some(model) = model {
+					scope.insert(receiver.to_string(), _T!(Type::Model(model.into())));
+					scope.super_ = Some(receiver.into());
+				}
+				model
+			}
+			ScopeAnchor::Standalone(_) => None,
+		};
 
 		// special case: is this a property?
 		// TODO: fields
-		let node_at_cursor = fn_scope.descendant_for_byte_range(range.start.0, range.end.0)?;
-		if node_at_cursor.kind() == "identifier" && fn_scope.child_by_field_name("name") == Some(node_at_cursor) {
+		let node_at_cursor = body.descendant_for_byte_range(range.start.0, range.end.0)?;
+		if node_at_cursor.kind() == "identifier" && body.child_by_field_name("name") == Some(node_at_cursor) {
 			return Some((
 				_T!(Type::Method(
 					_I(self_type?).into(),
@@ -525,7 +567,7 @@ impl Index {
 		}
 
 		// Phase 3: With the proper context available, determine the type of the node.
-		self.type_of_node(Some(scope), fn_scope, range, contents)
+		self.type_of_node(Some(scope), body, range, contents)
 	}
 	pub fn type_of_node(
 		&self,
@@ -858,7 +900,8 @@ impl Index {
 				if key == "request" {
 					return Some(_T!(Type::HttpRequest));
 				}
-				None
+				// TODO: read an imported class through the file's own bindings, not just the ambient ones
+				self.ambient_class(key)
 			}
 			"assignment" => {
 				let rhs = node.python_nth_named_child::<1>()?;
@@ -1098,9 +1141,9 @@ impl Index {
 				}
 				"defaultdict" => {
 					let arg = dig!(call, [1].[0])?;
-					// TODO: consider more general functions and type ctors
-					if let Some(qualified_name) = class::qualify(&contents[arg.byte_range()]) {
-						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(_C!(qualified_name)))));
+					if let Some(Type::ClassObject(class)) = self.type_of(arg, scope, contents).map(|arg| _TR!(arg).clone())
+					{
+						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Class(class)))));
 					}
 					if arg.kind() != "lambda" {
 						return Some(_T!(_C!(class::DICT, _T!(Type::Value), _T!(Type::Value))));
@@ -1344,6 +1387,12 @@ impl Index {
 				let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
 				Some(_T!(returns))
 			}
+			Type::ClassObject(class) => {
+				let arguments = self.argument_types(call, scope, contents);
+				let returns =
+					stub_types::eval_declared_rtype(self.stubs.get()?, class.0.qualified_name(), &arguments)?;
+				Some(_T!(returns))
+			}
 			Type::Env | Type::HttpRequest | Type::Value | Type::Class(..) | Type::DictBag(..) | Type::Tuple(..) => None,
 		}
 	}
@@ -1426,13 +1475,17 @@ impl Index {
 		}
 		.map(|it| _T!(it))
 	}
+	fn ambient_class(&self, name: &str) -> Option<TypeId> {
+		let qualified_name = format!("builtins.{name}");
+		let stubs = self.stubs.get()?;
+		matches!(stub_types::declaration_of(stubs, &qualified_name)?, Declaration::Class(_))
+			.then(|| _T!(Type::ClassObject(ReifiedClass::of(&qualified_name))))
+	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
 		let Some(model) = self.try_resolve_model(type_, scope) else {
-			let Type::Class(class) = type_ else {
-				return None;
-			};
-			return stub_types::attribute_of(self.stubs.get()?, class, attr);
+			let (class, access) = type_.accessed_class()?;
+			return stub_types::attribute_of(self.stubs.get()?, class, attr, access);
 		};
 		let model_entry = self.models.populate_properties(model, &[])?;
 		if let Some(attr_key) = _G(attr)
@@ -1521,6 +1574,9 @@ impl Index {
 					}
 				})
 			}
+			Type::ClassObject(class) => Some(fomat! {
+				"type[" (self.type_display_indent(_T!(Type::Class(class.clone())), indent).as_deref().unwrap_or("Unknown")) "]"
+			}),
 			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => Some(class.name().to_string()),
 			Type::Class(ReifiedClass(class, arguments)) => Some(fomat! {
 				(class.name()) "["
@@ -1598,7 +1654,7 @@ impl Index {
 		parameters: Option<(Vec<ImStr>, Scope)>,
 	) -> Option<TypeId> {
 		_ = self.models.populate_properties(model.into(), &[]);
-		let mut model_entry = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+		let mut model_entry = self.models.get_mut_blocking(&model, loc!())?;
 		let method_obj = model_entry.methods.as_mut()?.get_mut(&method)?;
 
 		if method_obj
@@ -1610,7 +1666,7 @@ impl Index {
 		}
 
 		defer! {
-			if let Some(model_entry) = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))
+			if let Some(model_entry) = self.models.get_mut_blocking(&model, loc!())
 				&& let Some(methods) = model_entry.methods.as_ref()
 				&& let Some(method) = methods.get(&method)
 			{
@@ -1630,7 +1686,7 @@ impl Index {
 
 		// Drop `model_entry` before the `?` may early-return: locals drop in reverse
 		// declaration order, so an early return here would otherwise run the `defer!`
-		// (which re-locks `self.models.get_mut(&model)`) while `model_entry` is still
+		// (which re-locks `self.models.get_mut_blocking(&model, loc!())`) while `model_entry` is still
 		// held — a reentrant same-key deadlock.
 		let location = method_obj.locations.first().cloned();
 		drop(model_entry);
@@ -1683,10 +1739,13 @@ impl Index {
 			node.parent().is_some_and(is_block_of_class)
 		}
 
-		let (_, fn_scope, self_param) = determine_scope(ast.root_node(), &contents, end_offset.0)?;
+		let (receiver, fn_scope) = match determine_scope(ast.root_node(), &contents, end_offset.0)? {
+			ScopeAnchor::Method { receiver, body, .. } => (receiver, body),
+			ScopeAnchor::Standalone(_) => return None,
+		};
 		let self_model = Type::Model(_R(model).into());
-		scope.super_ = Some(self_param.into());
-		scope.insert(self_param.to_string(), _T!(self_model.clone()));
+		scope.super_ = Some(receiver.into());
+		scope.insert(receiver.to_string(), _T!(self_model.clone()));
 		let offset = fn_scope.end_byte();
 		let type_ = declared_rtype(fn_scope, &contents, &self_model).or_else(|| {
 			Self::walk_scope(fn_scope, Some(scope), |scope, node| {
@@ -1712,7 +1771,7 @@ impl Index {
 			.1
 		});
 
-		let mut model = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+		let mut model = self.models.get_mut_blocking(&model, loc!())?;
 		let method = Arc::make_mut(model.methods.as_mut()?.get_mut(&method)?);
 
 		let docstring = Self::parse_method_docstring(fn_scope, &contents)
@@ -1816,9 +1875,9 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type, nam
 				.unwrap_or_default();
 			let generic = &contents[generic.byte_range()];
 			match generic.rsplit('.').next()? {
-				generic @ ("list" | "set" | "frozenset") => {
-					Some(class_of(class::qualify(generic)?, arguments.first().copied()))
-				}
+				"list" => Some(class_of(class::LIST, arguments.first().copied())),
+				"set" => Some(class_of(class::SET, arguments.first().copied())),
+				"frozenset" => Some(class_of(class::FROZENSET, arguments.first().copied())),
 				"Iterable" | "Iterator" | "Sequence" => Some(class_of(class::ITERABLE, arguments.first().copied())),
 				"dict" if arguments.len() == 2 => Some(_C!(class::DICT, arguments[0], arguments[1])),
 				"tuple" => Some(Type::Tuple(arguments)),
@@ -1926,27 +1985,63 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[Fu
 	)
 }
 
+/// The block whose bindings are visible at an offset.
+pub enum ScopeAnchor<'out, 'node> {
+	/// A function inside a class body, bound to the class through its first parameter.
+	Method {
+		/// The `_name` or `_inherit` of the class, when it declares a model.
+		model: Option<Node<'node>>,
+		receiver: &'out str,
+		body: Node<'node>,
+	},
+	/// A function outside any class body, or the module itself.
+	Standalone(Node<'node>),
+}
+
+impl<'node> ScopeAnchor<'_, 'node> {
+	pub fn body(&self) -> Node<'node> {
+		match self {
+			ScopeAnchor::Method { body, .. } => *body,
+			ScopeAnchor::Standalone(body) => *body,
+		}
+	}
+}
+
 pub fn determine_scope<'out, 'node>(
 	node: Node<'node>,
 	contents: &'out str,
 	offset: usize,
-) -> Option<(Option<Node<'node>>, Node<'node>, &'out str)> {
-	let mut fn_scope = deepest_node_at(node, offset);
-	while !(fn_scope.kind() == "function_definition" && is_method_of_class(fn_scope)) {
-		fn_scope = fn_scope.parent()?;
+) -> Option<ScopeAnchor<'out, 'node>> {
+	let mut enclosing = deepest_node_at(node, offset);
+	let mut outermost_function = None;
+	loop {
+		if enclosing.kind() == "function_definition" {
+			if let Some(method) = method_anchor(enclosing, contents) {
+				return Some(method);
+			}
+			outermost_function = Some(enclosing);
+		}
+		let Some(parent) = enclosing.parent() else {
+			return Some(ScopeAnchor::Standalone(outermost_function.unwrap_or(enclosing)));
+		};
+		enclosing = parent;
 	}
+}
 
-	let self_param = dig!(fn_scope, :parameters.identifier)?;
-	let mut class = fn_scope.parent()?;
+fn method_anchor<'out, 'node>(function: Node<'node>, contents: &'out str) -> Option<ScopeAnchor<'out, 'node>> {
+	if !is_method_of_class(function) {
+		return None;
+	}
+	let receiver = dig!(function, :parameters.identifier)?;
+	let mut class = function.parent()?;
 	while class.kind() != "class_definition" {
 		class = class.parent()?;
 	}
-
-	Some((
-		model_name_of_class(class, contents),
-		fn_scope,
-		&contents[self_param.byte_range()],
-	))
+	Some(ScopeAnchor::Method {
+		model: model_name_of_class(class, contents),
+		receiver: &contents[receiver.byte_range()],
+		body: function,
+	})
 }
 
 #[cfg(test)]
@@ -2113,6 +2208,66 @@ class Foo(models.Model):
 			.unwrap();
 		super::determine_scope(ast.root_node(), contents, fn_start.0)
 			.unwrap_or_else(|| panic!("{}", fn_scope.to_sexp()));
+	}
+
+	#[test]
+	fn types_an_ambient_class_as_the_class_itself() {
+		let index = index_with_embedded_stubs((3, 12));
+		let mut parser = Parser::new();
+		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+
+		let mut type_at = |contents: &str, needle: &str| {
+			let ast = parser.parse(contents, None).unwrap();
+			let start = contents.rfind(needle).unwrap();
+			let range = (ByteOffset(start)..ByteOffset(start + needle.len())).into();
+			let (type_, _) = index.type_of_range(ast.root_node(), range, contents)?;
+			index.type_display(type_)
+		};
+
+		assert_eq!(type_at("def f():\n\tstr\n", "str").as_deref(), Some("type[str]"));
+		assert_eq!(
+			type_at("def f():\n\tValueError\n", "ValueError").as_deref(),
+			Some("type[ValueError]"),
+			"every builtin class, not a hardcoded few"
+		);
+		assert_eq!(type_at("def f():\n\tlen\n", "len"), None, "a builtin function is not a class");
+		assert_eq!(type_at("def f():\n\tnot_a_name\n", "not_a_name"), None);
+		assert_eq!(
+			type_at("def f():\n\tstr()\n", "str()").as_deref(),
+			Some("str"),
+			"calling the class builds an instance"
+		);
+	}
+
+	#[test]
+	fn types_a_name_outside_any_class() {
+		let index = index_with_embedded_stubs((3, 12));
+		let mut parser = Parser::new();
+		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+
+		let mut type_at = |contents: &str, needle: &str| {
+			let ast = parser.parse(contents, None).unwrap();
+			let start = contents.rfind(needle).unwrap();
+			let range = (ByteOffset(start)..ByteOffset(start + needle.len())).into();
+			let (type_, _) = index.type_of_range(ast.root_node(), range, contents)?;
+			index.type_display(type_)
+		};
+
+		assert_eq!(
+			type_at("def helper():\n\tgreeting = 'hi'\n\tgreeting\n", "greeting").as_deref(),
+			Some("str"),
+			"a plain function"
+		);
+		assert_eq!(
+			type_at("def outer():\n\tcount = 1\n\tdef inner():\n\t\tcount\n", "count").as_deref(),
+			Some("int"),
+			"a function nested in a plain function"
+		);
+		assert_eq!(
+			type_at("names = ['a']\nnames\n", "names").as_deref(),
+			Some("list[str]"),
+			"module level"
+		);
 	}
 
 	#[test]

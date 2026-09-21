@@ -69,6 +69,13 @@ async fn fixture_test(
 	});
 
 	// <!> compare and run
+	for path in expected.keys() {
+		open_document(&mut server, path);
+	}
+	for path in expected.keys() {
+		settle_document(server.clone(), path).await;
+	}
+
 	let mut expected: FuturesUnordered<_> = expected
 		.into_iter()
 		.map(|(path, expected)| gather_expecteds(server.clone(), path, expected))
@@ -251,6 +258,70 @@ async fn completes_an_unimported_stdlib_name(
 		offered.text_edit
 	);
 	assert_eq!(offered.additional_text_edits.as_deref(), Some([expected].as_slice()));
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::inside_a_method("zester.py", 8, 23)]
+#[case::outside_any_class("sifter.py", 2, 20)]
+#[case::on_the_class_itself("grater.py", 1, 18)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn completes_a_member_of_a_stub_class(#[case] file: &str, #[case] line: u32, #[case] character: u32) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_auto_import");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("bakery").join("models").join(file);
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let items = match completions {
+		Some(CompletionResponse::List(list)) => list.items,
+		Some(CompletionResponse::Array(items)) => items,
+		None => vec![],
+	};
+	let offered = items.iter().find(|item| item.label == "split").unwrap_or_else(|| {
+		panic!(
+			"split was not offered, got {:?}",
+			items.iter().map(|item| &item.label).collect::<Vec<_>>()
+		)
+	});
+	assert_eq!(offered.kind, Some(CompletionItemKind::FUNCTION));
+	assert_eq!(offered.detail.as_deref(), Some("builtins.str"));
+	assert!(
+		items.iter().all(|item| !item.label.starts_with('_')),
+		"dunders leaked into the list"
+	);
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
@@ -756,13 +827,11 @@ async fn concurrent_open_stays_responsive(#[case] fixture: &str) {
 	_ = server.exit(());
 }
 
-async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, expected: Expected) -> Vec<String> {
-	let text = match std::fs::read_to_string(&path) {
-		Ok(t) => t,
-		Err(e) => panic!("Failed to read {}: {e}", path.display()),
+fn open_document(server: &mut async_lsp::ServerSocket, path: &Path) {
+	let text = match std::fs::read_to_string(path) {
+		Ok(text) => text,
+		Err(err) => panic!("Failed to read {}: {err}", path.display()),
 	};
-	let mut diffs = vec![];
-
 	let language_id = match path.extension().unwrap().to_string_lossy().as_ref() {
 		"py" => "python",
 		"xml" => "xml",
@@ -770,17 +839,35 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 		unk => panic!("unknown file extension {unk}"),
 	}
 	.to_string();
-
-	let uri = Url::from_file_path(&path).unwrap();
-
 	_ = server.did_open(DidOpenTextDocumentParams {
 		text_document: TextDocumentItem {
-			uri: uri.clone(),
+			uri: Url::from_file_path(path).unwrap(),
 			language_id,
 			version: 1,
 			text,
 		},
 	});
+}
+
+/// Every assertion below reads an index the other documents are still filling, so each open is
+/// waited out before any of them is asked anything.
+async fn settle_document(mut server: async_lsp::ServerSocket, path: &Path) {
+	_ = server
+		.hover(HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier {
+					uri: Url::from_file_path(path).unwrap(),
+				},
+				position: Position::default(),
+			},
+			work_done_progress_params: Default::default(),
+		})
+		.await;
+}
+
+async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, expected: Expected) -> Vec<String> {
+	let mut diffs = vec![];
+	let uri = Url::from_file_path(&path).unwrap();
 
 	let diags = server
 		.document_diagnostic(DocumentDiagnosticParams {

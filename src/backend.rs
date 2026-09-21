@@ -22,7 +22,8 @@ use tower_lsp_server::ls_types::*;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use crate::analyze::{
-	Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, method_signatures, type_cache,
+	Access, Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, method_signatures,
+	type_cache,
 };
 use crate::prelude::*;
 
@@ -33,7 +34,7 @@ use crate::model::{Field, FieldKind, Method, ModelEntry, ModelLocation, ModelNam
 use crate::python::top_level_stmt;
 use crate::record::Record;
 use crate::utils::{MaxVec, Semaphore, strict_canonicalize, to_display_path};
-use crate::{errloc, format_loc, some};
+use crate::{await_did_open_document, errloc, format_loc, loc, some};
 
 #[derive(Deref)]
 pub struct Backend {
@@ -299,8 +300,7 @@ impl Backend {
 		{
 			let mut document = self
 				.documents
-				.try_get_mut(params.uri.path().as_str())
-				.expect(format_loc!("deadlock"))
+				.get_mut_blocking(params.uri.path().as_str(), loc!())
 				.expect(format_loc!("(on_change) did not build document"));
 			match &params.text {
 				Text::Full(full) => {
@@ -324,7 +324,7 @@ impl Backend {
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let mut document = self.documents.get_mut(params.uri.path().as_str()).unwrap();
+				let mut document = self.documents.get_mut_blocking(params.uri.path().as_str(), loc!()).unwrap();
 				let old_rope = params.old_rope.clone();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
@@ -346,7 +346,7 @@ impl Backend {
 					let mut diagnostics = vec![];
 					self.diagnose_xml(&file_path, slice, &mut diagnostics);
 					self.documents
-						.get_mut(params.uri.path().as_str())
+						.get_mut_blocking(params.uri.path().as_str(), loc!())
 						.unwrap()
 						.diagnostics_cache = diagnostics;
 				}
@@ -406,8 +406,7 @@ impl Backend {
 	) -> anyhow::Result<()> {
 		let ast = self
 			.ast_map
-			.try_get_mut(uri.path().as_str())
-			.expect(format_loc!("deadlock"));
+			.get_mut_blocking(uri.path().as_str(), loc!());
 		let ast = match (text, ast) {
 			(Text::Full(full), _) => parser.parse(full, None),
 			(Text::Delta(delta), Some(mut ast)) => {
@@ -611,12 +610,13 @@ impl Backend {
 		}
 	}
 
-	#[allow(clippy::unused_async)] // reason: custom method
 	pub async fn debug_inspect_type(
 		&self,
 		params: TextDocumentPositionParams,
 	) -> tower_lsp_server::jsonrpc::Result<Option<String>> {
+		self.root_setup.wait(loc!()).await;
 		let uri = &params.text_document.uri;
+		await_did_open_document!(self, uri.path().as_str());
 		let rope = {
 			let document = some!(self.documents.get(uri.path().as_str()));
 			document.rope.clone()
@@ -934,8 +934,8 @@ impl Index {
 
 		Some(())
 	}
-	pub fn stub_docstring(&self, class: &ReifiedClass, method: &str) -> Option<String> {
-		let overloads = method_signatures(self.stubs.get()?, class, method)?;
+	pub fn stub_docstring(&self, class: &ReifiedClass, method: &str, access: Access) -> Option<String> {
+		let overloads = method_signatures(self.stubs.get()?, class, method, access)?;
 		Some(signature_docstring("method", &overloads.into_iter().next()?))
 	}
 	pub fn declared_docstring(&self, qualified_name: &str) -> Option<String> {
@@ -1006,8 +1006,8 @@ impl Index {
 		range: Option<Range>,
 	) -> anyhow::Result<Option<Hover>> {
 		if let Type::PythonMethod(receiver, method) = type_cache().resolve(type_)
-			&& let Type::Class(class) = type_cache().resolve(receiver)
-			&& let Some(value) = self.stub_docstring(class, method)
+			&& let Some((class, access)) = type_cache().resolve(receiver).accessed_class()
+			&& let Some(value) = self.stub_docstring(class, method, access)
 		{
 			return Ok(Some(Hover {
 				range,
@@ -1042,7 +1042,7 @@ impl Index {
 			.and_then(|raw| serde_json::from_value(raw).ok())?;
 		let field = _G(&completion.label)?;
 		let model = _G(model)?;
-		let mut entry = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+		let mut entry = self.models.get_mut_blocking(&model, loc!())?;
 		let fields = entry.fields.as_mut()?;
 		let field_entry = fields.get(&field).cloned()?;
 		drop(entry);

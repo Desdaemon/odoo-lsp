@@ -5,7 +5,7 @@ use ropey::RopeSlice;
 use tower_lsp_server::ls_types::*;
 use tree_sitter::Node;
 
-use crate::analyze::SourceNames;
+use crate::analyze::{ReifiedClass, SourceNames};
 use crate::backend::Backend;
 use crate::utils::{ByteOffset, MaxVec, NodeExt, RangeExt, rope_conv};
 
@@ -77,6 +77,25 @@ impl Backend {
 		);
 		Some(completion_list(items))
 	}
+	pub(super) fn complete_class_member(
+		&self,
+		class: &ReifiedClass,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		rope: RopeSlice<'_>,
+		limit: usize,
+	) -> Option<CompletionResponse> {
+		let stubs = self.index.stubs.get()?;
+		let qualified_name = class.0.qualified_name();
+		let (module, class) = qualified_name.rsplit_once('.')?;
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let mut items = MaxVec::new(limit);
+		items.extend(
+			(stubs.members_of_class(module, class, needle).iter())
+				.map(|member| export_item(member, range, qualified_name.to_string(), None)),
+		);
+		Some(completion_list(items))
+	}
 	pub(super) fn complete_importable_name(
 		&self,
 		needle: &str,
@@ -123,7 +142,7 @@ pub(super) fn completion_list(items: MaxVec<CompletionItem>) -> CompletionRespon
 	})
 }
 
-fn export_item(export: &ExportedName, range: Range, detail: String, import: Option<Vec<TextEdit>>) -> CompletionItem {
+pub(super) fn export_item(export: &ExportedName, range: Range, detail: String, import: Option<Vec<TextEdit>>) -> CompletionItem {
 	let called = matches!(export.kind, ExportKind::Class | ExportKind::Function);
 	CompletionItem {
 		label: export.name.to_string(),

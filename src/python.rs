@@ -234,6 +234,8 @@ enum Receiver<'a> {
 		module: Cow<'a, str>,
 		import: Option<&'a str>,
 	},
+	/// Anything else the stubs describe, e.g. `"text".` or `str.`
+	Value(TypeId),
 }
 
 impl Backend {
@@ -252,7 +254,8 @@ impl Backend {
 					Receiver::Module { module, import: None } => {
 						Some(Cow::Owned(format!("{module}.{}", &contents[name.byte_range()])))
 					}
-					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) => None,
+					// TODO: name a member of a value by the class that declares it
+					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) | Receiver::Value(_) => None,
 				}
 			}
 			SpelledName::Bare(name) => names.qualified_declaration(&contents[name.byte_range()]),
@@ -266,10 +269,18 @@ impl Backend {
 		contents: &str,
 		names: &'a SourceNames,
 	) -> Option<Receiver<'a>> {
-		if let Some(model) = (self.index).model_of_range(root, receiver.byte_range().map_unit(ByteOffset), contents) {
+		let typed = (self.index).type_of_range(root, receiver.byte_range().map_unit(ByteOffset), contents);
+		if let Some((type_, scope)) = &typed
+			&& let Some(model) = (self.index).try_resolve_model(type_cache().resolve(*type_), scope)
+		{
 			return Some(Receiver::Model(_R(model)));
 		}
-		let path = path?;
+		if let Some(module) = path.and_then(|path| self.module_receiver(path, names)) {
+			return Some(module);
+		}
+		Some(Receiver::Value(typed?.0))
+	}
+	fn module_receiver<'a>(&self, path: &'a str, names: &'a SourceNames) -> Option<Receiver<'a>> {
 		match names.binding_of_head(path) {
 			Binding::Imported(module) => Some(Receiver::Module { module, import: None }),
 			Binding::Declared => None,
@@ -480,12 +491,7 @@ impl Backend {
 			match model.type_ {
 				ModelType::Base { name, ancestors } => {
 					let model_key = _G(&name).unwrap();
-					let mut entry = self
-						.index
-						.models
-						.try_get_mut(&model_key)
-						.expect(format_loc!("deadlock"))
-						.unwrap();
+					let mut entry = self.index.models.get_mut_blocking(&model_key, loc!()).unwrap();
 					entry
 						.ancestors
 						.extend(ancestors.into_iter().map(|sym| ModelName::from(_I(&sym))));
@@ -890,7 +896,8 @@ impl Backend {
 				receiver, path, member, ..
 			} => match self.receiver_of(receiver, path, root, &contents, &names) {
 				Some(Receiver::Model(model)) => self.index.jump_def_property_name(member, model),
-				Some(Receiver::Module { .. }) | None => Ok(None),
+				// TODO: jump to the stub that declares a value's member
+				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => Ok(None),
 			},
 			CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
 		}
@@ -1102,7 +1109,7 @@ impl Backend {
 				receiver, path, member, ..
 			} => match self.receiver_of(receiver, path, root, &contents, &names) {
 				Some(Receiver::Model(model)) => self.index.method_references(member, model),
-				Some(Receiver::Module { .. }) | None => Ok(None),
+				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => Ok(None),
 			},
 			CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
 		}
@@ -1316,7 +1323,7 @@ impl Backend {
 					let lsp_range = Some(rope_conv(replaced.map_unit(ByteOffset), rope));
 					return self.index.hover_property_name(member, model, lsp_range);
 				}
-				Some(Receiver::Module { .. }) | None => {}
+				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => {}
 			},
 			Some(CursorSite::Import { .. } | CursorSite::Name { .. }) | None => {}
 		}
@@ -1458,11 +1465,13 @@ impl Backend {
 		let stubs = self.index.stubs.get()?;
 		let overloads = match type_cache().resolve(callee) {
 			Type::PythonMethod(receiver, method) => {
-				let Type::Class(class) = type_cache().resolve(receiver) else {
-					return None;
-				};
-				method_signatures(stubs, class, method)?
+				let (class, access) = type_cache().resolve(receiver).accessed_class()?;
+				method_signatures(stubs, class, method, access)?
 			}
+			Type::ClassObject(class) => match declaration_of(stubs, class.0.qualified_name())? {
+				Declaration::Class(overloads) | Declaration::Function(overloads) => overloads,
+				Declaration::Module(_) | Declaration::Variable(_) => return None,
+			},
 			// TODO: sign an instance by its `__call__`, and a callable binding by what it was annotated with
 			Type::Class(..)
 			| Type::Callable(_)

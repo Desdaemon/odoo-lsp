@@ -11,7 +11,6 @@ use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
 use dashmap::mapref::one::RefMut;
-use dashmap::try_result::TryResult;
 use derive_more::{Deref, DerefMut};
 use qp_trie::Trie;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -76,6 +75,7 @@ pub struct ModelEntry {
 	pub properties_by_prefix: qp_trie::Trie<&'static [u8], PropertyKind>,
 	pub docstring: Option<ImStr>,
 	pub deleted: bool,
+	pub properties_outdated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +398,7 @@ impl ModelIndex {
 					let name = _I(base).into();
 					by_prefix.insert(base.clone(), name);
 					let mut entry = self.entry(name).or_default();
+					entry.properties_outdated = true;
 					if entry.base.is_none() || replace {
 						entry.base = Some(ModelLocation(
 							MinLoc {
@@ -431,7 +432,8 @@ impl ModelIndex {
 					if replace {
 						for inherit in inherits {
 							let Some(inherit) = _G(inherit) else { continue };
-							if let Some(mut entry) = self.try_get_mut(&inherit).expect(format_loc!("deadlock")) {
+							if let Some(mut entry) = self.get_mut_blocking(&inherit, loc!()) {
+								entry.properties_outdated = true;
 								entry.descendants.retain(|loc| loc.0.path != path)
 							}
 						}
@@ -439,6 +441,7 @@ impl ModelIndex {
 					if let Some((primary, ancestors)) = inherits.split_first() {
 						let inherit = _I(primary).into();
 						let mut entry = self.entry(inherit).or_default();
+						entry.properties_outdated = true;
 						entry.descendants.push(ModelLocation(
 							MinLoc {
 								path,
@@ -464,19 +467,15 @@ impl ModelIndex {
 		model: ModelName,
 		locations_filter: &[PathSymbol],
 	) -> Option<RefMut<'model, ModelName, ModelEntry>> {
-		let mut entry = match self.try_get_mut(&model) {
-			TryResult::Present(entry) => entry,
-			TryResult::Absent => {
-				return None;
-			}
-			TryResult::Locked => {
-				cold_path();
-				panic!("{} deadlock on model {}", loc!(), _R(model));
-			}
-		};
-		if likely(entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
+		let mut entry = self.get_mut_blocking(&model, loc!())?;
+		let outdated = core::mem::take(&mut entry.properties_outdated);
+		if likely(!outdated && entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
 			return Some(entry);
 		}
+		let locations_filter = match outdated {
+			true => &[][..],
+			false => locations_filter,
+		};
 		let t0 = std::time::Instant::now();
 		let locations = entry.base.iter().chain(&entry.descendants).cloned().collect::<Vec<_>>();
 
@@ -632,9 +631,9 @@ impl ModelIndex {
 			});
 
 		let ancestors = entry.ancestors.to_vec();
-		let mut out_fields = entry.fields.take().unwrap_or_default();
-		let mut out_methods = entry.methods.take().unwrap_or_default();
-		let mut properties_set = core::mem::take(&mut entry.properties_by_prefix);
+		let mut out_fields = entry.fields.clone().unwrap_or_default();
+		let mut out_methods = entry.methods.clone().unwrap_or_default();
+		let mut properties_set = entry.properties_by_prefix.clone();
 
 		if !locations_filter.is_empty() {
 			// fields and methods might have been deleted
@@ -755,7 +754,7 @@ impl ModelIndex {
 			out_methods.len(),
 			t0.elapsed().as_millis(),
 		);
-		let mut entry = self.try_get_mut(&model).expect(format_loc!("deadlock")).unwrap();
+		let mut entry = self.get_mut_blocking(&model, loc!()).unwrap();
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
 		entry.properties_by_prefix = properties_set;
@@ -851,7 +850,7 @@ impl ModelIndex {
 				let field_model = self.resolve_related_field(related_key.into(), field_model)?;
 
 				kind = FieldKind::Relational(field_model);
-				let mut model_entry = self.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+				let mut model_entry = self.get_mut_blocking(&model, loc!())?;
 				let Some(field) = Arc::get_mut(model_entry.fields.as_mut()?.get_mut(&field)?) else {
 					// Field is already used elsewhere, don't modify it.
 					return Some(field_model);

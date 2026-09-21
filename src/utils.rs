@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dashmap::try_result::TryResult;
 use ropey::RopeSlice;
 use tower_lsp_server::ls_types::*;
 use tracing::warn;
@@ -517,23 +516,6 @@ impl<T> std::ops::Deref for MaxVec<T> {
 	}
 }
 
-pub trait TryResultExt {
-	type Result: Sized;
-	/// Panics if this is [`TryResult::Locked`].
-	fn expect(self, msg: &str) -> Option<Self::Result>;
-}
-
-impl<T: Sized> TryResultExt for TryResult<T> {
-	type Result = T;
-	fn expect(self, msg: &str) -> Option<Self::Result> {
-		match self {
-			TryResult::Present(item) => Some(item),
-			TryResult::Absent => None,
-			TryResult::Locked => panic!("{msg}"),
-		}
-	}
-}
-
 #[cfg(test)]
 pub fn init_for_test() {
 	use std::sync::Once;
@@ -844,6 +826,36 @@ impl NodeExt for Node<'_> {
 		}
 
 		None
+	}
+}
+
+/// Waits out a shard held by another handler; a hold this long is a genuine deadlock.
+const CONTENTION_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
+pub trait ContendedMap<K, V> {
+	fn get_mut_blocking<Q>(&self, key: &Q, ctx: &str) -> Option<dashmap::mapref::one::RefMut<'_, K, V>>
+	where
+		K: core::borrow::Borrow<Q>,
+		Q: core::hash::Hash + Eq + ?Sized;
+}
+
+impl<K: core::hash::Hash + Eq + Clone, V> ContendedMap<K, V> for dashmap::DashMap<K, V> {
+	fn get_mut_blocking<Q>(&self, key: &Q, ctx: &str) -> Option<dashmap::mapref::one::RefMut<'_, K, V>>
+	where
+		K: core::borrow::Borrow<Q>,
+		Q: core::hash::Hash + Eq + ?Sized,
+	{
+		let deadline = std::time::Instant::now() + CONTENTION_TIMEOUT;
+		loop {
+			match self.try_get_mut(key) {
+				dashmap::try_result::TryResult::Present(entry) => return Some(entry),
+				dashmap::try_result::TryResult::Absent => return None,
+				dashmap::try_result::TryResult::Locked if std::time::Instant::now() < deadline => {
+					std::thread::yield_now()
+				}
+				dashmap::try_result::TryResult::Locked => panic!("{ctx} deadlock"),
+			}
+		}
 	}
 }
 

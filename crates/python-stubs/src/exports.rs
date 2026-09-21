@@ -343,16 +343,19 @@ fn within(package: &str, module: &str) -> bool {
 	(module.strip_prefix(package)).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-fn kind_of(symbol: &Symbol) -> Option<ExportKind> {
+pub(crate) fn kind_of(symbol: &Symbol) -> Option<ExportKind> {
 	match symbol {
 		Symbol::Class(_) => Some(ExportKind::Class),
+		Symbol::Functions(overloads) if overloads.iter().any(|function| function.is_property()) => {
+			Some(ExportKind::Variable)
+		}
 		Symbol::Functions(_) => Some(ExportKind::Function),
 		Symbol::Variable(_) | Symbol::Alias(_) => Some(ExportKind::Variable),
 		Symbol::TypeVar(_) => None,
 	}
 }
 
-fn is_public(name: &str) -> bool {
+pub(crate) fn is_public(name: &str) -> bool {
 	!name.starts_with('_')
 }
 

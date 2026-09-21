@@ -9,7 +9,7 @@ use crate::index::{_R, Index};
 use crate::prelude::*;
 
 use crate::{
-	analyze::{FORM_METHODS, Scope, Type, determine_scope},
+	analyze::{FORM_METHODS, Scope, ScopeAnchor, Type, determine_scope},
 	backend::Backend,
 	model::{ModelName, ResolveMappedError},
 };
@@ -313,18 +313,19 @@ impl Backend {
 	) {
 		// Most of these steps are similar to what is done inside model_of_range.
 		let offset = node.start_byte();
-		let Some((self_type, fn_scope, self_param)) = determine_scope(root, contents, offset) else {
-			return;
+		let (model, receiver, fn_scope) = match determine_scope(root, contents, offset) {
+			Some(ScopeAnchor::Method { model, receiver, body }) => (model, receiver, body),
+			Some(ScopeAnchor::Standalone(_)) | None => return,
+		};
+		let model = match model {
+			Some(model) => &contents[model.byte_range().shrink(1)],
+			None => return,
 		};
 		let mut scope = Scope::default();
-		let self_type = match self_type {
-			Some(type_) => &contents[type_.byte_range().shrink(1)],
-			None => "",
-		};
-		scope.super_ = Some(self_param.into());
+		scope.super_ = Some(receiver.into());
 		scope.insert(
-			self_param.to_string(),
-			type_cache().get_or_intern(Type::Model(self_type.into())),
+			receiver.to_string(),
+			type_cache().get_or_intern(Type::Model(model.into())),
 		);
 		let scope_end = fn_scope.end_byte();
 		Index::walk_scope(fn_scope, Some(scope), |scope, node| {

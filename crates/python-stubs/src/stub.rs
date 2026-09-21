@@ -113,15 +113,17 @@ pub enum Symbol {
 	TypeVar(Declaration),
 }
 
+impl Function {
+	pub fn is_property(&self) -> bool {
+		self.decorators.iter().any(|decorator| &**decorator == "property")
+	}
+}
+
 impl Symbol {
 	pub fn declared_type(&self) -> Option<&TypeExpr> {
 		match self {
 			Symbol::Variable(declaration) | Symbol::Alias(declaration) => declaration.type_expr.as_ref(),
-			Symbol::Functions(overloads) => overloads
-				.iter()
-				.find(|function| function.decorators.iter().any(|decorator| &**decorator == "property"))?
-				.returns
-				.as_ref(),
+			Symbol::Functions(overloads) => overloads.iter().find(|function| function.is_property())?.returns.as_ref(),
 			Symbol::Class(_) | Symbol::TypeVar(_) => None,
 		}
 	}
