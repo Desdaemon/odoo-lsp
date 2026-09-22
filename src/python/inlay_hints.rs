@@ -156,7 +156,9 @@ impl Index {
 				_ => {}
 			}
 			let Some(name) = names.next() else { break };
-			if contents[argument.byte_range()] != **name {
+			let spelled = &contents[argument.byte_range()];
+			let member = spelled.rsplit_once('.').map_or(spelled, |(_, member)| member);
+			if member != &**name {
 				hints.push((
 					ByteOffset(argument.start_byte()),
 					InlayHintKind::PARAMETER,
