@@ -400,7 +400,7 @@ pub trait Erase {
 	fn erase(&self) -> core::ops::Range<usize>;
 	fn intersects(&self, other: core::ops::Range<usize>) -> bool {
 		let this = self.erase();
-		this.end >= other.start || this.start < other.end
+		this.start < other.end && this.end > other.start
 	}
 }
 

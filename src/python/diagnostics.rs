@@ -52,9 +52,6 @@ impl Backend {
 			debug!("Clearing all diagnostics - no damage zone");
 			diagnostics.clear();
 		}
-		let in_active_root =
-			|range: core::ops::Range<usize>| damage_zone.as_ref().map(|zone| zone.intersects(range)).unwrap_or(true);
-
 		let module = self.index.find_module_of(Path::new(path));
 
 		// Diagnose missing imports
@@ -78,10 +75,6 @@ impl Backend {
 			for capture in match_.captures {
 				match PyCompletions::from(capture.index) {
 					Some(PyCompletions::XmlId) => {
-						if !in_active_root(capture.node.byte_range()) {
-							continue;
-						}
-
 						let range = capture.node.byte_range().shrink(1);
 						let mut slice = &contents[range.clone()];
 
@@ -208,9 +201,6 @@ impl Backend {
 						MappedSite::Argument,
 					),
 					Some(PyCompletions::Scope) => {
-						if !in_active_root(capture.node.byte_range()) {
-							continue;
-						}
 						self.diagnose_python_scope(root, capture.node, &contents, diagnostics, path);
 					}
 					Some(PyCompletions::Request)
