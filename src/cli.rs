@@ -345,7 +345,7 @@ fn init(addons_path: &[&str], output: Option<&str>) -> anyhow::Result<()> {
 #[cfg(feature = "self-update")]
 fn self_update(nightly: bool) -> anyhow::Result<()> {
 	use odoo_lsp::GIT_VERSION;
-	use self_update::{Status, backends::github};
+	use self_update::backends::github;
 
 	const _: () = {
 		if option_env!("CI").is_some() {
@@ -366,23 +366,24 @@ fn self_update(nightly: bool) -> anyhow::Result<()> {
 			.repo_owner("Desdaemon")
 			.repo_name("odoo-lsp")
 			.build()?
-			.fetch()?;
-		releases.sort_unstable_by(|a, z| z.date.cmp(&a.date));
+			.fetch()?
+			.into_vec();
+		releases.sort_unstable_by(|a, z| z.date().cmp(a.date()));
 		if GIT_VERSION.starts_with("nightly") {
-			releases.retain(|rel| rel.version.as_str() > GIT_VERSION);
+			releases.retain(|rel| rel.version() > GIT_VERSION);
 		}
-		if let Some(latest_nightly) = releases.iter().find(|rel| rel.name.starts_with("nightly")) {
-			eprintln!("Latest nightly is {}", latest_nightly.version);
-			task = task.target_version_tag(&latest_nightly.version);
+		if let Some(latest_nightly) = releases.iter().find(|rel| rel.name().starts_with("nightly")) {
+			eprintln!("Latest nightly is {}", latest_nightly.version());
+			task = task.release_tag(latest_nightly.version());
 		} else {
 			eprintln!("No nightly versions found; defaulting to stable releases.");
 		}
 	}
 
 	let status = task.build()?.update()?;
-	match status {
-		Status::UpToDate(current) => eprintln!("odoo-lsp is already at the latest version: {current}"),
-		Status::Updated(new) => eprintln!("Updated odoo-lsp to {new}"),
+	match status.is_updated() {
+		true => eprintln!("Updated odoo-lsp to {}", status.version()),
+		false => eprintln!("odoo-lsp is already at the latest version: {}", status.version()),
 	}
 	Ok(())
 }
