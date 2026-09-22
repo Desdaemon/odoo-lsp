@@ -1158,6 +1158,17 @@ fn unary_dunder_of(operator: &str) -> Option<&'static str> {
 	})
 }
 
+fn is_staticmethod(function: Node, contents: &str) -> bool {
+	let Some(decorated) = function.parent().filter(|node| node.kind() == "decorated_definition") else {
+		return false;
+	};
+	decorated
+		.named_children(&mut decorated.walk())
+		.filter(|node| node.kind() == "decorator")
+		.filter_map(|decorator| decorator.python_nth_named_child::<0>())
+		.any(|name| name.kind() == "identifier" && &contents[name.byte_range()] == "staticmethod")
+}
+
 fn is_method_of_class(node: Node) -> bool {
 	let owner = match node.parent() {
 		Some(parent) if parent.kind() == "decorated_definition" => parent.parent(),
@@ -1291,7 +1302,7 @@ pub(crate) fn method_anchor<'out, 'node>(
 	function: Node<'node>,
 	contents: &'out str,
 ) -> Option<ScopeAnchor<'out, 'node>> {
-	if !is_method_of_class(function) {
+	if !is_method_of_class(function) || is_staticmethod(function, contents) {
 		return None;
 	}
 	let receiver = dig!(function, :parameters.identifier)?;

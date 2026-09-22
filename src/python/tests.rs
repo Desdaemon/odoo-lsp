@@ -628,3 +628,60 @@ class Order(models.Model):
 		)]
 	);
 }
+
+#[test]
+fn inlay_hints_reach_every_receiver_bound_to_a_model() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+
+	let py: &'static str = r#"
+class Line(models.Model):
+    _name = 'sale.order.line'
+
+class Order(models.Model):
+    _name = 'sale.order'
+    order_line = fields.One2many('sale.order.line')
+
+    def plain(self):
+        bound_plain = self.order_line
+
+    @api.model
+    def decorated(self):
+        bound_decorated = self.order_line
+
+    @staticmethod
+    def detached(records):
+        bound_detached = records.order_line
+
+    def outer(self):
+        def nested():
+            bound_nested = self.order_line
+
+    def renamed(rec):
+        bound_renamed = rec.order_line
+
+class Plain:
+    def method(self):
+        bound_plain_class = self.order_line
+
+def freestanding(order):
+    bound_freestanding = order.order_line
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let hinted = hints
+		.into_iter()
+		.map(|(ByteOffset(at), _)| py[..at].rsplit_once(' ').unwrap().1.to_string())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		hinted,
+		vec!["bound_plain", "bound_decorated", "bound_nested", "bound_renamed"]
+	);
+}
