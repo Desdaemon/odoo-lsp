@@ -156,10 +156,8 @@ class Foo(models.AbstractModel):
 		// api.constrains('mapped', 'meh')
 		&[(None, "api"), (None, "'mapped'")],
 		&[(None, "api"), (None, "'meh'")],
-		// scope detection with no .depends
-		// note that it goes later
+		&[(None, "<scope>")],
 		&[(None, "self.sudo()"), (None, "'ha.ha'")],
-		&[(None, "api.constrains('mapped', 'meh')"), (None, "<scope>")],
 		&[
 			(Some(PyCompletions::Prop), "foo"),
 			(None, "fields"),
@@ -170,14 +168,7 @@ class Foo(models.AbstractModel):
 		&[(None, "api"), (None, "'uid'")],
 		&[(None, "api"), (None, "'mapped2'")],
 		&[(None, "api"), (None, "'mapped3'")],
-		&[
-			(None, "api"),
-			(None, "depends"),
-			(None, "'mapped2'"),
-			(None, "'mapped3'"),
-			(None, "<scope>"),
-		],
-		// no decorators
+		&[(None, "<scope>")],
 		&[(None, "<scope>")],
 	];
 	let actual = cursor

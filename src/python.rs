@@ -107,24 +107,10 @@ query! {
         (pair key: (string) @MAPPED)) ]) ])
   (#not-match? @MAPPED_TARGET "^fields$"))
 
-((class_definition
+(class_definition
   (block [
     (function_definition) @SCOPE
-    (decorated_definition
-      (decorator
-        (call
-          (attribute (identifier) @_api (identifier) @_depends)
-          (argument_list ((string) @MAPPED ","?)*)))
-      (function_definition) @SCOPE) ]))
-  (#eq? @_api "api")
-  (#eq? @_depends "depends"))
-
-(class_definition
-  (block
-    (decorated_definition
-      (decorator (_) @_)
-      (function_definition) @SCOPE)*)
-  (#not-match? @_ "^api.depends"))
+    (decorated_definition (function_definition) @SCOPE) ]))
 
 // any *.get_param(..)/*.set_param(..) call is assumed to target ir.config_parameter,
 // like has_group/user_has_groups above; receivers are not type-checked

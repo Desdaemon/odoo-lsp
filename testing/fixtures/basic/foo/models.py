@@ -69,7 +69,12 @@ class Foob(Model):
             #^complete barb foo_id hoeh
         })
         self.
-        #   ^complete _where_calc barb browse create ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+        #   ^complete _where_calc barb browse create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+
+    @api.depends("bogus")
+    #             ^diag Model `foob` has no field `bogus`
+    def duplicated(self):
+        pass
 
     @api.depends("barb")
     def missing_depends(self):
