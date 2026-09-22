@@ -1,3 +1,5 @@
+from odoo import api
+
 class Foo(Model):
     _inherit = "foo"
 

@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::Index;
+use super::{Binding, Index, SourceNames};
 use crate::model::ModelName;
 use crate::prelude::*;
 
@@ -98,7 +98,13 @@ impl Index {
 		let spelled = callee.child_by_field_name("attribute").unwrap_or(callee);
 		let spelled = &contents[spelled.byte_range()];
 		if decorates_a_method(callee) {
-			return DECORATOR_ARGUMENTS.get(spelled).map(FieldSite::OnSelf);
+			let role = DECORATOR_ARGUMENTS.get(spelled)?;
+			let dotted = &contents[callee.byte_range()];
+			let names = SourceNames::of(contents);
+			let Binding::Imported(path) = names.binding_of_head(dotted) else {
+				return None;
+			};
+			return path.starts_with("odoo.api.").then_some(FieldSite::OnSelf(role));
 		}
 		let role = field_argument(FIELD_ARGUMENTS.get(spelled)?, &argument, contents)?;
 		let (called, _) = self.type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents)?;

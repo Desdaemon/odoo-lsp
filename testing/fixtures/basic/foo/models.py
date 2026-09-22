@@ -1,3 +1,6 @@
+from odoo import api
+import cachetools
+
 class Foo(Model):
     _name = "foo"
 
@@ -69,7 +72,11 @@ class Foob(Model):
             #^complete barb foo_id hoeh
         })
         self.
-        #   ^complete _where_calc barb browse create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+        #   ^complete _where_calc barb browse cached create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+
+    @cachetools.depends("bogus")
+    def cached(self):
+        pass
 
     @api.depends("bogus")
     #             ^diag Model `foob` has no field `bogus`
