@@ -26,3 +26,12 @@ class Winery(models.Model):
         with __odoolsp_override(19, 0):
             self._where_calc([('bogus', '=', 1)])
             #                   ^diag Model `winery` has no field `bogus`
+
+    def fetched(self):
+        rows = self.search_fetch([], ['id'])
+        #^type Model("winery")
+
+        with __odoolsp_override(16, 0):
+            unavailable = self.search_fetch([], ['id'])
+            #^type None
+            #                  ^diag Model `winery` has no property `search_fetch`

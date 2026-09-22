@@ -24,6 +24,7 @@ use crate::prelude::*;
 const ODOO_ADDONS: &str = "odoo.addons";
 
 pub use crate::component::{Component, ComponentName};
+use crate::analyze::{Series, series_of_release};
 use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelType};
 use crate::record::{Record, RecordMetadata};
 use crate::template::{NewTemplate, gather_templates};
@@ -91,6 +92,7 @@ pub struct Index {
 	pub(crate) loading_modules: DashMap<ModuleName, watch::Receiver<()>>,
 	pub stubs: OnceLock<Arc<Stubs>>,
 	pub addon_packages: Arc<ModuleMounts>,
+	pub(crate) odoo_series: OnceLock<Series>,
 }
 
 pub struct AstCacheItem {
@@ -154,6 +156,24 @@ impl Index {
 			stubs.add_source(root.key());
 		}
 		_ = self.stubs.set(stubs);
+		self.detect_odoo_series();
+	}
+	pub fn odoo_series(&self) -> Option<Series> {
+		self.odoo_series.get().copied()
+	}
+	pub(crate) fn detect_odoo_series(&self) {
+		if self.odoo_series.get().is_some() {
+			return;
+		}
+		let detected = (self.stubs.get())
+			.and_then(|stubs| stubs.resolve_module("odoo.release"))
+			.and_then(|release| std::fs::read_to_string(release).ok())
+			.and_then(|source| series_of_release(&source));
+		let Some(series) = detected else {
+			return;
+		};
+		info!("Detected Odoo {series:?}");
+		_ = self.odoo_series.set(series);
 	}
 	pub fn index_importable_names(&self) {
 		let Some(stubs) = self
@@ -189,6 +209,7 @@ impl Index {
 		}
 		if let Some(stubs) = self.stubs.get() {
 			stubs.add_source(root);
+			self.detect_odoo_series();
 		}
 
 		let manifests = ok!(

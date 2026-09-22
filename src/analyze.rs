@@ -84,6 +84,25 @@ fn overridden_series(call: Node<'_>, contents: &str) -> Option<Series> {
 	Some(Series(spelled.next()??, spelled.next()??))
 }
 
+pub fn series_of_release(source: &str) -> Option<Series> {
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).ok()?;
+	let tree = parser.parse(source, None)?;
+	let root = tree.root_node();
+	let mut statements = root.walk();
+	let version_info = root.named_children(&mut statements).find_map(|statement| {
+		let assignment = statement.python_nth_named_child::<0>()?;
+		let left = assignment.child_by_field_name("left")?;
+		(&source[left.byte_range()] == "version_info").then_some(())?;
+		assignment.child_by_field_name("right")
+	})?;
+	let mut elements = version_info.walk();
+	let mut spelled = (version_info.named_children(&mut elements))
+		.filter(|element| element.kind() == "integer")
+		.map(|element| source[element.byte_range()].parse().ok());
+	Some(Series(spelled.next()??, spelled.next()??))
+}
+
 pub fn normalize<'r, 'n>(node: &'r mut Node<'n>) -> &'r mut Node<'n> {
 	let mut cursor = node.walk();
 	while matches!(
@@ -822,20 +841,23 @@ impl Index {
 				PropertyInfo::Method => Some(Type::Method(_T!(Type::Model(_R(model).into())), attr.into())),
 				PropertyInfo::Property => {
 					drop(model_entry);
-					recordset_member(model, attr, scope.series).or_else(|| {
+					recordset_member(model, attr, self.series_at(scope)).or_else(|| {
 						let getter = self.eval_method_rtype(attr_key.into(), model.into(), None)?;
 						Some(_TR!(getter).clone())
 					})
 				}
 			}
 		} else {
-			recordset_member(model, attr, scope.series)
+			recordset_member(model, attr, self.series_at(scope))
 		}
+	}
+	pub(crate) fn series_at(&self, scope: &Scope) -> Option<Series> {
+		scope.series.or_else(|| self.odoo_series())
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
 			let model = self.try_resolve_model(type_, scope)?;
-			if hooked_attribute(type_, attr).is_some() || member_at(attr, scope.series).is_some() {
+			if hooked_attribute(type_, attr).is_some() || member_at(attr, self.series_at(scope)).is_some() {
 				return Some(());
 			}
 			let entry = self.models.populate_properties(model, &[])?;

@@ -212,7 +212,6 @@ pub enum Declaration {
 	Variable(String),
 }
 
-// TODO: version-guard these; 18.0 spells Command as odoo.fields.Command
 const ODOO_NAMESPACE_SHORTCUTS: &[(&str, &str)] = &[
 	("Command", "odoo.orm.commands.Command"),
 	("SUPERUSER_ID", "odoo.orm.utils.SUPERUSER_ID"),

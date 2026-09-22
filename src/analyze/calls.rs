@@ -434,7 +434,7 @@ impl Index {
 			}
 			_ => _G(method)
 				.and_then(|declared| self.eval_declared_method(model, declared, call, scope, contents))
-				.or_else(|| Some(_T!(recordset_call(model, method, scope.series)?))),
+				.or_else(|| Some(_T!(recordset_call(model, method, self.series_at(scope))?))),
 		}
 	}
 	fn grouped_by(&self, model: &Type, spec: &str, scope: &Scope) -> TypeId {

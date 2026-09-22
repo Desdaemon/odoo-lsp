@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tower_lsp_server::ls_types::Range;
 
-use crate::analyze::{DictKey, FieldArgument, Scope, Type, TypeArguments, class, type_cache};
+use crate::analyze::{DictKey, FieldArgument, Scope, Series, Type, TypeArguments, class, series_of_release, type_cache};
 use crate::index::{_I, _R, PathSymbol};
 use crate::record::Record;
 use crate::test_utils::index::index_with_embedded_stubs;
@@ -672,4 +672,32 @@ class Order(models.Model):
 		Some(_T!(Type::Model("sale.order.line".into()))),
 		"follower is evaluated on its own stack, not the one leader guarded"
 	);
+}
+
+#[test]
+fn a_release_module_spells_its_series() {
+	assert_eq!(
+		series_of_release("version_info = (17, 0, 0, FINAL, 0, '')"),
+		Some(Series(17, 0))
+	);
+	assert_eq!(
+		series_of_release("ALPHA = 'alpha'\nversion_info = (20, 1, 0, ALPHA, 1, '')\nversion = '20.1'"),
+		Some(Series(20, 1))
+	);
+	assert_eq!(series_of_release("version = '17.0'"), None);
+}
+
+#[test]
+fn the_odoo_checkout_dates_the_workspace() {
+	let index = index_with_embedded_stubs((3, 12));
+	let orm_stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("testing/orm_stub");
+	index.stubs.get().unwrap().add_source(&orm_stub);
+	index.detect_odoo_series();
+
+	assert_eq!(index.odoo_series(), Some(Series(17, 0)));
+	assert_eq!(index.series_at(&Scope::default()), Some(Series(17, 0)));
+
+	let mut overridden = Scope::default();
+	overridden.series = Some(Series(16, 0));
+	assert_eq!(index.series_at(&overridden), Some(Series(16, 0)));
 }

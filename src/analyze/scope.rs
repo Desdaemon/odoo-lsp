@@ -12,7 +12,6 @@ pub struct Scope {
 	pub parent: Option<Box<Scope>>,
 	/// TODO: Allow super(_, \<self>)
 	pub super_: Option<ImStr>,
-	/// TODO: Seed this from `odoo/release.py`'s `version_info`; only `__odoolsp_override` sets it today.
 	pub series: Option<Series>,
 	names: Option<Arc<SourceNames>>,
 }
