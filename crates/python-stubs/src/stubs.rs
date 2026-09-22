@@ -1,17 +1,20 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dashmap::{DashMap, DashSet};
 
 use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names, is_public, kind_of};
 use crate::stub::{Class, Symbol, TypeExpr};
-use crate::{Guards, Interpreter, StubModule, module_file, typeshed};
+use crate::{Guards, Interpreter, ModuleMounts, StubModule, module_file, typeshed};
 
 const RETAINED_MODULES: usize = 256;
 
 pub struct Stubs {
 	interpreter: Interpreter,
+	mounts: Arc<ModuleMounts>,
+	mounted: AtomicU64,
 	sources: RwLock<Vec<PathBuf>>,
 	modules: DashMap<Box<str>, ReadModule>,
 	resolved: DashMap<Box<str>, Arc<[ExportedName]>>,
@@ -57,9 +60,11 @@ pub enum Declared {
 }
 
 impl Stubs {
-	pub fn new(interpreter: Interpreter) -> Self {
+	pub fn new(interpreter: Interpreter, mounts: Arc<ModuleMounts>) -> Self {
 		Self {
+			mounted: AtomicU64::new(mounts.generation()),
 			interpreter,
+			mounts,
 			sources: RwLock::default(),
 			modules: DashMap::new(),
 			resolved: DashMap::new(),
@@ -76,6 +81,9 @@ impl Stubs {
 		}
 		sources.push(directory.to_path_buf());
 		drop(sources);
+		self.forget_what_resolved_to_nothing();
+	}
+	fn forget_what_resolved_to_nothing(&self) {
 		self.unresolved.clear();
 		self.resolved.clear();
 		self.members.retain(|_, found| found.is_some());
@@ -92,23 +100,41 @@ impl Stubs {
 			&self.interpreter.platform,
 			&[],
 			&[],
-			&[],
+			&ModuleMounts::default(),
 		))
 	}
-	pub fn index_installed_names(&self, excluded: &[&str]) -> Arc<ExportedNames> {
+	pub fn index_installed_names(&self) -> Arc<ExportedNames> {
 		let workspaces = self.sources.read().unwrap().clone();
 		self.publish(ExportedNames::of(
 			self.interpreter.version,
 			&self.interpreter.platform,
 			&self.interpreter.site,
 			&workspaces,
-			excluded,
+			&self.mounts,
 		))
 	}
 	fn publish(&self, indexed: ExportedNames) -> Arc<ExportedNames> {
 		let indexed = Arc::new(indexed);
 		*self.exported_names.write().unwrap() = Some(indexed.clone());
 		indexed
+	}
+	pub fn modules_starting_with(&self, prefix: &str) -> Vec<Arc<str>> {
+		let mut found = self.mounts.modules_starting_with(prefix);
+		if let Some(exports) = self.exported_names() {
+			found.extend(exports.modules_starting_with(prefix).cloned());
+		}
+		found.sort_unstable();
+		found.dedup();
+		found
+	}
+	pub fn submodules_of(&self, package: &str, prefix: &str) -> Vec<Arc<str>> {
+		(self.modules_starting_with(&format!("{package}.{prefix}")).into_iter())
+			.map(|module| module[package.len() + 1..].into())
+			.collect()
+	}
+	pub fn has_module(&self, dotted_path: &str) -> bool {
+		self.mounts.has_module(dotted_path)
+			|| (self.exported_names()).is_some_and(|exports| exports.has_module(dotted_path))
 	}
 	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
 		Some(self.read_from_source(dotted_path)?.parsed)
@@ -140,6 +166,10 @@ impl Stubs {
 		resolved
 	}
 	fn read_from_source(&self, dotted_path: &str) -> Option<ReadModule> {
+		let mounted = self.mounts.generation();
+		if self.mounted.swap(mounted, Ordering::AcqRel) != mounted {
+			self.forget_what_resolved_to_nothing();
+		}
 		if let Some(cached) = self.modules.get(dotted_path) {
 			return Some(cached.clone());
 		}
@@ -193,7 +223,8 @@ impl Stubs {
 		})
 	}
 	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
-		(self.interpreter.resolve_module(dotted_path))
+		(self.mounts.resolve_module(dotted_path))
+			.or_else(|| self.interpreter.resolve_module(dotted_path))
 			.or_else(|| module_file(self.sources.read().unwrap().iter(), dotted_path))
 	}
 	pub fn declaration_of(&self, dotted_path: &str, name: &str) -> Option<Declared> {
@@ -461,7 +492,7 @@ mod tests {
 			Some(std::path::PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim()))
 		})
 		.expect("no interpreter to probe");
-		Stubs::new(Interpreter::probe(&executable).unwrap())
+		Stubs::new(Interpreter::probe(&executable).unwrap(), Arc::default())
 	}
 
 	fn symbol(stubs: &Stubs, module: &str, name: &str) -> Option<Arc<str>> {
@@ -696,14 +727,17 @@ mod tests {
 	#[test]
 	fn resolves_an_installed_submodule_the_index_only_listed() {
 		let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages");
-		let stubs = Stubs::new(Interpreter {
-			executable: Default::default(),
-			stdlib: Default::default(),
-			site: vec![fixture],
-			version: (3, 12),
-			platform: "linux".into(),
-		});
-		stubs.index_installed_names(&[]);
+		let stubs = Stubs::new(
+			Interpreter {
+				executable: Default::default(),
+				stdlib: Default::default(),
+				site: vec![fixture],
+				version: (3, 12),
+				platform: "linux".into(),
+			},
+			Arc::default(),
+		);
+		stubs.index_installed_names();
 		let exports = stubs.exported_names().unwrap();
 		assert!(exports.has_module("fizz.api"));
 		assert!(!exports.is_indexed("fizz.api"), "only a top-level module is indexed");
@@ -716,6 +750,32 @@ mod tests {
 		assert_eq!(names("fizz.api", ""), ["brew"], "resolved on demand");
 		assert_eq!(names("fizz.api", "br"), ["brew"]);
 		assert_eq!(names("fizz", ""), ["brew", "hidden_helper"], "read from the index");
+	}
+
+	#[test]
+	fn reads_a_module_mounted_after_it_came_back_missing() {
+		let mounts = Arc::new(ModuleMounts::default());
+		let stubs = Stubs::new(
+			Interpreter {
+				executable: Default::default(),
+				stdlib: Default::default(),
+				site: vec![],
+				version: (3, 12),
+				platform: "linux".into(),
+			},
+			mounts.clone(),
+		);
+		assert!(stubs.module("odoo.addons.fizz").is_none());
+
+		let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages");
+		mounts.mount("odoo.addons.fizz", fixture.join("fizz"));
+		assert!(stubs.module("odoo.addons.fizz").is_some());
+		assert_eq!(
+			(stubs.members_of_module("odoo.addons.fizz.api", "").into_iter())
+				.map(|entry| entry.name.to_string())
+				.collect::<Vec<_>>(),
+			["brew"]
+		);
 	}
 
 	#[test]

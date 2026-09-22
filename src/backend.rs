@@ -22,15 +22,15 @@ use tower_lsp_server::ls_types::*;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use crate::analyze::{
-	Access, Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, method_signatures,
-	type_cache,
+	Access, Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, declaring_member,
+	method_signatures, type_cache,
 };
 use crate::prelude::*;
 
 use crate::component::{Prop, PropDescriptor};
 use crate::config::{CompletionsConfig, Config, ModuleConfig, PythonConfig, ReferencesConfig, XmlConfig};
 use crate::index::{Component, Index, ModuleName, RecordId, Symbol, SymbolSet};
-use crate::model::{Field, FieldKind, Method, ModelEntry, ModelLocation, ModelName, PropertyKind};
+use crate::model::{Field, FieldKind, Method, MethodKind, ModelEntry, ModelLocation, ModelName, PropertyKind};
 use crate::python::top_level_stmt;
 use crate::record::Record;
 use crate::utils::{MaxVec, Semaphore, strict_canonicalize, to_display_path};
@@ -306,7 +306,6 @@ impl Backend {
 		})
 		.expect(format_loc!("(on_change) did not build document"));
 		let path = params.uri.to_file_path().unwrap();
-		let root = _P(ok!(self.index.find_root_of(&path), "file not under any root"));
 		let eager_diagnostics = self.eager_diagnostics(params.open, &rope);
 
 		if params.open {
@@ -340,6 +339,7 @@ impl Backend {
 				}
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
+				let root = _P(ok!(self.index.find_root_of(&path), "file not under any root"));
 				self.update_xml(root, &params.text, &params.uri, slice, false)?;
 				if eager_diagnostics {
 					let file_path = params.uri.to_file_path().unwrap();
@@ -681,7 +681,7 @@ impl Index {
 		range: ByteRange,
 		rope: RopeSlice<'_>,
 		model_filter: Option<&[ImStr]>,
-		current_module: ModuleName,
+		current_module: Option<ModuleName>,
 		view_model: Option<ModelName>,
 		items: &mut MaxVec<CompletionItem>,
 	) -> anyhow::Result<()> {
@@ -699,8 +699,13 @@ impl Index {
 				.filter_map(|model| _G(model).map(ModelName::from))
 				.collect()
 		});
-		fn completion_item(record: &Record, current_module: ModuleName, range: Range, scoped: bool) -> CompletionItem {
-			let label = if record.module == current_module && !scoped {
+		fn completion_item(
+			record: &Record,
+			current_module: Option<ModuleName>,
+			range: Range,
+			scoped: bool,
+		) -> CompletionItem {
+			let label = if current_module == Some(record.module) && !scoped {
 				record.id.to_string()
 			} else {
 				record.qualified_id()
@@ -839,6 +844,9 @@ impl Index {
 				}
 				PropertyKind::Method => {
 					lsp_kind = CompletionItemKind::METHOD;
+				}
+				PropertyKind::Property => {
+					lsp_kind = CompletionItemKind::PROPERTY;
 				}
 			}
 			Some(CompletionItem {
@@ -979,20 +987,26 @@ impl Index {
 			}
 		};
 		let rtype = rtype.unwrap_or("...");
-		let params_fragment = match method.arguments.as_deref() {
-			None => "...".to_string(),
-			Some([]) => String::new(),
-			Some([single]) => format!("{single}"),
-			Some([one, two]) => format!("{one}, {two}"),
-			Some(params) => fomat! {
-				"\n    "
-				for param in params { (param) } sep { ",\n    " }
-				"\n"
-			},
+		let signature = match method.kind {
+			MethodKind::Property => fomat! { "(property) " (name) ": " (rtype) },
+			MethodKind::Method => {
+				let params_fragment = match method.arguments.as_deref() {
+					None => "...".to_string(),
+					Some([]) => String::new(),
+					Some([single]) => format!("{single}"),
+					Some([one, two]) => format!("{one}, {two}"),
+					Some(params) => fomat! {
+						"\n    "
+						for param in params { (param) } sep { ",\n    " }
+						"\n"
+					},
+				};
+				fomat! { "(method) def " (name) "(" (params_fragment) ") -> " (rtype) }
+			}
 		};
 		fomat! {
 			"```python\n"
-			"(method) def " (name) "(" (params_fragment) ") -> " (rtype)
+			(signature)
 			"\n```\n"
 			(origin_fragment)
 		}
@@ -1008,34 +1022,26 @@ impl Index {
 			&& let Some((class, access)) = type_cache().resolve(*receiver).accessed_class()
 			&& let Some(value) = self.stub_docstring(class, method, access)
 		{
-			return Ok(Some(Hover {
-				range,
-				contents: HoverContents::Markup(MarkupContent {
-					kind: MarkupKind::Markdown,
-					value,
-				}),
-			}));
+			return Ok(Some(markdown_hover(value, range)));
 		}
 		let type_fragment = match type_cache().resolve(type_) {
 			method_type @ Type::Method(_, method) => match method_type.model_method() {
 				Some((model, _)) => return self.hover_property_name(method, _R(model), range),
 				None => self.type_display(type_),
 			},
+			Type::Module(module) => match self.declared_docstring(module) {
+				Some(value) => return Ok(Some(markdown_hover(value, range))),
+				None => self.type_display(type_),
+			},
 			_ => self.type_display(type_),
 		};
 		let type_fragment = type_fragment.as_deref().unwrap_or("Unknown");
 		let value = fomat! {
-			"```py\n"
+			"```python\n"
 			if let Some(name) = name { "(variable) " (name) ": " } (type_fragment)
 			"\n```"
 		};
-		Ok(Some(Hover {
-			range,
-			contents: HoverContents::Markup(MarkupContent {
-				kind: MarkupKind::Markdown,
-				value,
-			}),
-		}))
+		Ok(Some(markdown_hover(value, range)))
 	}
 	pub fn completion_resolve_field(&self, completion: &mut CompletionItem) -> Option<()> {
 		let CompletionData { model } = completion
@@ -1104,11 +1110,18 @@ impl Index {
 				}),
 			}))
 		} else if let Some(prop) = prop
-			&& let Some(ref methods) = entry.methods
-			&& methods.contains_key(&prop)
+			&& let Some(methods) = entry.methods.as_ref()
+			&& let Some(kind) = methods.get(&prop).map(|method| method.kind)
 		{
 			drop(entry);
-			let rtype = self.eval_method_rtype(prop.into(), model_key, None);
+			let evaluated = self.eval_method_rtype(prop.into(), model_key, None);
+			let rtype = match kind {
+				MethodKind::Method => evaluated,
+				MethodKind::Property => {
+					(self.type_of_attribute(&Type::Model(ImStr::from(model)), name, &Scope::new(None)))
+						.map(|type_| type_cache().get_or_intern(type_))
+				}
+			};
 			let rtype = rtype.and_then(|rtype| self.type_display(rtype));
 			let model = self.models.get(&model_key).unwrap();
 			let method = model.methods.as_ref().unwrap().get(&prop).unwrap();
@@ -1344,15 +1357,32 @@ impl Index {
 		}))
 	}
 	pub fn jump_def_declaration(&self, module: &str, name: Option<&str>) -> Option<Location> {
+		let Some(name) = name else {
+			return self.jump_def_module(module);
+		};
+		(self.jump_def_symbol(module, name)).or_else(|| self.jump_def_module(&format!("{module}.{name}")))
+	}
+	fn jump_def_module(&self, module: &str) -> Option<Location> {
+		let path = self.resolve_py_module(module)?;
+		Some(Location {
+			uri: Uri::from_file_path(&path)?,
+			range: Range::default(),
+		})
+	}
+	pub fn jump_def_member(&self, class: &ReifiedClass, name: &str) -> Option<Location> {
+		let (module, declaration) = declaring_member(self.stubs.get()?, class, name)?;
+		let path = self.resolve_py_module(&module)?;
+		let source = test_utils::fs::read_to_string(&path).ok()?;
+		let declared: Position = rope_conv(ByteOffset(declaration.start), Rope::from_str(&source).slice(..));
+		Some(Location {
+			uri: Uri::from_file_path(&path)?,
+			range: Range::new(declared, declared),
+		})
+	}
+	fn jump_def_symbol(&self, module: &str, name: &str) -> Option<Location> {
 		let path = self.resolve_py_module(module)?;
 		let source = test_utils::fs::read_to_string(&path).ok()?;
 		let uri = Uri::from_file_path(&path)?;
-		let Some(name) = name else {
-			return Some(Location {
-				uri,
-				range: Range::default(),
-			});
-		};
 		let interpreter = self.stubs.get()?.interpreter();
 		let parsed = StubModule::parse(&Guards {
 			source: &source,
@@ -1593,6 +1623,16 @@ fn overload_docstring(
 		&declaration,
 		signature.docstring.as_deref(),
 	))
+}
+
+fn markdown_hover(value: String, range: Option<Range>) -> Hover {
+	Hover {
+		range,
+		contents: HoverContents::Markup(MarkupContent {
+			kind: MarkupKind::Markdown,
+			value,
+		}),
+	}
 }
 
 fn declaration_docstring(kind: &str, declaration: &str, docstring: Option<&str>) -> String {

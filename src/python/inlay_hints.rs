@@ -126,6 +126,7 @@ impl Index {
 			| Type::HttpRequest
 			| Type::DictBag(_)
 			| Type::Tuple(_)
+			| Type::Module(_)
 			| Type::Value => None,
 		}?;
 		Some(format!(": {displayed}"))

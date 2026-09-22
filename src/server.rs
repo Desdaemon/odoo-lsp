@@ -376,8 +376,11 @@ impl LanguageServer for Backend {
 
 		let path = uri.path().as_str();
 		await_did_open_document!(self, path);
-		let module_key = some!(self.index.find_module_of(&some!(uri.to_file_path())));
-		self.index.load_modules_dependent_on(module_key).await;
+		if let Some(file_path) = uri.to_file_path()
+			&& let Some(module_key) = self.index.find_module_of(&file_path)
+		{
+			self.index.load_modules_dependent_on(module_key).await;
+		}
 		let rope = {
 			let Some(document) = self.documents.get(uri.path().as_str()) else {
 				debug!("Bug: did not build a document for {}", uri.path().as_str());

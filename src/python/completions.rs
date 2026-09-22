@@ -3,7 +3,6 @@ use tree_sitter::Node;
 use std::borrow::Cow;
 use std::sync::atomic::Ordering::Relaxed;
 
-use tracing::debug;
 use tree_sitter::Tree;
 
 use crate::analyze::{DictKey, Type, type_cache};
@@ -29,10 +28,7 @@ impl Backend {
 	) -> anyhow::Result<Option<CompletionResponse>> {
 		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
 		let path = some!(params.text_document_position.text_document.uri.to_file_path());
-		let Some(current_module) = self.index.find_module_of(&path) else {
-			debug!("no current module");
-			return Ok(None);
-		};
+		let current_module = self.index.find_module_of(&path);
 		let contents = Cow::from(rope);
 		let query = PyCompletions::query();
 		let completions_limit = self
@@ -42,7 +38,8 @@ impl Backend {
 		let mut cursor = tree_sitter::QueryCursor::new();
 		let mut this_model = ThisModel::default();
 
-		let root = some!(top_level_stmt(ast.root_node(), offset));
+		let spelled = contents[..offset].trim_end_matches([' ', '\t']).len();
+		let root = some!(top_level_stmt(ast.root_node(), spelled));
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut model_filter = None;
@@ -573,6 +570,8 @@ impl Backend {
 				current = parent;
 			}
 		}
+
+		// fallback to general parsing
 
 		let file = ast.root_node();
 		let source = ParsedSource {

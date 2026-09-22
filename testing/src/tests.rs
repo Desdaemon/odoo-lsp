@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -938,7 +939,7 @@ async fn gather_expecteds(
 	let hovers: FuturesUnordered<_> = expected
 		.hover
 		.iter()
-		.map(|(position, expected)| expected_hovers(&server, &path, &uri, position, expected))
+		.map(|(position, expected)| expected_hovers(&server, &root, &path, &uri, position, expected))
 		.collect();
 
 	let definitions: FuturesUnordered<_> = expected
@@ -1094,14 +1095,15 @@ async fn expected_completions(
 
 async fn expected_hovers(
 	server: &async_lsp::ServerSocket,
+	root: &Path,
 	path: &Path,
 	uri: &Url,
 	position: &Position,
-	expected: &String,
+	expected: &str,
 ) -> String {
 	let mut server = server.clone();
 	let uri = uri.clone();
-	let path = path.display();
+	let at = format!("{}:{}:{}", path.display(), position.line + 1, position.character + 1);
 	let hover = server
 		.hover(HoverParams {
 			text_document_position_params: TextDocumentPositionParams {
@@ -1112,22 +1114,91 @@ async fn expected_hovers(
 		})
 		.await;
 	let Ok(hover) = hover else {
-		return format!(
-			"[hover] failed to get hover: {hover:?}\n\tat {path}:{}:{}",
-			position.line + 1,
-			position.character + 1
-		);
+		return format!("[hover] failed to get hover: {hover:?}\n\tat {at}");
 	};
 	let actual = hover.as_ref().map_or_else(|| "None".to_string(), fenced_declaration);
-	if expected == &actual {
+	let Some(id) = expected.strip_prefix("id:") else {
+		if expected == actual {
+			return String::new();
+		}
+		return format!("[hover] {at}  {}", StrComparison::new(expected, &actual));
+	};
+	let goldens = goldens_path(root);
+	let shown = goldens.file_name().unwrap_or_default().to_string_lossy().to_string();
+	if id == "PROBE" {
+		if std::env::var_os("CI").is_some() {
+			return format!("[hover] {at}\n\n`^hover id:PROBE` records a golden locally and must not be committed");
+		}
+		let id = probe_id(root, path, position);
+		return match record_golden(&goldens, &id, &actual) {
+			Ok(()) => format!("[hover] {at}\n\nrecorded goldens/{shown} as `{id}`, now write `^hover id:{id}`"),
+			Err(err) => format!("[hover] {at}\n\ncannot record goldens/{shown}: {err}"),
+		};
+	}
+	let Some(golden) = golden_entries(&goldens).into_iter().find(|(key, _)| key == id) else {
+		return format!("[hover] {at}\n\ngoldens/{shown} has no entry `{id}`, write `^hover id:PROBE` to record one");
+	};
+	if golden.1 == actual {
 		return String::new();
 	}
-	format!(
-		"[hover] in {path}:{}:{}  {}",
-		position.line + 1,
-		position.character + 1,
-		StrComparison::new(expected.as_str(), &actual),
-	)
+	format!("[hover] {at}  {}", StrComparison::new(&golden.1, &actual))
+}
+
+fn goldens_path(root: &Path) -> PathBuf {
+	let fixture = root.file_name().unwrap_or_default();
+	Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("goldens")
+		.join(fixture)
+		.with_extension("txt")
+}
+
+fn probe_id(root: &Path, path: &Path, position: &Position) -> String {
+	let relative = path.strip_prefix(root).unwrap_or(path).with_extension("");
+	let slug = relative.to_string_lossy().replace(['/', '\\', '.'], "-");
+	format!("{slug}-{}-{}", position.line + 1, position.character + 1)
+}
+
+fn golden_entries(goldens: &Path) -> Vec<(String, String)> {
+	let Ok(contents) = std::fs::read_to_string(goldens) else {
+		return vec![];
+	};
+	let mut entries: Vec<(String, String)> = vec![];
+	for line in contents.lines() {
+		if let Some(id) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+			entries.push((id.to_string(), String::new()));
+			continue;
+		}
+		let line = line.trim();
+		let Some((_, content)) = entries.last_mut() else {
+			continue;
+		};
+		if line.is_empty() {
+			continue;
+		}
+		if !content.is_empty() {
+			content.push(' ');
+		}
+		content.push_str(line);
+	}
+	entries
+}
+
+fn record_golden(goldens: &Path, id: &str, content: &str) -> std::io::Result<()> {
+	static RECORDING: Mutex<()> = Mutex::new(());
+	let _recording = RECORDING.lock().unwrap_or_else(|err| err.into_inner());
+	let mut entries = golden_entries(goldens);
+	match entries.iter_mut().find(|(key, _)| key == id) {
+		Some((_, existing)) => content.clone_into(existing),
+		None => entries.push((id.to_string(), content.to_string())),
+	}
+	if let Some(parent) = goldens.parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	let rendered = (entries.iter())
+		.map(|(id, content)| format!("[{id}]\n{content}\n"))
+		.collect::<Vec<_>>()
+		.join("\n");
+	std::fs::write(goldens, rendered)
 }
 
 fn fenced_declaration(hover: &Hover) -> String {
@@ -1753,6 +1824,179 @@ async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #
 		help.signatures[0].label.starts_with(expected),
 		"a module member is signed like the name it resolves to, got {:?}",
 		help.signatures[0].label
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::a_stub_function(4, 21, "(function) def dumps(")]
+#[case::a_local_variable(5, 13, "(variable) encoded: str")]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn hovers_a_file_outside_every_root(#[case] line: u32, #[case] character: u32, #[case] expected: &str) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("fixtures")
+		.join("python_stubs");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("rootless")
+		.join("standalone.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	let hover = server
+		.hover(HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+		})
+		.await
+		.expect("hover request failed")
+		.expect("no hover outside every root");
+	let HoverContents::Markup(markup) = hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		markup.value.contains(expected),
+		"a file under no root is still hovered, got {:?}",
+		markup.value
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::a_class(19, "odoo/orm/commands.py")]
+#[case::an_alias_to_a_function(34, "odoo/tools/translate.py")]
+#[case::an_alias_to_a_class(38, "odoo/tools/translate.py")]
+#[case::an_alias_to_a_literal(46, "odoo/orm/utils.py")]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn jumps_to_a_name_patched_onto_odoo(#[case] character: u32, #[case] declared_in: &str) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("checkout")
+		.join("odoo")
+		.join("addons");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("base").join("models").join("probe.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	let jumped = server
+		.definition(GotoDefinitionParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line: 1, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await
+		.expect("definition request failed")
+		.expect("no definition for a name patched onto odoo");
+	let GotoDefinitionResponse::Scalar(location) = jumped else {
+		panic!("expected a single location, got {jumped:?}");
+	};
+	assert!(
+		location.uri.as_str().ends_with(declared_in),
+		"a name patched onto odoo jumps to where it is declared, got {:?}",
+		location.uri
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+#[rstest]
+#[case::a_sibling_package_of_the_addon(0, 21, "(class) Command()")]
+#[case::a_name_patched_onto_odoo(1, 19, "(class) Command()")]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn resolves_the_package_holding_a_mounted_addon(
+	#[case] line: u32,
+	#[case] character: u32,
+	#[case] expected: &str,
+) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		.join("checkout")
+		.join("odoo")
+		.join("addons");
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(server::initialize_params(&root))
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("base").join("models").join("probe.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "python".to_string(),
+			version: 1,
+			text: std::fs::read_to_string(&path).unwrap(),
+		},
+	});
+
+	tokio::time::sleep(Duration::from_millis(500)).await;
+
+	let hover = server
+		.hover(HoverParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+		})
+		.await
+		.expect("hover request failed")
+		.expect("no hover for a sibling of the mounted addon");
+	let HoverContents::Markup(markup) = hover.contents else {
+		panic!("expected markdown hover");
+	};
+	assert!(
+		markup.value.contains(expected),
+		"odoo.cli resolves from the package that holds odoo/addons, got {:?}",
+		markup.value
 	);
 
 	_ = server.shutdown(()).await;

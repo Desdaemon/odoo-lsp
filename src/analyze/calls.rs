@@ -270,10 +270,11 @@ impl Index {
 			callable @ (Type::Class(_) | Type::Env | Type::HttpRequest) => {
 				let (class, _) = callable.accessed_class()?;
 				let arguments = self.argument_types(call, scope, contents);
-				let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, "__call__", &arguments)?;
+				let returns =
+					stub_types::eval_call_rtype(self.stubs.get()?, class, "__call__", &arguments, Access::OnInstance)?;
 				Some(_T!(returns))
 			}
-			Type::Value | Type::DictBag(..) | Type::Tuple(..) => None,
+			Type::Value | Type::DictBag(..) | Type::Tuple(..) | Type::Module(_) => None,
 		}
 	}
 
@@ -301,11 +302,15 @@ impl Index {
 			match method.as_str() {
 				"items" => return Some(_T!(_C!(class::ITERABLE, _T!(Type::Tuple(vec![*key, *value]))))),
 				"get" => return Some(*value),
+				"setdefault" => {
+					let default = dig!(call, [1].[1]).and_then(|node| self.type_of(node, scope, contents));
+					return Some(default.map_or(*value, |default| super::filled(*value, default)));
+				}
 				_ => {}
 			}
 		}
 		match _TR!(receiver) {
-			Type::DictBag(items) if method.as_str() == "get" => {
+			Type::DictBag(items) if matches!(method.as_str(), "get" | "setdefault") => {
 				let args = call.python_nth_named_child::<1>()?;
 				let arg_as_string = dig!(args, string.string_content[1]);
 				let argtype = args
@@ -322,15 +327,10 @@ impl Index {
 			}
 			type_ => {
 				let (class, access) = type_.accessed_class()?;
-				match access {
-					Access::OnInstance => {
-						let arguments = self.argument_types(call, scope, contents);
-						let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, method, &arguments)?;
-						Some(_T!(returns))
-					}
-					// TODO: evaluate an unbound call by matching its first argument against the receiver
-					Access::OnClass => None,
-				}
+				let stubs = self.stubs.get()?;
+				let arguments = self.argument_types(call, scope, contents);
+				let returns = stub_types::eval_call_rtype(stubs, class, method, &arguments, access)?;
+				Some(_T!(returns))
 			}
 		}
 	}

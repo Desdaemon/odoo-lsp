@@ -33,3 +33,12 @@ class Collector:
     def flush(self) -> str:
         """Empties the collector and returns what it held."""
         return self.name
+
+    @classmethod
+    def gather(cls, name) -> str:
+        """Collects `name` without an instance."""
+        return name
+
+    @staticmethod
+    def blank() -> str:
+        return ''

@@ -236,10 +236,17 @@ impl Backend {
 		names: &'a SourceNames,
 	) -> Option<Receiver<'a>> {
 		let typed = (self.index).type_of_range(root, receiver.byte_range().map_unit(ByteOffset), contents);
-		if let Some((type_, scope)) = &typed
-			&& let Some(model) = (self.index).try_resolve_model(type_cache().resolve(*type_), scope)
-		{
-			return Some(Receiver::Model(_R(model)));
+		if let Some((type_, scope)) = &typed {
+			let resolved = type_cache().resolve(*type_);
+			if let Some(model) = (self.index).try_resolve_model(resolved, scope) {
+				return Some(Receiver::Model(_R(model)));
+			}
+			if let Type::Module(module) = resolved {
+				return Some(Receiver::Module {
+					module: Cow::Owned(module.to_string()),
+					import: None,
+				});
+			}
 		}
 		if let Some(module) = path.and_then(|path| self.module_receiver(path, names)) {
 			return Some(module);
@@ -248,11 +255,12 @@ impl Backend {
 	}
 	fn module_receiver<'a>(&self, path: &'a str, names: &'a SourceNames) -> Option<Receiver<'a>> {
 		match names.binding_of_head(path) {
-			Binding::Imported(module) => Some(Receiver::Module { module, import: None }),
+			Binding::Imported(module) => (self.index.stubs.get())
+				.is_some_and(|stubs| stubs.has_module(&module))
+				.then_some(Receiver::Module { module, import: None }),
 			Binding::Declared => None,
 			Binding::Free => (self.index.stubs.get())
-				.and_then(|stubs| stubs.exported_names())
-				.is_some_and(|exports| exports.has_module(path))
+				.is_some_and(|stubs| stubs.has_module(path))
 				.then_some(Receiver::Module {
 					module: Cow::Borrowed(path),
 					import: Some(path),
@@ -761,8 +769,14 @@ impl Backend {
 			return self.index.jump_def_property_name(member, model);
 		}
 
-		// TODO: jump to the stub that declares a value's member
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
+		if let Some((type_, _)) = (self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
+			&& let Type::Method(receiver, member) = type_cache().resolve(type_)
+			&& let Some((class, _)) = type_cache().resolve(*receiver).accessed_class()
+			&& let Some(location) = self.index.jump_def_member(class, member)
+		{
+			return Ok(Some(location));
+		}
 		Ok(self.declared_location(needle, root, &contents, &names))
 	}
 	/// Resolves the attribute at the cursor offset.
@@ -1189,6 +1203,9 @@ impl Backend {
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());
+		if matches!(spelled_name(needle), Some(SpelledName::Imported { .. })) {
+			return Ok(self.declared_hover(needle, root, &contents, lsp_range));
+		}
 		let Some((type_, scope)) =
 			(self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
 		else {
@@ -1260,14 +1277,20 @@ impl Backend {
 
 		let callee = some!(args.prev_named_sibling());
 		let arity = args.named_children(&mut args.walk()).count();
-		let Some((tid, _)) =
-			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
-		else {
+		let typed = (self.index)
+			.type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
+			.map(|(tid, _)| tid);
+		let Some((model_key, method, method_obj)) = typed.and_then(|tid| self.index.called_method(tid)) else {
+			if let Some(tid) = typed {
+				if let Some(signed) = self.stub_signature_help(tid, arity, active_parameter) {
+					return Ok(Some(signed));
+				}
+				if !matches!(type_cache().resolve(tid), Type::Callable(_)) {
+					return Ok(None);
+				}
+			}
 			let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
 			return Ok(Some(help_of(overloads, arity, active_parameter)));
-		};
-		let Some((model_key, method, method_obj)) = self.index.called_method(tid) else {
-			return Ok(self.stub_signature_help(tid, arity, active_parameter));
 		};
 		let method_key = some!(_G(&method));
 		let rtype = (self.index).eval_method_rtype(method_key.into(), model_key.into(), None);
@@ -1341,6 +1364,7 @@ impl Backend {
 			| Type::HttpRequest
 			| Type::DictBag(_)
 			| Type::Tuple(_)
+			| Type::Module(_)
 			| Type::Value => return None,
 		};
 		Some(help_of(overloads, arity, active_parameter))

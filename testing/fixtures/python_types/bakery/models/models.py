@@ -58,13 +58,49 @@ class Bread(models.Model):
         #^type Model("bakery.bread")
         foobar['b'] = nonexistent
         foobar
-        #^type DictBag([("a", Model("bakery.bread")), ("b", Value)])
+        #^type dict[str, Model("bakery.bread")]
+
+    def test_dict_literal_keys(self):
+        empty = {}
+        #^type dict[Value, Value]
+        counted = {self: 123}
+        #^type dict[Model("bakery.bread"), int]
+        numbered = {1: 'a'}
+        #^type dict[int, str]
+        spelled = {'a': 123, self: self}
+        #^type DictBag([("a", int), (Model("bakery.bread"), Model("bakery.bread"))])
+
+    def test_dict_set_by_key_type(self):
+        foobar = {}
+        foobar[self] = 123
+        foobar
+        #^type dict[Model("bakery.bread"), int]
+        keyed = foobar[self]
+        #^type int
+
+    def test_dict_setdefault(self):
+        foobar = {}
+        returned = foobar.setdefault(self, 123)
+        foobar
+        #^type dict[Model("bakery.bread"), int]
+        returned
+        #^type int
+
+        spelled = {'a': self}
+        spelled.setdefault('b', 123)
+        bbbb = spelled['b']
+        #^type int
+        spelled[self] = 456
+        keyed = spelled[self]
+        #^type int
 
     def test_dict_update(self):
         foobar = {}
         foobar.update({'a': self})
         aaaa = foobar['a']
         #^type Model("bakery.bread")
+        foobar
+        #^type dict[str, Model("bakery.bread")]
 
     def test_sanity(self):
         foobar = ['what']

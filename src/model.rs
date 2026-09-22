@@ -19,7 +19,7 @@ use ts_macros::query;
 use crate::analyze::TypeId;
 use crate::prelude::*;
 
-use crate::analyze::{FunctionParam, method_parameters};
+use crate::analyze::{FunctionParam, has_bare_decorator, method_parameters};
 use crate::{ImStr, errloc, format_loc, test_utils};
 
 pub const BASE_MODEL: &str = "base";
@@ -89,12 +89,39 @@ pub enum FieldKind {
 pub enum PropertyKind {
 	Field,
 	Method,
+	Property,
 }
 
 /// Twin of [PropertyKind] where field contains field type info
 pub enum PropertyInfo {
 	Field(Spur),
 	Method,
+	Property,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum MethodKind {
+	#[default]
+	Method,
+	Property,
+}
+
+impl MethodKind {
+	fn merged(self, other: Self) -> Self {
+		match (self, other) {
+			(MethodKind::Method, MethodKind::Method) => MethodKind::Method,
+			_ => MethodKind::Property,
+		}
+	}
+}
+
+impl From<MethodKind> for PropertyKind {
+	fn from(kind: MethodKind) -> Self {
+		match kind {
+			MethodKind::Method => PropertyKind::Method,
+			MethodKind::Property => PropertyKind::Property,
+		}
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +134,7 @@ pub struct Field {
 
 #[derive(Debug, SmartDefault)]
 pub struct Method {
+	pub kind: MethodKind,
 	pub locations: Vec<TrackedMinLoc>,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
@@ -145,6 +173,7 @@ impl EvalCache {
 impl Clone for Method {
 	fn clone(&self) -> Self {
 		Self {
+			kind: self.kind,
 			locations: self.locations.clone(),
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
@@ -227,6 +256,7 @@ impl Method {
 	}
 	pub fn merge(self: &mut Arc<Self>, other: &Self) {
 		let self_ = Arc::make_mut(self);
+		self_.kind = self_.kind.merged(other.kind);
 		if other.docstring.is_some() {
 			self_.docstring = other.docstring.clone();
 		}
@@ -374,6 +404,15 @@ query! {
     (function_definition (identifier) @METHOD) @METHOD_BODY
     (decorated_definition
       (function_definition (identifier) @METHOD) @METHOD_BODY) ]))
+}
+
+struct MethodDeclaration {
+	name: Spur,
+	kind: MethodKind,
+	parameters: Option<Box<[FunctionParam]>>,
+	top_level_scope: Option<Range>,
+	calls_super: bool,
+	location: MinLoc,
 }
 
 #[derive(Debug)]
@@ -623,24 +662,26 @@ impl ModelIndex {
 					if let Some(method) = method_name
 						&& let Some(body) = method_body
 					{
-						let method_str = &contents[method.byte_range()];
 						let calls_super = contents[body.byte_range()].contains("super(");
-						let method = _I(method_str);
 						let range = span_conv(body.range());
 						let top_level_scope = ast
 							.root_node()
 							.child_with_descendant(body)
 							.map(|scope| span_conv(scope.range()));
-						methods.push((
-							method,
-							method_parameters(body, &contents),
+						methods.push(MethodDeclaration {
+							name: _I(&contents[method.byte_range()]),
+							kind: match has_bare_decorator(body, &contents, "property") {
+								true => MethodKind::Property,
+								false => MethodKind::Method,
+							},
+							parameters: method_parameters(body, &contents),
 							top_level_scope,
 							calls_super,
-							MinLoc {
+							location: MinLoc {
 								path: location.path,
 								range,
 							},
-						))
+						})
 					}
 				}
 				Some((fields, methods))
@@ -676,6 +717,7 @@ impl ModelIndex {
 					{
 						loc.active = false;
 						method.arguments = None;
+						method.kind = MethodKind::Method;
 					}
 				}
 			}
@@ -702,7 +744,7 @@ impl ModelIndex {
 				}
 				if let Some(methods) = entry.methods.as_ref() {
 					for (name, method) in methods {
-						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Method);
+						properties_set.insert(_R(*name).as_bytes(), method.kind.into());
 						match out_methods.entry(*name) {
 							Entry::Occupied(mut old_method) => {
 								old_method.get_mut().merge(method);
@@ -730,19 +772,30 @@ impl ModelIndex {
 			properties_set.insert(_R(key).as_bytes(), PropertyKind::Field);
 		}
 
-		for (key, parameters, top_level_scope, calls_super, method_location) in methods.into_iter().flatten() {
-			match out_methods.entry(key.into()) {
+		for MethodDeclaration {
+			name,
+			kind,
+			parameters,
+			top_level_scope,
+			calls_super,
+			location,
+		} in methods.into_iter().flatten()
+		{
+			match out_methods.entry(name.into()) {
 				Entry::Occupied(mut old_method) => {
 					let method = old_method.get_mut();
-					method.add_override(method_location, top_level_scope, !calls_super);
+					method.add_override(location, top_level_scope, !calls_super);
+					let method = Arc::make_mut(method);
+					method.kind = method.kind.merged(kind);
 					if parameters.is_some() && (!calls_super || method.arguments.is_none()) {
-						Arc::make_mut(method).arguments = parameters;
+						method.arguments = parameters;
 					}
 				}
 				Entry::Vacant(empty) => {
 					empty.insert(
 						Method {
-							locations: vec![method_location.into()],
+							kind,
+							locations: vec![location.into()],
 							arguments: parameters,
 							..Default::default()
 						}
@@ -750,7 +803,7 @@ impl ModelIndex {
 					);
 				}
 			}
-			properties_set.insert(_R(key).as_bytes(), PropertyKind::Method);
+			properties_set.insert(_R(name).as_bytes(), kind.into());
 		}
 
 		if !locations_filter.is_empty() {
@@ -917,11 +970,11 @@ impl ModelEntry {
 	}
 	pub fn prop_kind(&self, prop: Spur) -> Option<PropertyInfo> {
 		if let Some(field) = self.fields.as_ref().and_then(|fields| fields.get(&prop)) {
-			Some(PropertyInfo::Field(field.type_))
-		} else if self.methods.as_ref().is_some_and(|methods| methods.contains_key(&prop)) {
-			Some(PropertyInfo::Method)
-		} else {
-			None
+			return Some(PropertyInfo::Field(field.type_));
+		}
+		match self.methods.as_ref()?.get(&prop)?.kind {
+			MethodKind::Method => Some(PropertyInfo::Method),
+			MethodKind::Property => Some(PropertyInfo::Property),
 		}
 	}
 }

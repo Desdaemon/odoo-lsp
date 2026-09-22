@@ -507,7 +507,7 @@ impl Backend {
 						let Some(fields) = entry.fields.as_ref() else { return };
 						has_property = fields.contains_key(&key)
 					}
-					PropertyKind::Method => {
+					PropertyKind::Method | PropertyKind::Property => {
 						let Some(methods) = entry.methods.as_ref() else { return };
 						has_property = methods.contains_key(&key);
 					}
@@ -524,6 +524,7 @@ impl Backend {
 					match site.expects() {
 						PropertyKind::Field => "field",
 						PropertyKind::Method => "method",
+						PropertyKind::Property => "property",
 					}
 				),
 				..Default::default()

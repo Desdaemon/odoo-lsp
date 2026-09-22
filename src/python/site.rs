@@ -123,6 +123,20 @@ mod tests {
 	}
 
 	#[test]
+	fn reads_a_member_after_a_trailing_comma() {
+		assert_eq!(site_of("from os.path import sep, ^"), import("os.path", "", ""));
+		assert_eq!(site_of("from os.path import sep, j^"), import("os.path", "j", "j"));
+		assert_eq!(
+			site_of("from os.path import sep, ^\nimport abc\n"),
+			import("os.path", "", "")
+		);
+		assert_eq!(
+			site_of("from os.path import sep, join as here, ^\nfrom os import sep\n"),
+			import("os.path", "", "")
+		);
+	}
+
+	#[test]
 	fn reads_a_bare_name() {
 		assert_eq!(site_of("x = \"import cha^\""), None);
 		assert_eq!(site_of("# import cha^"), None);

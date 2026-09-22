@@ -65,6 +65,15 @@ impl SourceNames {
 	pub fn import_of(&self, name: &str) -> Option<&Import> {
 		self.0.imports.iter().find(|import| import.bound_name() == name)
 	}
+	pub fn visible_at(&self, cutoff: usize) -> impl Iterator<Item = (&str, ModuleBinding<'_>)> {
+		let declared = (self.0.symbols.iter())
+			.filter(move |(_, symbol)| symbol.range().start < cutoff)
+			.map(|(name, symbol)| (&**name, ModuleBinding::Declared(symbol)));
+		let imported = (self.0.imports.iter())
+			.filter(move |import| import.range.start < cutoff)
+			.map(|import| (import.bound_name(), ModuleBinding::Imported(import)));
+		declared.chain(imported)
+	}
 	pub fn qualified_declaration(&self, name: &str) -> Option<Cow<'_, str>> {
 		match self.binding_of(name) {
 			Binding::Declared => None,
@@ -72,6 +81,11 @@ impl SourceNames {
 			Binding::Free => Some(Cow::Owned(format!("builtins.{name}"))),
 		}
 	}
+}
+
+pub enum ModuleBinding<'a> {
+	Declared(&'a Symbol),
+	Imported(&'a Import),
 }
 
 /// What a name means in the source it was read from.
@@ -152,17 +166,18 @@ pub fn eval_call_rtype(
 	class: &ReifiedClass,
 	method: &str,
 	arguments: &[Option<TypeId>],
+	access: Access,
 ) -> Option<Type> {
 	let declaring = DeclaringClass::of(stubs, class, method)?;
 	let Symbol::Functions(overloads) = declaring.member(method)? else {
 		return None;
 	};
 	let bindings = declaring.bindings(stubs);
-	let chosen = declaring.chosen_overload(stubs, overloads, arguments, &bindings)?;
+	let chosen = declaring.chosen_overload(stubs, overloads, arguments, &bindings, access)?;
 	let bound = inferred_bindings(
 		stubs,
 		declaring.module()?,
-		bound_parameters(chosen),
+		access.parameters()(chosen),
 		arguments,
 		bindings,
 	);
@@ -195,12 +210,35 @@ pub enum Declaration {
 	Variable(String),
 }
 
+// TODO: version-guard these; 18.0 spells Command as odoo.fields.Command
+const ODOO_NAMESPACE_SHORTCUTS: &[(&str, &str)] = &[
+	("Command", "odoo.orm.commands.Command"),
+	("SUPERUSER_ID", "odoo.orm.utils.SUPERUSER_ID"),
+	("_", "odoo.tools.translate._"),
+	("_lt", "odoo.tools.translate._lt"),
+];
+
 pub fn resolved_declaration(stubs: &Stubs, qualified_name: &str) -> Option<Declared> {
 	if stubs.module(qualified_name).is_some() {
 		return Some(Declared::Module(qualified_name.into()));
 	}
 	let (module, name) = qualified_name.rsplit_once('.')?;
-	stubs.declaration_of(module, name)
+	if let Some(declared) = stubs.declaration_of(module, name) {
+		return Some(declared);
+	}
+	if module != "odoo" {
+		return None;
+	}
+	let (_, patched) = ODOO_NAMESPACE_SHORTCUTS
+		.iter()
+		.find(|(shortcut, _)| *shortcut == name)?;
+	resolved_declaration(stubs, patched)
+}
+
+pub fn declaring_member(stubs: &Stubs, class: &ReifiedClass, name: &str) -> Option<(Arc<str>, Range<usize>)> {
+	let declaring = DeclaringClass::of(stubs, class, name)?;
+	let module = declaring.mro.last()?.module.clone();
+	Some((module, declaring.member(name)?.range()))
 }
 
 pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration> {
@@ -304,9 +342,13 @@ fn signature_of(name: &str, parameters: &[Parameter], function: &Function, retur
 }
 
 pub fn declared_type(stubs: &Stubs, names: &SourceNames, name: &str) -> Option<Type> {
-	let qualified_name = names.qualified_declaration(name)?;
-	let Declared::Symbol { module, name } = resolved_declaration(stubs, &qualified_name)? else {
-		return None;
+	type_of_qualified(stubs, &names.qualified_declaration(name)?)
+}
+
+pub fn type_of_qualified(stubs: &Stubs, qualified_name: &str) -> Option<Type> {
+	let (module, name) = match resolved_declaration(stubs, qualified_name)? {
+		Declared::Module(path) => return Some(Type::Module(path.as_ref().into())),
+		Declared::Symbol { module, name } => (module, name),
 	};
 	let bindings = Bindings::new();
 	match stubs.module(&module)?.symbols.get(&name)? {
@@ -359,7 +401,7 @@ pub fn eval_declared_rtype(stubs: &Stubs, qualified_name: &str, arguments: &[Opt
 			else {
 				return None;
 			};
-			eval_call_rtype(stubs, &receiver, "__call__", arguments)
+			eval_call_rtype(stubs, &receiver, "__call__", arguments, Access::OnInstance)
 		}
 		Symbol::TypeVar(_) => None,
 	}
@@ -378,7 +420,8 @@ fn eval_ctor_rtype(stubs: &Stubs, module: &str, name: &str, arguments: &[Option<
 	let Some(Symbol::Functions(overloads)) = declaring.member(ctor) else {
 		return Some(class);
 	};
-	let Some(chosen) = declaring.chosen_overload(stubs, overloads, arguments, &Bindings::new()) else {
+	let Some(chosen) = declaring.chosen_overload(stubs, overloads, arguments, &Bindings::new(), Access::OnInstance)
+	else {
 		return Some(class);
 	};
 	let bound = inferred_bindings(stubs, module, bound_parameters(chosen), arguments, Bindings::new());
@@ -468,18 +511,26 @@ impl DeclaringClass {
 		overloads: &'a [Function],
 		arguments: &[Option<TypeId>],
 		bindings: &Bindings,
+		access: Access,
 	) -> Option<&'a Function> {
 		let callable = || {
 			overloads.iter().filter(|function| {
-				accepts(bound_parameters(function), arguments.len()) && !refuses_every_argument(function)
+				accepts(access.parameters()(function), arguments.len()) && !refuses_every_argument(function)
 			})
 		};
 		callable()
-			.find(|function| self.fits(stubs, function, arguments, bindings))
+			.find(|function| self.fits(stubs, function, arguments, bindings, access))
 			.or_else(|| callable().next())
 	}
-	fn fits(&self, stubs: &Stubs, function: &Function, arguments: &[Option<TypeId>], bindings: &Bindings) -> bool {
-		for (parameter, argument) in bound_parameters(function).iter().zip(arguments) {
+	fn fits(
+		&self,
+		stubs: &Stubs,
+		function: &Function,
+		arguments: &[Option<TypeId>],
+		bindings: &Bindings,
+		access: Access,
+	) -> bool {
+		for (parameter, argument) in access.parameters()(function).iter().zip(arguments) {
 			if matches!(parameter.kind, ParameterKind::Star | ParameterKind::DoubleStar) {
 				break;
 			}
@@ -600,7 +651,7 @@ fn protocol_bindings(stubs: &Stubs, module: &str, name: &str, argument: &Reified
 		.iter()
 		.filter(|parameter| matches!(parameter.kind, ParameterKind::Required))
 		.count();
-	let returns = eval_call_rtype(stubs, argument, method, &vec![None; arity])?;
+	let returns = eval_call_rtype(stubs, argument, method, &vec![None; arity], Access::OnInstance)?;
 	let mut bound = Bindings::new();
 	bind_type_parameters(stubs, module, declared.returns.as_ref()?, &returns, &mut bound, budget);
 	Some(bound)
@@ -929,7 +980,7 @@ mod tests {
 		let stubs = index.stubs.get().unwrap();
 		let str_ = || class_type(class::STR);
 		let call = |class: ReifiedClass, method: &str, arguments: &[Option<TypeId>]| {
-			eval_call_rtype(stubs, &class, method, arguments)
+			eval_call_rtype(stubs, &class, method, arguments, Access::OnInstance)
 		};
 
 		assert_eq!(call(reified(class::LIST, &[intern(str_())]), "pop", &[]), Some(str_()));
@@ -1160,8 +1211,15 @@ mod tests {
 		let stubs = index.stubs.get().unwrap();
 		let date = || class_type(class::DATE);
 		let timedelta = || class_type("datetime.timedelta");
-		let subtract =
-			|argument: Type| eval_call_rtype(stubs, &reified(class::DATE, &[]), "__sub__", &[Some(intern(argument))]);
+		let subtract = |argument: Type| {
+			eval_call_rtype(
+				stubs,
+				&reified(class::DATE, &[]),
+				"__sub__",
+				&[Some(intern(argument))],
+				Access::OnInstance,
+			)
+		};
 
 		assert_eq!(subtract(date()), Some(timedelta()));
 		assert_eq!(subtract(timedelta()), Some(date()));

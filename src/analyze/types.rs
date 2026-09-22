@@ -36,6 +36,7 @@ pub enum Type {
 	Class(ReifiedClass),
 	/// The class itself rather than an instance of it, e.g. `str`
 	ClassObject(ReifiedClass),
+	Module(ImStr),
 	/// A bag of enumerated properties and their types
 	DictBag(Properties),
 	Tuple(Vec<TypeId>),
@@ -153,6 +154,7 @@ impl Debug for Type {
 			}
 			Type::DictBag(properties) => f.debug_tuple("DictBag").field(properties).finish(),
 			Type::Tuple(items) => f.debug_tuple("Tuple").field(items).finish(),
+			Type::Module(module) => f.debug_tuple("Module").field(module).finish(),
 			Type::Value => f.write_str("Value"),
 		}
 	}
@@ -189,6 +191,7 @@ impl Type {
 			| Type::Callable(_)
 			| Type::DictBag(_)
 			| Type::Tuple(_)
+			| Type::Module(_)
 			| Type::Value => None,
 		}
 	}
@@ -205,6 +208,7 @@ impl Type {
 			| Type::ClassObject(_)
 			| Type::DictBag(_)
 			| Type::Tuple(_)
+			| Type::Module(_)
 			| Type::Value => None,
 		}
 	}
@@ -221,6 +225,7 @@ impl Type {
 			| Type::ClassObject(_)
 			| Type::DictBag(_)
 			| Type::Tuple(_)
+			| Type::Module(_)
 			| Type::Value => None,
 		}
 	}

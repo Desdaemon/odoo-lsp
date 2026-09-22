@@ -138,6 +138,11 @@ fn test_recordset_methods() {
 	assert_eq!(type_of("rec.browse(1).bar"), Some(_C!(class::STR)));
 	assert_eq!(type_of("rec.display_name"), Some(_C!(class::STR)));
 	assert_eq!(type_of("rec.ids"), Some(_C!(class::LIST, _T!(_C!(class::ID)))));
+	assert_eq!(
+		type_of("rec.label"),
+		Some(_C!(class::STR)),
+		"a declared property answers what its getter returns"
+	);
 	assert_eq!(type_of("rec.create_uid"), Some(Type::Model("res.users".into())));
 	assert_eq!(
 		type_of("rec._origin.bar"),

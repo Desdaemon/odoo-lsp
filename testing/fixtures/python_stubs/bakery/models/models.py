@@ -17,6 +17,14 @@ def local_groupby(iterable, key=None):
     return groups.items()
 
 
+def local_completions(data):
+    import json
+    what = json.dumps(data)
+    #^type str
+    #               ^complete dumps
+    #               ^hover id:json-dumps-function
+    return what
+
 
 class Bread(models.Model):
     _name = 'bakery.bread'
@@ -97,8 +105,10 @@ class Bread(models.Model):
         #^type str
         day = date(2024, 1, 1)
         #^type date
+        #     ^hover (class) date(year: SupportsIndex, month: SupportsIndex, day: SupportsIndex)
         tally = Counter()
         #^type Counter
+        #       ^hover (class) Counter[_T](iterable: None = ...) +3 overloads
         ordered = sorted(self.flavours())
         #^type list[str]
         by_length = sorted(self.flavours(), key=len)
@@ -107,11 +117,23 @@ class Bread(models.Model):
     def test_odoo_sources(self):
         price = format_amount(3)
         #^type str
+        #       ^hover (function) def format_amount(amount, currency = ...) -> str
         delivery = next_workday(self.baked_on())
         #^type date
         collector = Collector('sourdough')
         #^type Collector
         held = collector.flush()
+        #^type str
+        #                ^complete flush
+        #                ^hover (method) def flush() -> str
+        gathered = Collector.gather('x')
+        #^type str
+        #                      ^complete gather
+        #                      ^hover (method) def gather(name) -> str
+        #                      ^def odoo/tools/misc.py:38:5
+        blanked = Collector.blank()
+        #^type str
+        unbound = Collector.flush(collector)
         #^type str
 
 
@@ -147,6 +169,14 @@ class Bread(models.Model):
             #     ^type Model("bakery.bread")
             pass
 
+    def test_module_members(self):
+        import os.path
+        blob = os.path.join('bakery', 'bread')
+        #^type str
+        #                  ^complete join
+        where = os.path
+        #^type Module("os.path")
+
     def pairs(self) -> list[tuple[str, int]]:
         return []
 
@@ -159,3 +189,20 @@ class Bread(models.Model):
         #^type str
         empty = dict()
         #^type dict
+
+    def test_generic_hovers(self):
+        import os.path
+        where = os.path
+        #       ^hover (module) os
+        #          ^hover (module) os.path
+        day = self.baked_on()
+        year = day.year
+        #      ^hover (variable) day: date
+        #          ^hover (variable) year: int
+        label = str(123)
+        #       ^hover (class) str(object: object = ...) +1 overload
+        total = len(self.flavours())
+        #       ^hover (function) def len(obj: Sized) -> int
+        flavours = self.flavours()
+        first = flavours.pop()
+        #                ^hover (method) def pop(index: SupportsIndex = ...) -> _T

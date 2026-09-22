@@ -1,12 +1,14 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use python_stubs::{ExportKind, ExportedName};
+use python_stubs::{ExportKind, ExportedName, ExportedNames, Import};
 use ropey::RopeSlice;
 use tower_lsp_server::ls_types::*;
 use tree_sitter::Node;
 
-use crate::analyze::{ReifiedClass, SourceNames};
+use crate::analyze::{ModuleBinding, ReifiedClass, SourceNames, TypeId};
 use crate::backend::Backend;
+use crate::index::Index;
 use crate::utils::{ByteOffset, MaxVec, NodeExt, RangeExt, rope_conv};
 
 pub(super) struct ParsedSource<'a> {
@@ -25,22 +27,21 @@ impl Backend {
 		limit: usize,
 	) -> Option<CompletionResponse> {
 		let stubs = self.index.stubs.get()?;
-		let exports = stubs.exported_names()?;
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let mut items = MaxVec::new(limit);
 		match site {
 			ImportSite::Module => items.extend(
-				(exports.modules_starting_with(needle))
+				(stubs.modules_starting_with(needle).into_iter())
 					.map(|module| imported_item(module.to_string(), CompletionItemKind::MODULE, range)),
 			),
 			ImportSite::Member(module) => {
-				let submodules = exports.submodules_of(module, needle);
+				let submodules = stubs.submodules_of(module, needle);
 				items.extend(
 					(submodules.iter()).map(|name| imported_item(name.to_string(), CompletionItemKind::MODULE, range)),
 				);
 				items.extend(
 					(stubs.members_of_module(module, needle).into_iter())
-						.filter(|export| !submodules.contains(&&*export.name))
+						.filter(|export| !submodules.contains(&export.name))
 						.map(|export| imported_item(export.name.to_string(), item_kind(export.kind), range)),
 				);
 			}
@@ -58,7 +59,6 @@ impl Backend {
 	) -> Option<CompletionResponse> {
 		let ParsedSource { file, contents, rope } = source;
 		let stubs = self.index.stubs.get()?;
-		let exports = stubs.exported_names()?;
 		let bound = SourceNames::of(contents);
 		let prologue = import_prologue(file);
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
@@ -68,11 +68,11 @@ impl Backend {
 			None => module.to_string(),
 		};
 		let mut items = MaxVec::new(limit);
-		let submodules = exports.submodules_of(module, needle);
+		let submodules = stubs.submodules_of(module, needle);
 		items.extend((submodules.iter()).map(|name| submodule_item(module, name, range, &prologue, rope, &bound)));
 		items.extend(
 			(stubs.members_of_module(module, needle).iter())
-				.filter(|export| !submodules.contains(&&*export.name))
+				.filter(|export| !submodules.contains(&export.name))
 				.map(|export| export_item(export, range, detail.clone(), import.clone())),
 		);
 		Some(completion_list(items))
@@ -107,19 +107,36 @@ impl Backend {
 			return None;
 		}
 		let ParsedSource { file, contents, rope } = source;
-		let exports = self.index.stubs.get()?.exported_names()?;
+		let stubs = self.index.stubs.get()?;
+		let exports = stubs.exported_names()?;
 		let bound = SourceNames::of(contents);
 		let prologue = import_prologue(file);
+		let cutoff = module_cutoff(file, replaced.start, contents.len());
+		let spelled_at = replaced.start;
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let mut items = MaxVec::new(limit);
+		let locals = (self.index.scope_at(file, spelled_at, contents))
+			.map(|scope| {
+				(scope.iter())
+					.filter(|(name, _)| name.starts_with(needle))
+					.map(|(name, type_)| (name.to_string(), type_))
+					.collect::<HashMap<_, _>>()
+			})
+			.unwrap_or_default();
+		items.extend((locals.iter()).map(|(name, type_)| local_item(name, *type_, range, &self.index)));
 		items.extend(
-			(exports.modules_starting_with(needle))
-				.filter(|module| !bound.binds(module))
-				.map(|module| module_item(module, range, &prologue, rope)),
+			(bound.visible_at(cutoff))
+				.filter(|(name, _)| name.starts_with(needle) && !locals.contains_key(*name))
+				.map(|(name, binding)| bound_item(name, binding, range, contents, &exports)),
+		);
+		items.extend(
+			(stubs.modules_starting_with(needle).into_iter())
+				.filter(|module| !bound.binds(module) && !locals.contains_key(&**module))
+				.map(|module| module_item(&module, range, &prologue, rope)),
 		);
 		items.extend(
 			(exports.starting_with(needle).iter())
-				.filter(|export| !bound.binds(&export.name))
+				.filter(|export| !bound.binds(&export.name) && !locals.contains_key(&*export.name))
 				.map(|export| {
 					let (import, detail) = match &*export.module {
 						"builtins" => (None, export.module.to_string()),
@@ -133,6 +150,67 @@ impl Backend {
 		);
 		Some(completion_list(items))
 	}
+}
+
+fn module_cutoff(file: Node, offset: usize, length: usize) -> usize {
+	let mut node = file.named_descendant_for_byte_range(offset, offset);
+	while let Some(current) = node {
+		if current.kind() == "function_definition" {
+			return length;
+		}
+		node = current.parent();
+	}
+	offset
+}
+
+fn bound_item(
+	name: &str,
+	binding: ModuleBinding,
+	range: Range,
+	contents: &str,
+	exports: &ExportedNames,
+) -> CompletionItem {
+	let (kind, detail) = match binding {
+		ModuleBinding::Declared(symbol) => (symbol.export_kind(), None),
+		ModuleBinding::Imported(import) => (imported_kind(import, exports), Some(spelled_import(import, contents))),
+	};
+	CompletionItem {
+		label: name.to_string(),
+		detail,
+		kind: Some(item_kind(kind)),
+		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+			range,
+			new_text: name.to_string(),
+		})),
+		..Default::default()
+	}
+}
+
+fn local_item(name: &str, type_: TypeId, range: Range, index: &Index) -> CompletionItem {
+	CompletionItem {
+		label: name.to_string(),
+		detail: index.type_display(type_),
+		kind: Some(CompletionItemKind::VARIABLE),
+		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+			range,
+			new_text: name.to_string(),
+		})),
+		..Default::default()
+	}
+}
+
+fn imported_kind(import: &Import, exports: &ExportedNames) -> ExportKind {
+	let Some(name) = import.name.as_deref() else {
+		return ExportKind::Variable;
+	};
+	(exports.members_of(&import.module, name).iter())
+		.find(|export| &*export.name == name)
+		.map_or(ExportKind::Variable, |export| export.kind)
+}
+
+fn spelled_import(import: &Import, contents: &str) -> String {
+	let spelled = contents.get(import.range.clone()).unwrap_or_default();
+	spelled.lines().next().unwrap_or_default().trim().to_string()
 }
 
 pub(super) fn completion_list(items: MaxVec<CompletionItem>) -> CompletionResponse {

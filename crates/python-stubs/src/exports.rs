@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use crate::site::{SiteModule, site_modules};
 use crate::stub::{Import, Symbol};
 use crate::stubs::package_of;
-use crate::{Guards, StubModule, Version, typeshed};
+use crate::{Guards, ModuleMounts, StubModule, Version, typeshed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
@@ -36,9 +36,9 @@ impl ExportedNames {
 		platform: &str,
 		installed: &[PathBuf],
 		workspaces: &[PathBuf],
-		excluded: &[&str],
+		mounts: &ModuleMounts,
 	) -> Self {
-		let installed = site_modules(installed, workspaces, excluded);
+		let installed = site_modules(installed, workspaces, mounts);
 		let declarations = Declarations::read(version, platform, &installed);
 		let mut ranked = vec![];
 		let mut indexed = vec![];
@@ -377,7 +377,7 @@ mod tests {
 	use super::*;
 
 	fn exports() -> ExportedNames {
-		ExportedNames::of((3, 12), "linux", &[], &[], &[])
+		ExportedNames::of((3, 12), "linux", &[], &[], &ModuleMounts::default())
 	}
 
 	fn modules_of<'a>(exports: &'a ExportedNames, name: &str) -> Vec<&'a str> {
@@ -398,7 +398,7 @@ mod tests {
 	}
 
 	fn installed() -> ExportedNames {
-		ExportedNames::of((3, 12), "linux", &[fixture()], &[], &[])
+		ExportedNames::of((3, 12), "linux", &[fixture()], &[], &ModuleMounts::default())
 	}
 
 	fn members(exports: &ExportedNames, module: &str) -> Vec<String> {
@@ -450,7 +450,7 @@ mod tests {
 		assert_eq!(exports.submodules_of("fizz", ""), ["api", "deep"]);
 		assert!(members(&exports, "fizz.api").is_empty());
 
-		let workspace = ExportedNames::of((3, 12), "linux", &[], &[fixture()], &[]);
+		let workspace = ExportedNames::of((3, 12), "linux", &[], &[fixture()], &ModuleMounts::default());
 		assert!(workspace.is_indexed("fizz.api"));
 		assert_eq!(members(&workspace, "fizz.api"), ["brew"]);
 	}
@@ -504,7 +504,7 @@ mod tests {
 	#[test]
 	fn honours_the_availability_of_a_module() {
 		assert!(modules_of(&exports(), "TOMLDecodeError").contains(&"tomllib"));
-		let older = ExportedNames::of((3, 10), "linux", &[], &[], &[]);
+		let older = ExportedNames::of((3, 10), "linux", &[], &[], &ModuleMounts::default());
 		assert!(modules_of(&older, "TOMLDecodeError").is_empty());
 	}
 

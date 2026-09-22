@@ -116,6 +116,27 @@ class Foo(models.Model):
 }
 
 #[test]
+fn hovering_a_property_shows_its_value_and_docstring() {
+	let py: &'static str = r#"
+class Crate(models.Model):
+    _name = 'crate.model'
+
+    @property
+    def ids(self):
+        """The ids this recordset holds."""
+        return list(self._ids)
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+	let hover = index.hover_property_name("ids", "crate.model", None).unwrap().unwrap();
+	let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+		panic!("expected markup");
+	};
+	assert!(value.contains("(property) ids: list[Id]"), "{value}");
+	assert!(value.contains("The ids this recordset holds."), "{value}");
+}
+
+#[test]
 fn test_model_docstring() {
 	let py = r#"
 class Foo(models.Model):

@@ -1,7 +1,7 @@
 //! Methods related to type analysis. The two most important methods are
 //! [`Index::model_of_range`] and [`Index::type_of`].
 
-use std::{ops::ControlFlow, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, ops::ControlFlow, path::PathBuf, sync::Arc};
 
 use fomat_macros::fomat;
 use lasso::Spur;
@@ -13,6 +13,7 @@ use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 use crate::index::{_G, _R, Index, Symbol};
 use crate::model::{Evaluated, Method, ModelName, PropertyInfo};
 use crate::prelude::*;
+use crate::python::PyImports;
 use crate::test_utils;
 use crate::{ImStr, dig, format_loc};
 use ts_macros::query;
@@ -21,8 +22,8 @@ mod scope;
 mod stub_types;
 pub use scope::Scope;
 pub(crate) use stub_types::{
-	Access, Binding, Declaration, SourceNames, StubSignature, declaration_of, declared_type, method_signatures,
-	resolved_declaration,
+	Access, Binding, Declaration, ModuleBinding, SourceNames, StubSignature, declaration_of, declared_type,
+	declaring_member, method_signatures, resolved_declaration,
 };
 
 macro_rules! _C {
@@ -113,7 +114,8 @@ query! {
 
 #[rustfmt::skip]
 query! {
-	PythonBuiltinCall(Append, AppendList, AppendMap, AppendMapKey, AppendValue, UpdateMap, UpdateArgs);
+	PythonBuiltinCall(AppendList, AppendMap, AppendMapKey, AppendValue, UpdateMap, UpdateArgs,
+		SetdefaultMap, SetdefaultKey, SetdefaultValue);
 // value.append(...) OR value['foobar'].append(...)
 (call
   (attribute
@@ -125,7 +127,7 @@ query! {
 (call
   (attribute
     (identifier) @APPEND_LIST
-    (identifier) @APPEND)
+    (identifier) @_append)
   (argument_list . (_) @APPEND_VALUE)
   (#eq? @_append "append"))
 
@@ -136,6 +138,14 @@ query! {
   	(identifier) @_update)
   (argument_list) @UPDATE_ARGS
   (#eq? @_update "update"))
+
+// value.setdefault(key, default)
+(call
+  (attribute
+  	(identifier) @SETDEFAULT_MAP
+  	(identifier) @_setdefault)
+  (argument_list . (_) @SETDEFAULT_KEY . (_) @SETDEFAULT_VALUE)
+  (#eq? @_setdefault "setdefault"))
 }
 
 pub type ScopeControlFlow = ControlFlow<Option<Scope>, bool>;
@@ -146,45 +156,33 @@ impl Index {
 		self.try_resolve_model(_TR!(type_at_cursor), &scope)
 	}
 	pub fn type_of_range(&self, root: Node<'_>, range: ByteRange, contents: &str) -> Option<(TypeId, Scope)> {
-		// Phase 1: Determine the scope.
 		let anchor = determine_scope(root, contents, range.start.0)?;
 		let body = anchor.body();
-
-		// Phase 2: Build the scope up to offset
-		// What contributes to a method scope's variables?
-		// 1. Top-level statements; completely opaque to us.
-		// 2. Class definitions; technically useless to us.
-		//    Self-type analysis only uses a small part of the class definition.
-		// 3. Parameters, e.g. self which always has a fixed type
-		// 4. Assignments (including walrus-assignment)
-		let mut scope = Scope::default();
-		let self_type = match anchor {
-			ScopeAnchor::Method { model, receiver, .. } => {
-				let model = model.map(|model| &contents[model.byte_range().shrink(1)]);
-				if let Some(model) = model {
-					scope.insert(receiver.to_string(), _T!(Type::Model(model.into())));
-					scope.super_ = Some(receiver.into());
-				}
-				model
-			}
-			ScopeAnchor::Standalone(_) => None,
-		};
-
-		// special case: is this a property?
-		// TODO: fields
+		let scope = anchored_scope(&anchor, contents);
+		// TODO: a field declaration names its own type
 		let node_at_cursor = body.descendant_for_byte_range(range.start.0, range.end.0)?;
 		if node_at_cursor.kind() == "identifier" && body.child_by_field_name("name") == Some(node_at_cursor) {
+			let (model, _) = anchor.model_receiver(contents)?;
 			return Some((
 				_T!(Type::Method(
-					_T!(Type::Model(self_type?.into())),
+					_T!(Type::Model(model.into())),
 					contents[node_at_cursor.byte_range()].into()
 				)),
 				scope,
 			));
 		}
-
-		// Phase 3: With the proper context available, determine the type of the node.
 		self.type_of_node(Some(scope), body, range, contents)
+	}
+	pub fn scope_at(&self, root: Node<'_>, offset: usize, contents: &str) -> Option<Scope> {
+		let anchor = determine_scope(root, contents, offset)?;
+		let body = anchor.body();
+		let mut scope = self.walked_scope(anchored_scope(&anchor, contents), body, offset, contents);
+		for name in bound_names(body, offset, contents) {
+			if scope.get(name.as_str()).is_none() {
+				scope.insert(name, _T!(Type::Value));
+			}
+		}
+		Some(scope)
 	}
 	pub fn type_of_node(
 		&self,
@@ -193,15 +191,17 @@ impl Index {
 		range: ByteRange,
 		contents: &str,
 	) -> Option<(TypeId, Scope)> {
-		let mut scope = scope.unwrap_or_default();
-		scope.read_names_of(contents);
-		let (orig_scope, scope) = Self::walk_scope(node, Some(scope), |scope, node| {
-			self.build_scope(scope, node, range.end.0, contents)
-		});
-		let scope = scope.unwrap_or(orig_scope);
+		let scope = self.walked_scope(scope.unwrap_or_default(), node, range.end.0, contents);
 		let node_at_cursor = node.descendant_for_byte_range(range.start.0, range.end.0)?;
 		let type_at_cursor = self.type_of(node_at_cursor, &scope, contents)?;
 		Some((type_at_cursor, scope))
+	}
+	fn walked_scope(&self, mut scope: Scope, body: Node<'_>, offset: usize, contents: &str) -> Scope {
+		scope.read_names_of(contents);
+		let (outer, walked) = Self::walk_scope(body, Some(scope), |scope, node| {
+			self.build_scope(scope, node, offset, contents)
+		});
+		walked.unwrap_or(outer)
 	}
 	/// Builds the scope up to `offset`, in bytes.
 	///
@@ -216,6 +216,15 @@ impl Index {
 			return ControlFlow::Break(Some(core::mem::take(scope)));
 		}
 		match node.kind() {
+			"import_statement" | "import_from_statement" => {
+				if let Some(stubs) = self.stubs.get() {
+					for (bound_name, qualified_path) in imported_bindings(node, contents) {
+						if let Some(type_) = stub_types::type_of_qualified(stubs, &qualified_path) {
+							scope.insert(bound_name.to_string(), _T!(type_));
+						}
+					}
+				}
+			}
 			"assignment" | "named_expression" => {
 				// (_ left right)
 				let lhs = node.python_nth_named_child::<0>().unwrap();
@@ -226,18 +235,17 @@ impl Index {
 					let lhs = &contents[lhs.byte_range()];
 					scope.insert(lhs.to_string(), id);
 				} else if lhs.kind() == "subscript"
-					&& let Some(map) = dig!(lhs, identifier)
-					&& let Some(key) = dig!(lhs, string[1].string_content[1])
+					&& let Some(map) = lhs
+						.child_by_field_name("value")
+						.filter(|map| map.kind() == "identifier")
+					&& let Some(key) = lhs.child_by_field_name("subscript")
 					&& let Some(rhs) = lhs.python_next_named_sibling()
 				{
 					let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-					let key = &contents[key.byte_range()];
+					let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+					let key = self.type_of(key, scope, contents);
 					scope.update(&contents[map.byte_range()], |type_| {
-						let Type::DictBag(properties) = type_ else {
-							return false;
-						};
-						properties.set_key(key.into(), value);
-						true
+						ascribed_into_map(type_, spelled_key, key, value)
 					});
 				} else if lhs.kind() == "pattern_list"
 					&& let Some(rhs) = lhs.python_next_named_sibling()
@@ -350,14 +358,11 @@ impl Index {
 						});
 					}
 				} else if let Some(map) = call.nodes_for_capture_index(PythonBuiltinCall::UpdateMap as _).next() {
-					let Some(Type::DictBag(properties)) = scope.resolve(&contents[map.byte_range()]) else {
-						return ControlFlow::Continue(false);
-					};
 					let Some(args) = call.nodes_for_capture_index(PythonBuiltinCall::UpdateArgs as _).next() else {
 						return ControlFlow::Continue(false);
 					};
 
-					let mut properties = properties.clone();
+					let mut properties = Properties::default();
 					let mut cursor = args.walk();
 					let mut children = args.named_children(&mut cursor).peekable();
 					if let Some(first) = children.peek()
@@ -382,7 +387,39 @@ impl Index {
 						}
 					}
 
-					scope.insert(contents[map.byte_range()].to_string(), _T!(Type::DictBag(properties)));
+					scope.update(&contents[map.byte_range()], |type_| {
+						let mut ascribed = false;
+						for (key, value) in properties.splay() {
+							let (spelled, key) = match key {
+								DictKey::String(spelled) => (Some(spelled.as_str()), Some(_T!(_C!(class::STR)))),
+								DictKey::Type(key) => (None, Some(*key)),
+							};
+							ascribed |= ascribed_into_map(type_, spelled, key, *value);
+						}
+						ascribed
+					});
+				} else if let Some(map) = call
+					.nodes_for_capture_index(PythonBuiltinCall::SetdefaultMap as _)
+					.next()
+				{
+					let Some(key) = call
+						.nodes_for_capture_index(PythonBuiltinCall::SetdefaultKey as _)
+						.next()
+					else {
+						return ControlFlow::Continue(false);
+					};
+					let Some(value) = call
+						.nodes_for_capture_index(PythonBuiltinCall::SetdefaultValue as _)
+						.next()
+					else {
+						return ControlFlow::Continue(false);
+					};
+					let value = self.type_of(value, scope, contents).unwrap_or_else(|| _T!(Type::Value));
+					let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+					let key = self.type_of(key, scope, contents);
+					scope.update(&contents[map.byte_range()], |type_| {
+						ascribed_into_map(type_, spelled_key, key, value)
+					});
 				}
 			}
 			"with_statement" => {
@@ -545,7 +582,8 @@ impl Index {
 					};
 					let dunder = dunder_of(node.child_by_field_name("operator")?.kind())?;
 					let right = self.type_of(node.child_by_field_name("right")?, scope, contents);
-					let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[right])?;
+					let returns =
+						stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[right], Access::OnInstance)?;
 					Some(_T!(returns))
 				};
 				operated().or(Some(left))
@@ -558,7 +596,8 @@ impl Index {
 						return None;
 					};
 					let dunder = unary_dunder_of(node.child_by_field_name("operator")?.kind())?;
-					let returns = stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[])?;
+					let returns =
+						stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[], Access::OnInstance)?;
 					Some(_T!(returns))
 				};
 				operated().or(Some(operand))
@@ -593,33 +632,51 @@ impl Index {
 			}
 			"dictionary" => {
 				let mut properties = Properties::default();
+				let mut splatted = None;
 				for child in node.named_children(&mut node.walk()) {
 					if child.kind() == "pair"
 						&& let Some(lhs) = child.child_by_field_name("key")
 						&& let Some(rhs) = child.child_by_field_name("value")
 					{
-						let key;
-						if let Some(lhs) = dig!(lhs, string_content[1]) {
-							key = DictKey::String(ImStr::from(&contents[lhs.byte_range()]));
-						} else if matches!(lhs.kind(), "true" | "false" | "string" | "none" | "float" | "integer") {
-							key = DictKey::Type(_T!(_C!(&contents[lhs.byte_range()])));
-						} else if let Some(lhs) = self.type_of(lhs, scope, contents) {
-							key = DictKey::Type(lhs);
-						} else {
-							continue;
-						}
+						let key = match dig!(lhs, string_content[1]) {
+							Some(spelled) => DictKey::String(ImStr::from(&contents[spelled.byte_range()])),
+							None if lhs.kind() == "string" => DictKey::String(ImStr::from("")),
+							None => match self.type_of(lhs, scope, contents) {
+								Some(lhs) => DictKey::Type(lhs),
+								None => continue,
+							},
+						};
 
 						let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 						properties.set(key, value);
 					} else if child.kind() == "dictionary_splat"
 						&& let Some(splat) = child.python_nth_named_child::<0>()
 						&& let Some(splat) = self.type_of(splat, scope, contents)
-						&& let Type::DictBag(splat) = _TR!(splat)
 					{
-						properties.merge(splat);
+						match _TR!(splat) {
+							Type::DictBag(splat) => properties.merge(splat),
+							Type::Class(ReifiedClass(class, arguments))
+								if class.is(class::DICT) && arguments.len() == 2 =>
+							{
+								splatted = Some((arguments[0], arguments[1]));
+							}
+							_ => {}
+						}
 					}
 				}
-				Some(_T!(Type::DictBag(properties)))
+				let has_spelled_key = properties
+					.splay()
+					.iter()
+					.any(|(key, _)| matches!(key, DictKey::String(_)));
+				if has_spelled_key {
+					return Some(_T!(Type::DictBag(properties)));
+				}
+				let value_id = _T!(Type::Value);
+				let (key, value) = match properties.splay().first() {
+					Some((DictKey::Type(key), value)) => (*key, *value),
+					_ => splatted.unwrap_or((value_id, value_id)),
+				};
+				Some(_T!(_C!(class::DICT, key, value)))
 			}
 			"list" => {
 				let element = node
@@ -683,10 +740,11 @@ impl Index {
 		let Type::Class(class) = _TR!(tid) else {
 			return None;
 		};
-		let Type::Class(iterator) = stub_types::eval_call_rtype(stubs, class, "__iter__", &[])? else {
+		let Type::Class(iterator) = stub_types::eval_call_rtype(stubs, class, "__iter__", &[], Access::OnInstance)?
+		else {
 			return None;
 		};
-		let element = stub_types::eval_call_rtype(stubs, &iterator, "__next__", &[])?;
+		let element = stub_types::eval_call_rtype(stubs, &iterator, "__next__", &[], Access::OnInstance)?;
 		Some(_T!(element))
 	}
 	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
@@ -718,7 +776,9 @@ impl Index {
 				let model = self.try_resolve_model(lhs, scope)?;
 				Some(Type::Method(_T!(Type::Model(_R(model).into())), attrname.into()))
 			}
-			dict_method @ ("items" | "get") if lhs.is_dictlike() => Some(Type::Method(lhsid, dict_method.into())),
+			dict_method @ ("items" | "get" | "setdefault") if lhs.is_dictlike() => {
+				Some(Type::Method(lhsid, dict_method.into()))
+			}
 			func if FORM_METHODS.contains(func) => self
 				.try_resolve_model(lhs, scope)
 				.map(|model| Type::ModelFn(_R(model).into())),
@@ -731,6 +791,9 @@ impl Index {
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
 		if let Some(hooked) = hooked_attribute(type_, attr) {
 			return Some(hooked);
+		}
+		if let Type::Module(module) = type_ {
+			return stub_types::type_of_qualified(self.stubs.get()?, &format!("{module}.{attr}"));
 		}
 		let Some(model) = self.try_resolve_model(type_, scope) else {
 			let (class, access) = type_.accessed_class()?;
@@ -757,6 +820,13 @@ impl Index {
 					}
 				}
 				PropertyInfo::Method => Some(Type::Method(_T!(Type::Model(_R(model).into())), attr.into())),
+				PropertyInfo::Property => {
+					drop(model_entry);
+					recordset_member(model, attr, scope.series).or_else(|| {
+						let getter = self.eval_method_rtype(attr_key.into(), model.into(), None)?;
+						Some(_TR!(getter).clone())
+					})
+				}
 			}
 		} else {
 			recordset_member(model, attr, scope.series)
@@ -822,6 +892,7 @@ impl Index {
 			}),
 			Type::Env => Some("Environment".into()),
 			Type::Model(model) => Some(format!(r#"Model["{model}"]"#)),
+			Type::Module(module) => Some(format!(r#"Module["{module}"]"#)),
 			Type::Tuple(items) => Some(fomat! {
 				"tuple["
 				for item in items {
@@ -1041,6 +1112,37 @@ fn appended_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> b
 	true
 }
 
+fn ascribed_into_map(type_: &mut Type, spelled_key: Option<&str>, key: Option<TypeId>, value: TypeId) -> bool {
+	match type_ {
+		Type::DictBag(properties) => match (spelled_key, key) {
+			(Some(spelled), _) => {
+				properties.set_key(spelled.into(), value);
+				true
+			}
+			(None, Some(key)) => {
+				properties.set(DictKey::Type(key), value);
+				true
+			}
+			(None, None) => false,
+		},
+		Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) => {
+			let &[keys, values] = &arguments[..] else {
+				return false;
+			};
+			*arguments = [key.map_or(keys, |key| filled(keys, key)), filled(values, value)].into();
+			true
+		}
+		_ => false,
+	}
+}
+
+pub(super) fn filled(slot: TypeId, with: TypeId) -> TypeId {
+	match _TR!(slot) {
+		Type::Value => with,
+		_ => slot,
+	}
+}
+
 fn appended_into_dict(arguments: &mut TypeArguments, key: Option<TypeId>, value: TypeId) -> bool {
 	let &[keys, values] = &arguments[..] else {
 		return false;
@@ -1179,7 +1281,7 @@ fn unary_dunder_of(operator: &str) -> Option<&'static str> {
 	})
 }
 
-fn is_staticmethod(function: Node, contents: &str) -> bool {
+pub fn has_bare_decorator(function: Node, contents: &str, decorator_name: &str) -> bool {
 	let Some(decorated) = function.parent().filter(|node| node.kind() == "decorated_definition") else {
 		return false;
 	};
@@ -1187,7 +1289,7 @@ fn is_staticmethod(function: Node, contents: &str) -> bool {
 		.named_children(&mut decorated.walk())
 		.filter(|node| node.kind() == "decorator")
 		.filter_map(|decorator| decorator.python_nth_named_child::<0>())
-		.any(|name| name.kind() == "identifier" && &contents[name.byte_range()] == "staticmethod")
+		.any(|name| name.kind() == "identifier" && &contents[name.byte_range()] == decorator_name)
 }
 
 fn is_method_of_class(node: Node) -> bool {
@@ -1276,6 +1378,81 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Vec<Fun
 	)
 }
 
+fn anchored_scope(anchor: &ScopeAnchor, contents: &str) -> Scope {
+	let mut scope = Scope::default();
+	if let Some((model, receiver)) = anchor.model_receiver(contents) {
+		scope.insert(receiver.to_string(), _T!(Type::Model(model.into())));
+		scope.super_ = Some(receiver.into());
+	}
+	scope
+}
+
+fn bound_names(anchor: Node, offset: usize, contents: &str) -> Vec<String> {
+	let mut names = (function_parameters(anchor, contents).into_iter().flatten())
+		.filter_map(|param| param.bound_name().map(ImStr::to_string))
+		.collect::<Vec<_>>();
+	let mut nested_until = None;
+	for node in PreTravel::new(anchor) {
+		if node.start_byte() > offset {
+			break;
+		}
+		if nested_until.is_some_and(|end| node.start_byte() < end) {
+			continue;
+		}
+		nested_until = None;
+		match node.kind() {
+			"function_definition" if node != anchor => {
+				nested_until = Some(node.end_byte());
+				if let Some(name) = node.child_by_field_name("name") {
+					names.push(contents[name.byte_range()].to_string());
+				}
+			}
+			"assignment" | "named_expression" | "for_statement" => {
+				if let Some(target) = node.python_nth_named_child::<0>() {
+					gather_targets(target, contents, &mut names);
+				}
+			}
+			_ => {}
+		}
+	}
+	names
+}
+
+fn gather_targets(target: Node, contents: &str, names: &mut Vec<String>) {
+	if target.kind() == "identifier" {
+		names.push(contents[target.byte_range()].to_string());
+		return;
+	}
+	let mut cursor = target.walk();
+	for child in target.named_children(&mut cursor) {
+		gather_targets(child, contents, names);
+	}
+}
+
+fn imported_bindings<'out>(statement: Node, contents: &'out str) -> Vec<(&'out str, Cow<'out, str>)> {
+	let query = PyImports::query();
+	let mut cursor = QueryCursor::new();
+	let mut matches = cursor.matches(query, statement, contents.as_bytes());
+	let mut bindings = vec![];
+	while let Some(match_) = matches.next() {
+		let captured_text =
+			|capture| (match_.nodes_for_capture_index(capture as _).next()).map(|node| &contents[node.byte_range()]);
+		let Some(name) = captured_text(PyImports::ImportName) else {
+			continue;
+		};
+		let alias = captured_text(PyImports::ImportAlias);
+		bindings.push(match (captured_text(PyImports::ImportModule), alias) {
+			(Some(module), _) => (alias.unwrap_or(name), Cow::Owned(format!("{module}.{name}"))),
+			(None, Some(alias)) => (alias, Cow::Borrowed(name)),
+			(None, None) => {
+				let package = name.split('.').next().unwrap_or(name);
+				(package, Cow::Borrowed(package))
+			}
+		});
+	}
+	bindings
+}
+
 /// The block whose bindings are visible at an offset.
 pub enum ScopeAnchor<'out, 'node> {
 	/// A function inside a class body, bound to the class through its first parameter.
@@ -1289,11 +1466,19 @@ pub enum ScopeAnchor<'out, 'node> {
 	Standalone(Node<'node>),
 }
 
-impl<'node> ScopeAnchor<'_, 'node> {
+impl<'out, 'node> ScopeAnchor<'out, 'node> {
 	pub fn body(&self) -> Node<'node> {
 		match self {
 			ScopeAnchor::Method { body, .. } => *body,
 			ScopeAnchor::Standalone(body) => *body,
+		}
+	}
+	pub fn model_receiver<'a>(&self, contents: &'a str) -> Option<(&'a str, &'out str)> {
+		match self {
+			ScopeAnchor::Method { model, receiver, .. } => {
+				Some((&contents[model.as_ref()?.byte_range().shrink(1)], receiver))
+			}
+			ScopeAnchor::Standalone(_) => None,
 		}
 	}
 }
@@ -1323,7 +1508,7 @@ pub(crate) fn method_anchor<'out, 'node>(
 	function: Node<'node>,
 	contents: &'out str,
 ) -> Option<ScopeAnchor<'out, 'node>> {
-	if !is_method_of_class(function) || is_staticmethod(function, contents) {
+	if !is_method_of_class(function) || has_bare_decorator(function, contents, "staticmethod") {
 		return None;
 	}
 	let receiver = dig!(function, :parameters.identifier)?;

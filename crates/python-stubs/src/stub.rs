@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tree_sitter::{Node, Parser};
 
 use crate::Guards;
+use crate::exports::ExportKind;
 use crate::guards::operand;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +133,13 @@ impl Symbol {
 			}
 		}
 	}
+	pub fn export_kind(&self) -> ExportKind {
+		match self {
+			Symbol::Class(_) => ExportKind::Class,
+			Symbol::Functions(_) => ExportKind::Function,
+			Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => ExportKind::Variable,
+		}
+	}
 	pub fn declared_type(&self) -> Option<&TypeExpr> {
 		match self {
 			Symbol::Variable(declaration) | Symbol::Alias(declaration) => declaration.type_expr.as_ref(),
@@ -150,6 +158,7 @@ pub struct Import {
 	pub module: Arc<str>,
 	pub name: Option<Arc<str>>,
 	pub alias: Option<Arc<str>>,
+	pub range: Range<usize>,
 }
 
 impl Import {
@@ -448,6 +457,7 @@ impl<'a> Reader<'a> {
 				module: self.pooled_text(target),
 				name: None,
 				alias,
+				range: statement.byte_range(),
 			});
 		}
 	}
@@ -473,6 +483,7 @@ impl<'a> Reader<'a> {
 				module: origin.clone(),
 				name: Some(self.pooled_text(target)),
 				alias,
+				range: statement.byte_range(),
 			});
 		}
 	}

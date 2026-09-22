@@ -891,7 +891,7 @@ impl Index {
 		relative_offset: usize,
 		reader: &mut Tokenizer<'read>,
 	) -> Result<Option<CompletionResponse>, anyhow::Error> {
-		let current_module = self.find_module_of(path).expect("must be in a module");
+		let current_module = self.find_module_of(path);
 
 		let mut items = MaxVec::new(completions_limit);
 		let XmlRefs {

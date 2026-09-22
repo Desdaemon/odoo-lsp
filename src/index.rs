@@ -13,7 +13,7 @@ use globwalk::FileType;
 use ignore::Match;
 use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
-use python_stubs::Stubs;
+use python_stubs::{ModuleMounts, Stubs};
 use smart_default::SmartDefault;
 use tokio::sync::watch;
 use tower_lsp_server::{Client, ls_types::*};
@@ -90,6 +90,7 @@ pub struct Index {
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) loading_modules: DashMap<ModuleName, watch::Receiver<()>>,
 	pub stubs: OnceLock<Arc<Stubs>>,
+	pub addon_packages: Arc<ModuleMounts>,
 }
 
 pub struct AstCacheItem {
@@ -148,7 +149,7 @@ impl Index {
 		}
 	}
 	pub fn install_stubs(&self, interpreter: python_stubs::Interpreter) {
-		let stubs = Arc::new(Stubs::new(interpreter));
+		let stubs = Arc::new(Stubs::new(interpreter, self.addon_packages.clone()));
 		for root in self.roots.iter() {
 			stubs.add_source(root.key());
 		}
@@ -164,14 +165,9 @@ impl Index {
 			return;
 		};
 		stubs.index_stdlib_names();
-		let mut owned_by_odoo = vec![ODOO_ADDONS.to_string()];
-		for root in self.roots.iter() {
-			owned_by_odoo.extend(root.values().map(|module| module.path.replace(['/', '\\'], ".")));
-		}
 		std::thread::spawn(move || {
-			let owned_by_odoo = owned_by_odoo.iter().map(String::as_str).collect::<Vec<_>>();
 			let started = std::time::Instant::now();
-			let indexed = stubs.index_installed_names(&owned_by_odoo);
+			let indexed = stubs.index_installed_names();
 			info!(
 				"Indexed {} importable modules in {:?}",
 				indexed.module_count(),
@@ -255,6 +251,8 @@ impl Index {
 						loaded_dependents: Default::default(),
 					};
 					entry.insert(module);
+					self.addon_packages
+						.mount(&format!("{ODOO_ADDONS}.{module_name}"), module_dir.to_path_buf());
 				}
 				std::collections::hash_map::Entry::Occupied(preexisting) => {
 					if let (Some(client), "base") = (client.clone(), module_name.as_str()) {
@@ -996,57 +994,11 @@ impl Index {
 		None
 	}
 
-	/// Resolves a Python module path like "odoo.addons.some_module.controllers.main" to its file path
-	pub fn resolve_py_module(&self, module_path: &str) -> Option<PathBuf> {
-		use tracing::debug;
-
-		debug!("Resolving module path: {}", module_path);
-		let parts: Vec<&str> = module_path.split('.').map(|s| s.trim()).collect();
-		debug!("Module parts: {:?}", parts);
-
-		// Handle odoo.addons.module_name.* pattern
-		if parts.len() >= 3 && parts[0] == "odoo" && parts[1] == "addons" {
-			let module_name = parts[2];
-			let module_key = _G(module_name)?;
-			debug!("Looking for module: {}", module_name);
-
-			// Find the root and module entry
-			for root_entry in self.roots.iter() {
-				debug!("Checking root: {}", root_entry.key().display());
-				if let Some(module_entry) = root_entry.get(&module_key) {
-					let root_path = root_entry.key();
-					let module_dir = root_path.join(&module_entry.path);
-					debug!("Found module at: {}", module_dir.display());
-
-					// Build the file path from remaining parts
-					if parts.len() > 3 {
-						let mut file_path = module_dir;
-						for part in &parts[3..] {
-							file_path = file_path.join(part);
-						}
-						file_path.set_extension("py");
-						debug!("Checking file path: {}", file_path.display());
-
-						if file_path.exists() {
-							debug!("Found file: {}", file_path.display());
-							return Some(file_path);
-						} else {
-							debug!("File does not exist: {}", file_path.display());
-						}
-					} else {
-						// Just the module itself - look for __init__.py
-						let init_path = module_dir.join("__init__.py");
-						debug!("Checking init path: {}", init_path.display());
-						if init_path.exists() {
-							debug!("Found init file: {}", init_path.display());
-							return Some(init_path);
-						}
-					}
-				}
-			}
+	pub fn resolve_py_module(&self, dotted_path: &str) -> Option<PathBuf> {
+		match self.stubs.get() {
+			Some(stubs) => stubs.resolve_module(dotted_path),
+			None => self.addon_packages.resolve_module(dotted_path),
 		}
-
-		self.stubs.get()?.resolve_module(module_path)
 	}
 }
 
@@ -1266,7 +1218,7 @@ fn add_base_model(path: PathBuf) -> anyhow::Result<Output> {
 	})
 }
 
-fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
+pub fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
 	let mut parser = tree_sitter::Parser::new();
 	parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
 	let ast = parser

@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use crate::ModuleMounts;
 
 pub struct SiteModule {
 	pub dotted_path: Arc<str>,
@@ -9,18 +11,25 @@ pub struct SiteModule {
 	pub exports_indexed: bool,
 }
 
-pub fn site_modules(installed: &[PathBuf], workspaces: &[PathBuf], excluded: &[&str]) -> Vec<SiteModule> {
+pub fn site_modules(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<SiteModule> {
 	let mut found = vec![];
+	let grafted = mounts.directories().into_iter().collect::<HashSet<_>>();
 	for directory in installed {
-		collect(directory, None, false, excluded, &mut found);
+		collect(directory, None, false, &grafted, &mut found);
 	}
 	for directory in workspaces {
-		collect(directory, None, true, excluded, &mut found);
+		collect(directory, None, true, &grafted, &mut found);
 	}
 	found
 }
 
-fn collect(directory: &Path, dotted_path: Option<&str>, indexed: bool, excluded: &[&str], found: &mut Vec<SiteModule>) {
+fn collect(
+	directory: &Path,
+	dotted_path: Option<&str>,
+	indexed: bool,
+	grafted: &HashSet<PathBuf>,
+	found: &mut Vec<SiteModule>,
+) {
 	let Ok(entries) = std::fs::read_dir(directory) else {
 		return;
 	};
@@ -60,11 +69,11 @@ fn collect(directory: &Path, dotted_path: Option<&str>, indexed: bool, excluded:
 		});
 	}
 	for (name, subdirectory) in subdirectories {
-		let dotted_path = qualified(dotted_path, &name);
-		if excluded.contains(&&*dotted_path) {
+		if grafted.contains(&subdirectory) {
 			continue;
 		}
-		collect(&subdirectory, Some(&dotted_path), indexed, excluded, found);
+		let dotted_path = qualified(dotted_path, &name);
+		collect(&subdirectory, Some(&dotted_path), indexed, grafted, found);
 	}
 }
 
@@ -94,8 +103,8 @@ mod tests {
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages")
 	}
 
-	fn walked(installed: &[PathBuf], workspaces: &[PathBuf], excluded: &[&str]) -> Vec<String> {
-		let mut names = (site_modules(installed, workspaces, excluded).into_iter())
+	fn walked(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<String> {
+		let mut names = (site_modules(installed, workspaces, mounts).into_iter())
 			.map(|found| found.dotted_path.to_string())
 			.collect::<Vec<_>>();
 		names.sort();
@@ -105,7 +114,7 @@ mod tests {
 	#[test]
 	fn lists_every_module_under_a_directory() {
 		assert_eq!(
-			walked(&[fixture()], &[], &[]),
+			walked(&[fixture()], &[], &ModuleMounts::default()),
 			[
 				"_private",
 				"buzz",
@@ -122,14 +131,14 @@ mod tests {
 
 	#[test]
 	fn prefers_a_stub_beside_its_implementation() {
-		let found = site_modules(&[fixture()], &[], &[]);
+		let found = site_modules(&[fixture()], &[], &ModuleMounts::default());
 		let gadget = (found.iter()).find(|found| &*found.dotted_path == "gadget").unwrap();
 		assert_eq!(gadget.file.extension().unwrap(), "pyi");
 	}
 
 	#[test]
 	fn indexes_the_exports_of_a_workspace_at_every_depth() {
-		let installed = site_modules(&[fixture()], &[], &[]);
+		let installed = site_modules(&[fixture()], &[], &ModuleMounts::default());
 		let deep = |found: &Vec<SiteModule>, module: &str| {
 			(found.iter().find(|found| &*found.dotted_path == module))
 				.unwrap()
@@ -138,14 +147,17 @@ mod tests {
 		assert!(deep(&installed, "fizz"));
 		assert!(!deep(&installed, "fizz.api"), "an installed submodule is listed only");
 
-		let workspace = site_modules(&[], &[fixture()], &[]);
+		let workspace = site_modules(&[], &[fixture()], &ModuleMounts::default());
 		assert!(deep(&workspace, "fizz.api"));
 	}
 
 	#[test]
-	fn skips_an_excluded_subtree() {
-		let names = walked(&[fixture()], &[], &["fizz.deep"]);
-		assert!(names.contains(&"fizz.api".to_string()));
-		assert!(!names.contains(&"fizz.deep".to_string()));
+	fn leaves_a_grafted_directory_to_the_mount_that_names_it() {
+		let mounts = ModuleMounts::default();
+		mounts.mount("odoo.addons.fizz", fixture().join("fizz"));
+		let names = walked(&[], &[fixture()], &mounts);
+		assert!(!names.contains(&"fizz".to_string()));
+		assert!(!names.contains(&"fizz.api".to_string()));
+		assert!(names.contains(&"buzz".to_string()));
 	}
 }

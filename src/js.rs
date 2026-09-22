@@ -280,7 +280,7 @@ impl Backend {
 						method_arg_node = Some(capture.node);
 					}
 					Some(JsCompletions::XmlId) if range.contains_end(offset) => {
-						let current_module = some!(self.index.find_module_of(&path));
+						let current_module = self.index.find_module_of(&path);
 						let (needle, range) = extract_string_needle_at_offset(rope, range, offset)?;
 						let mut items = MaxVec::new(completions_limit);
 						self.index.complete_xml_id(

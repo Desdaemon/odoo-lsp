@@ -26,7 +26,7 @@ class Foo(Model):
         #            ^complete bar foo_m2m foo_m2o foo_o2m
         for foo in self:
             foo.
-        #      ^complete _where_calc bar browse completions create diagnostics ensure_one exists filtered flush_model foo_m2m foo_m2o foo_o2m grouped mapped read search sudo unlink write
+        #      ^complete _where_calc bar browse completions create diagnostics ensure_one exists filtered flush_model foo_m2m foo_m2o foo_o2m grouped ids mapped read search sudo unlink write
 
     def diagnostics(self):
         self.foo
@@ -72,7 +72,7 @@ class Foob(Model):
             #^complete barb foo_id hoeh
         })
         self.
-        #   ^complete _where_calc barb browse cached create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+        #   ^complete _where_calc barb browse cached create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh ids mapped missing_depends read search sudo unlink write
 
     @cachetools.depends("bogus")
     def cached(self):
