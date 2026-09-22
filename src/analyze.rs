@@ -1409,6 +1409,27 @@ fn anchored_scope(anchor: &ScopeAnchor, contents: &str) -> Scope {
 	scope
 }
 
+pub fn enclosing_function_named<'node>(needle: Node<'node>, name: &str, contents: &str) -> Option<Node<'node>> {
+	let mut node = needle;
+	while let Some(parent) = node.parent() {
+		node = parent;
+		if node.kind() != "block" || node.parent().is_some_and(|owner| owner.kind() == "class_definition") {
+			continue;
+		}
+		let mut cursor = node.walk();
+		let declared = (node.named_children(&mut cursor))
+			.filter(|statement| statement.kind() == "function_definition")
+			.find(|statement| {
+				(statement.child_by_field_name("name"))
+					.is_some_and(|spelled| &contents[spelled.byte_range()] == name)
+			});
+		if declared.is_some() {
+			return declared;
+		}
+	}
+	None
+}
+
 fn bound_names(anchor: Node, offset: usize, contents: &str) -> Vec<String> {
 	let mut names = (function_parameters(anchor, contents).into_iter().flatten())
 		.filter_map(|param| param.bound_name().map(ImStr::to_string))
@@ -1424,7 +1445,13 @@ fn bound_names(anchor: Node, offset: usize, contents: &str) -> Vec<String> {
 		nested_until = None;
 		match node.kind() {
 			"function_definition" if node != anchor => {
-				nested_until = Some(node.end_byte());
+				match node.byte_range().contains(&offset) {
+					true => names.extend(
+						(function_parameters(node, contents).into_iter().flatten())
+							.filter_map(|param| param.bound_name().map(ImStr::to_string)),
+					),
+					false => nested_until = Some(node.end_byte()),
+				}
 				if let Some(name) = node.child_by_field_name("name") {
 					names.push(contents[name.byte_range()].to_string());
 				}

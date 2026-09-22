@@ -28,3 +28,24 @@ class Jar:
 
 
 jam_later = 1
+
+
+
+def knead_dough(dough_mass):
+    def fold_dough(fold_count):
+        fold_total = fold_count * 2
+        fold_
+        #    ^complete fold_count fold_dough fold_total
+        dough_
+        #     ^complete dough_mass
+
+    fold_
+    #    ^complete fold_dough
+    fold_dough(1)
+    #  ^def bindings.py:35:9
+
+    def sorted(items):
+        return items
+
+    sorted([1])
+    #  ^hover (variable) sorted: Callable[..., list[Value]]

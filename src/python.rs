@@ -14,7 +14,7 @@ use crate::prelude::*;
 
 use crate::analyze::{
 	Binding, Declaration, FieldArgument, FieldSite, SourceNames, StubSignature, Type, TypeId, aggregate_spec,
-	declaration_of, method_signatures, resolved_declaration, type_cache,
+	declaration_of, enclosing_function_named, method_signatures, resolved_declaration, type_cache,
 };
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind};
@@ -206,27 +206,44 @@ enum Receiver<'a> {
 	Value(TypeId),
 }
 
+/// Where the name at the cursor was declared.
+enum DeclaredName<'a, 'node> {
+	/// A dotted path the stubs can resolve.
+	Qualified(Cow<'a, str>),
+	/// A function declared in an enclosing function body, which shadows any module-level reading.
+	Nested(Node<'node>),
+}
+
 impl Backend {
-	fn declared_name<'a>(
+	fn declared_name<'a, 'node>(
 		&self,
-		needle: Node,
+		needle: Node<'node>,
 		root: Node,
 		contents: &'a str,
 		names: &'a SourceNames,
-	) -> Option<Cow<'a, str>> {
+	) -> Option<DeclaredName<'a, 'node>> {
 		match spelled_name(needle)? {
-			SpelledName::Imported { dotted, name } => Some(Cow::Owned(imported_path(dotted, name, contents)?)),
+			SpelledName::Imported { dotted, name } => {
+				Some(DeclaredName::Qualified(Cow::Owned(imported_path(dotted, name, contents)?)))
+			}
 			SpelledName::Member { receiver, name } => {
 				let path = dotted_name(receiver, contents);
 				match self.receiver_of(receiver, path, root, contents, names)? {
-					Receiver::Module { module, import: None } => {
-						Some(Cow::Owned(format!("{module}.{}", &contents[name.byte_range()])))
-					}
+					Receiver::Module { module, import: None } => Some(DeclaredName::Qualified(Cow::Owned(format!(
+						"{module}.{}",
+						&contents[name.byte_range()]
+					)))),
 					// TODO: name a member of a value by the class that declares it
 					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) | Receiver::Value(_) => None,
 				}
 			}
-			SpelledName::Bare(name) => names.qualified_declaration(&contents[name.byte_range()]),
+			SpelledName::Bare(name) => {
+				let spelled = &contents[name.byte_range()];
+				match enclosing_function_named(needle, spelled, contents) {
+					Some(nested) => Some(DeclaredName::Nested(nested)),
+					None => (names.qualified_declaration(spelled)).map(DeclaredName::Qualified),
+				}
+			}
 		}
 	}
 	fn receiver_of<'a>(
@@ -779,7 +796,7 @@ impl Backend {
 		{
 			return Ok(Some(location));
 		}
-		Ok(self.declared_location(needle, root, &contents, &names))
+		Ok(self.declared_location(needle, root, &contents, &names, uri))
 	}
 	/// Resolves the attribute at the cursor offset.
 	/// Returns `(object, field, range)`
@@ -1375,14 +1392,32 @@ impl Backend {
 	}
 	fn declared_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
 		let names = SourceNames::of(contents);
-		let qualified_name = self.declared_name(needle, root, contents, &names)?;
+		// TODO: sign a function declared in an enclosing body
+		let DeclaredName::Qualified(qualified_name) = self.declared_name(needle, root, contents, &names)? else {
+			return None;
+		};
 		match declaration_of(self.index.stubs.get()?, &qualified_name)? {
 			Declaration::Class(overloads) | Declaration::Function(overloads) => Some(overloads),
 			Declaration::Module(_) | Declaration::Variable(_) => None,
 		}
 	}
-	fn declared_location(&self, needle: Node, root: Node, contents: &str, names: &SourceNames) -> Option<Location> {
-		let qualified_name = self.declared_name(needle, root, contents, names)?;
+	fn declared_location(
+		&self,
+		needle: Node,
+		root: Node,
+		contents: &str,
+		names: &SourceNames,
+		uri: &Uri,
+	) -> Option<Location> {
+		let qualified_name = match self.declared_name(needle, root, contents, names)? {
+			DeclaredName::Qualified(qualified_name) => qualified_name,
+			DeclaredName::Nested(nested) => {
+				return Some(Location {
+					uri: uri.clone(),
+					range: span_conv(nested.child_by_field_name("name")?.range()),
+				});
+			}
+		};
 		let stubs = self.index.stubs.get()?;
 		match resolved_declaration(stubs, &qualified_name) {
 			Some(Declared::Module(module)) => self.index.jump_def_declaration(&module, None),
@@ -1395,7 +1430,10 @@ impl Backend {
 	}
 	fn declared_hover(&self, needle: Node, root: Node, contents: &str, range: Range) -> Option<Hover> {
 		let names = SourceNames::of(contents);
-		let qualified_name = self.declared_name(needle, root, contents, &names)?;
+		// TODO: render a function declared in an enclosing body
+		let DeclaredName::Qualified(qualified_name) = self.declared_name(needle, root, contents, &names)? else {
+			return None;
+		};
 		Some(Hover {
 			range: Some(range),
 			contents: HoverContents::Markup(MarkupContent {

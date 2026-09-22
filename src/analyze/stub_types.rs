@@ -96,7 +96,7 @@ pub enum Binding<'a> {
 	/// Bound by an import to this qualified path.
 	Imported(Cow<'a, str>),
 	/// Not bound here.
-	// TODO: a name bound inside a function body reads as free
+	// TODO: a parameter or a local assignment reads as free; a nested declaration is answered by the caller
 	Free,
 }
 
