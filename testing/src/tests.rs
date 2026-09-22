@@ -1001,7 +1001,7 @@ async fn expected_definitions(
 	};
 	let declared = located
 		.iter()
-		.map(|location| spelled_declaration(root, location))
+		.map(|location| declaration_label(root, location))
 		.collect::<Vec<_>>();
 	if declared.iter().any(|declared| declared == declaration) {
 		return String::new();
@@ -1016,7 +1016,7 @@ async fn expected_definitions(
 	)
 }
 
-fn spelled_declaration(root: &Path, location: &Location) -> String {
+fn declaration_label(root: &Path, location: &Location) -> String {
 	let path = location.uri.to_file_path();
 	let path = path.as_deref().unwrap_or(Path::new(location.uri.path()));
 	let path = path.strip_prefix(root).unwrap_or(path);
@@ -1162,25 +1162,20 @@ fn golden_entries(goldens: &Path) -> Vec<(String, String)> {
 	let Ok(contents) = std::fs::read_to_string(goldens) else {
 		return vec![];
 	};
-	let mut entries: Vec<(String, String)> = vec![];
+	let mut entries: Vec<(String, Vec<&str>)> = vec![];
 	for line in contents.lines() {
 		if let Some(id) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
-			entries.push((id.to_string(), String::new()));
+			entries.push((id.to_string(), vec![]));
 			continue;
 		}
 		let line = line.trim();
-		let Some((_, content)) = entries.last_mut() else {
-			continue;
-		};
-		if line.is_empty() {
-			continue;
+		if let Some((_, lines)) = entries.last_mut()
+			&& !line.is_empty()
+		{
+			lines.push(line);
 		}
-		if !content.is_empty() {
-			content.push(' ');
-		}
-		content.push_str(line);
 	}
-	entries
+	entries.into_iter().map(|(id, lines)| (id, lines.join(" "))).collect()
 }
 
 fn record_golden(goldens: &Path, id: &str, content: &str) -> std::io::Result<()> {
@@ -1210,7 +1205,9 @@ fn fenced_declaration(hover: &Hover) -> String {
 		return "None".to_string();
 	};
 	(fenced.split("\n```").next().unwrap_or(fenced))
-		.split('\n')
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty())
 		.collect::<Vec<_>>()
 		.join(" ")
 }
@@ -1779,8 +1776,9 @@ async fn completes_a_submodule_of_a_module() {
 #[rstest]
 #[case::of_an_imported_module("join(", 10, 28)]
 #[case::of_a_class_constructor("date(", 13, 26)]
-#[case::of_a_method_read_off_its_class("split(self: ", 16, 25)]
+#[case::of_a_method_read_off_its_class("split(\n    self: ", 16, 25)]
 #[case::of_a_class_called_directly("str(", 19, 19)]
+#[case::of_a_function_this_file_declares("knead(dough, minutes = ...) -> ...", 27, 17)]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
 async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #[case] character: u32) {

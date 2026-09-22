@@ -48,4 +48,63 @@ def knead_dough(dough_mass):
         return items
 
     sorted([1])
-    #  ^hover (variable) sorted: Callable[..., list[Value]]
+    #  ^hover (function) def sorted(items) -> ...
+
+
+spread_jam(1)
+#  ^def bindings.py:9:5
+#  ^hover (function) def spread_jam(jam_count, jam_jar = ...) -> ...
+Jar()
+#^def bindings.py:25:7
+
+
+def jar_factory():
+    class Lid:
+        pass
+
+    Lid()
+    # ^def bindings.py:62:11
+    # ^hover (class) Lid()
+
+    def seal(lid, tight=True):
+        return lid
+
+    seal(Lid())
+    #  ^hover (function) def seal(lid, tight = ...) -> ...
+
+
+class Crock:
+    def __init__(self, depth):
+        self.depth = depth
+
+
+Crock(1)
+#^hover (class) Crock(depth)
+
+
+def crock_factory():
+    class Crock2(Crock):
+        Croc
+        #   ^complete Crock Crock2
+
+
+def decorated_factory():
+    import functools
+
+    @functools.cache
+    def memoized(depth, wide=False):
+        return depth
+
+    memoized(1)
+    #  ^hover (function) def memoized(depth, wide = ...) -> ...
+    #  ^def bindings.py:95:9
+
+
+def bagging(sacks):
+    tally = Counter(sacks)
+    counted = tally.most_common()
+    #^hover (variable) counted: list[tuple[Value, int]]
+    mapped = dict.fromkeys(sacks)
+    #^hover (variable) mapped: dict
+    grouped = {}.copy()
+    #^hover (variable) grouped: dict

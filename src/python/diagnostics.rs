@@ -11,14 +11,14 @@ use crate::prelude::*;
 
 use crate::{
 	analyze::{FORM_METHODS, Scope, ScopeAnchor, Type, determine_scope},
-	backend::Backend,
+	backend::BackendInner,
 	model::{ModelName, ResolveMappedError},
 };
 
 use super::{FieldDescriptors, Mapped, MappedSite, PropertyKind, PyCompletions, PyImports, ThisModel, top_level_stmt};
 
 /// Python extensions.
-impl Backend {
+impl BackendInner {
 	pub fn diagnose_python(
 		&self,
 		path: &str,

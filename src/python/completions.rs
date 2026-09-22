@@ -8,7 +8,7 @@ use tree_sitter::Tree;
 use std::sync::Arc;
 
 use crate::analyze::{DictKey, FunctionParam, Type, type_cache};
-use crate::backend::Backend;
+use crate::backend::BackendInner;
 use crate::index::{_G, _I, _R, symbol::Symbol};
 use crate::model::{FieldKind, ModelEntry, ModelName, PropertyKind};
 use crate::some;
@@ -17,11 +17,10 @@ use crate::utils::*;
 use crate::xml::determine_csv_xmlid_subgroup;
 
 use super::imports::{ParsedSource, completion_list};
-use super::site::{CursorSite, site_at_offset};
 use super::*;
 
 /// Python extensions for item completions.
-impl Backend {
+impl BackendInner {
 	pub(crate) fn python_completions(
 		&self,
 		params: CompletionParams,
@@ -40,8 +39,8 @@ impl Backend {
 		let mut cursor = tree_sitter::QueryCursor::new();
 		let mut this_model = ThisModel::default();
 
-		let spelled = contents[..offset].trim_end_matches([' ', '\t']).len();
-		let root = some!(top_level_stmt(ast.root_node(), spelled));
+		let trimmed_offset = contents[..offset].trim_end_matches([' ', '\t']).len();
+		let root = some!(top_level_stmt(ast.root_node(), trimmed_offset));
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut model_filter = None;
@@ -260,7 +259,7 @@ impl Backend {
 							}
 							continue;
 						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
-							&& Backend::is_commandlist(cmdlist, offset)
+							&& BackendInner::is_commandlist(cmdlist, offset)
 							&& let Some((needle, range, model)) =
 								self.gather_commandlist(cmdlist, root, offset, range, this_model.inner, &contents, true)
 						{
@@ -581,46 +580,50 @@ impl Backend {
 			contents: &contents,
 			rope,
 		};
-		let site = some!(site_at_offset(offset, file, &contents));
 		let names = SourceNames::of(&contents);
-		match site {
-			CursorSite::Import { site, needle, replaced } => {
-				Ok(self.complete_imported_name(&site, needle, replaced, rope, completions_limit))
-			}
-			CursorSite::Attribute {
-				receiver,
-				path,
+		match some!(self.resolved_site_at(offset, file, root, &contents, &names)) {
+			ResolvedSite::ImportedName { alias: Some(_), .. } => Ok(None),
+			ResolvedSite::ImportedName {
+				site,
+				needle,
+				replaced,
+				alias: None,
+			} => Ok(self.complete_imported_name(&site, needle, replaced, rope, completions_limit)),
+			ResolvedSite::ModelMember {
+				model,
 				member,
 				replaced,
-			} => match self.receiver_of(receiver, path, root, &contents, &names) {
-				Some(Receiver::Model(model)) => {
-					let mut items = MaxVec::new(completions_limit);
-					self.index.complete_property_name(
-						member,
-						replaced.map_unit(ByteOffset),
-						ImStr::from(model),
-						rope,
-						None,
-						None,
-						false,
-						false,
-						&mut items,
-					)?;
-					Ok(Some(completion_list(items)))
-				}
-				Some(Receiver::Module { module, import }) => {
-					Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit))
-				}
-				Some(Receiver::Value(type_)) => match type_cache().resolve(type_).accessed_class() {
-					Some((class, _)) => {
-						Ok(self.complete_class_member(class, member, replaced, rope, completions_limit))
-					}
-					// TODO: complete a dict bag by its keys, and a tuple by its members
-					None => Ok(None),
-				},
+			} => {
+				let mut items = MaxVec::new(completions_limit);
+				self.index.complete_property_name(
+					member,
+					replaced.map_unit(ByteOffset),
+					ImStr::from(model),
+					rope,
+					None,
+					None,
+					false,
+					false,
+					&mut items,
+				)?;
+				Ok(Some(completion_list(items)))
+			}
+			ResolvedSite::ModuleMember {
+				module,
+				import,
+				member,
+				replaced,
+			} => Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit)),
+			ResolvedSite::ValueMember {
+				value,
+				member,
+				replaced,
+			} => match type_cache().resolve(value).accessed_class() {
+				Some((class, _)) => Ok(self.complete_class_member(class, member, replaced, rope, completions_limit)),
+				// TODO: complete a dict bag by its keys, and a tuple by its members
 				None => Ok(None),
 			},
-			CursorSite::Call {
+			ResolvedSite::NamedArgument {
 				callee,
 				needle,
 				replaced,
@@ -630,7 +633,7 @@ impl Backend {
 				self.importable_items(needle, replaced, source, &mut items);
 				Ok(Some(completion_list(items)))
 			}
-			CursorSite::Name { needle, replaced } => {
+			ResolvedSite::Identifier { needle, replaced } => {
 				Ok(self.complete_importable_name(needle, replaced, source, completions_limit))
 			}
 		}
@@ -645,14 +648,14 @@ impl Backend {
 		items: &mut MaxVec<CompletionItem>,
 	) {
 		let ParsedSource { contents, rope, .. } = source;
-		let spelled = spelled_arguments(callee, contents);
+		let already_named = named_arguments(callee, contents);
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let mut offered = self.nameable_parameters(callee, root, contents);
 		offered.sort_unstable();
 		offered.dedup();
 		items.extend(
 			(offered.into_iter())
-				.filter(|name| name.starts_with(needle) && !spelled.contains(&&**name))
+				.filter(|name| name.starts_with(needle) && !already_named.contains(&&**name))
 				.map(|name| named_argument_item(&name, range)),
 		);
 	}
@@ -728,7 +731,7 @@ impl Backend {
 	}
 }
 
-fn spelled_arguments<'out>(callee: Node, contents: &'out str) -> Vec<&'out str> {
+fn named_arguments<'out>(callee: Node, contents: &'out str) -> Vec<&'out str> {
 	let Some(arguments) = callee.python_next_named_sibling() else {
 		return vec![];
 	};

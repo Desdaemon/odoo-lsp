@@ -1,3 +1,8 @@
+//! Everything related to Python completions, jumpdefs, hovers, etc.
+//!
+//! Most handlers will want to query the file for [PyCompletions] targets first,
+//! then fall back to [`resolved_site_at`][BackendInner::resolved_site_at].
+
 use std::borrow::Cow;
 use std::path::Path;
 use std::str::FromStr;
@@ -13,13 +18,14 @@ use ts_macros::query;
 use crate::prelude::*;
 
 use crate::analyze::{
-	Binding, Declaration, FieldArgument, FieldSite, SourceNames, StubSignature, Type, TypeId, aggregate_spec,
-	declaration_of, enclosing_function_named, method_signatures, resolved_declaration, type_cache,
+	Access, Binding, Declaration, FieldArgument, FieldSite, ReifiedClass, SourceNames, StubSignature, Type, TypeId,
+	aggregate_spec, declaration_at, declaration_named, declaration_of, member_declaration, method_signatures,
+	resolved_declaration, type_cache,
 };
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind};
 use crate::xml::determine_csv_xmlid_subgroup;
-use crate::{backend::Backend, backend::Text};
+use crate::{backend::Backend, backend::BackendInner, backend::Text, backend::rendered_declaration};
 
 mod completions;
 mod diagnostics;
@@ -27,7 +33,8 @@ mod imports;
 mod inlay_hints;
 mod site;
 
-use site::{CursorSite, site_at_offset};
+use imports::ImportSite;
+use site::{CursorContext, context_at};
 
 #[cfg(test)]
 mod tests;
@@ -146,104 +153,101 @@ query! {
     alias: (identifier) @IMPORT_ALIAS))
 }
 
-/// Where a name is spelled out, which decides what it can resolve to.
-enum SpelledName<'out> {
-	/// `import os.pa^th`, `from odoo import mod^els`
-	Imported { dotted: Node<'out>, name: Node<'out> },
-	/// `os.path.jo^in`
-	Member { receiver: Node<'out>, name: Node<'out> },
-	/// `cha^in`
-	Bare(Node<'out>),
-}
-
-fn spelled_name<'out>(needle: Node<'out>) -> Option<SpelledName<'out>> {
-	let name = match needle.kind() {
-		"identifier" => needle,
-		"attribute" => needle.child_by_field_name("attribute")?,
-		"call" => return spelled_name(needle.child_by_field_name("function")?),
-		"subscript" => return spelled_name(needle.child_by_field_name("value")?),
-		"argument_list" => return spelled_name(needle.parent()?),
-		_ => return None,
-	};
-	let Some(parent) = name.parent() else {
-		return Some(SpelledName::Bare(name));
-	};
-	match parent.kind() {
-		"dotted_name" => Some(SpelledName::Imported { dotted: parent, name }),
-		"attribute" if parent.child_by_field_name("attribute") == Some(name) => Some(SpelledName::Member {
-			receiver: parent.child_by_field_name("object")?,
-			name,
-		}),
-		// TODO: a parameter or a keyword argument names nothing that can be declared elsewhere
-		_ => Some(SpelledName::Bare(name)),
+fn referenced_identifier<'out>(needle: Node<'out>) -> Option<Node<'out>> {
+	match needle.kind() {
+		"identifier" => Some(needle),
+		"attribute" => needle.child_by_field_name("attribute"),
+		"call" => referenced_identifier(needle.child_by_field_name("function")?),
+		"subscript" => referenced_identifier(needle.child_by_field_name("value")?),
+		"argument_list" => referenced_identifier(needle.parent()?),
+		_ => None,
 	}
 }
 
-fn imported_path(dotted: Node, name: Node, contents: &str) -> Option<String> {
-	let spelled = &contents[dotted.start_byte()..name.end_byte()];
-	let statement = match dotted.parent()? {
-		aliased if aliased.kind() == "aliased_import" => aliased.parent()?,
-		statement => statement,
-	};
-	let origin = (statement.kind() == "import_from_statement")
-		.then(|| statement.child_by_field_name("module_name"))
-		.flatten()
-		.filter(|module_name| *module_name != dotted);
-	Some(match origin {
-		Some(origin) => format!("{}.{spelled}", &contents[origin.byte_range()]),
-		None => spelled.to_string(),
-	})
+fn imported_qualified_name(
+	site: &ImportSite,
+	name_range: core::ops::Range<usize>,
+	offset: usize,
+	contents: &str,
+) -> Option<String> {
+	let end = (contents.get(offset..name_range.end)?.find('.')).map_or(name_range.end, |at| offset + at);
+	let imported = contents.get(name_range.start..end)?;
+	if imported.is_empty() {
+		return None;
+	}
+	match site {
+		ImportSite::Member(module) => Some(format!("{module}.{imported}")),
+		ImportSite::Module => Some(imported.to_string()),
+	}
 }
 
-// TODO: a typed local could offer the attributes of its stub
 enum Receiver<'a> {
 	Model(&'a str),
 	Module {
 		module: Cow<'a, str>,
 		import: Option<&'a str>,
 	},
-	/// Anything else the stubs describe, e.g. `"text".` or `str.`
 	Value(TypeId),
 }
 
-/// Where the name at the cursor was declared.
 enum DeclaredName<'a, 'node> {
-	/// A dotted path the stubs can resolve.
 	Qualified(Cow<'a, str>),
-	/// A function declared in an enclosing function body, which shadows any module-level reading.
-	Nested(Node<'node>),
+	Declared(Node<'node>),
+	Member {
+		class: &'static ReifiedClass,
+		access: Access,
+		member: &'a str,
+	},
 }
 
-impl Backend {
-	fn declared_name<'a, 'node>(
+impl BackendInner {
+	fn declared_name<'a>(
 		&self,
-		needle: Node<'node>,
-		root: Node,
+		needle: Node<'a>,
+		root: Node<'a>,
 		contents: &'a str,
 		names: &'a SourceNames,
-	) -> Option<DeclaredName<'a, 'node>> {
-		match spelled_name(needle)? {
-			SpelledName::Imported { dotted, name } => {
-				Some(DeclaredName::Qualified(Cow::Owned(imported_path(dotted, name, contents)?)))
-			}
-			SpelledName::Member { receiver, name } => {
+	) -> Option<DeclaredName<'a, 'a>> {
+		let offset = referenced_identifier(needle)?.end_byte().checked_sub(1)?;
+		match context_at(offset, root, contents)? {
+			CursorContext::Import {
+				site,
+				replaced,
+				alias: None,
+				..
+			} => Some(DeclaredName::Qualified(Cow::Owned(imported_qualified_name(
+				&site, replaced, offset, contents,
+			)?))),
+			CursorContext::Import {
+				alias: Some(alias), ..
+			} => self.identifier_declaration(alias, contents, names),
+			CursorContext::Attribute { receiver, member, .. } => {
 				let path = dotted_name(receiver, contents);
 				match self.receiver_of(receiver, path, root, contents, names)? {
-					Receiver::Module { module, import: None } => Some(DeclaredName::Qualified(Cow::Owned(format!(
-						"{module}.{}",
-						&contents[name.byte_range()]
-					)))),
-					// TODO: name a member of a value by the class that declares it
-					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) | Receiver::Value(_) => None,
+					Receiver::Module { module, import: None } => {
+						Some(DeclaredName::Qualified(Cow::Owned(format!("{module}.{member}"))))
+					}
+					// TODO: a dict bag names its keys, and a tuple its members
+					Receiver::Value(value) => (type_cache().resolve(value).accessed_class())
+						.map(|(class, access)| DeclaredName::Member { class, access, member }),
+					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) => None,
 				}
 			}
-			SpelledName::Bare(name) => {
-				let spelled = &contents[name.byte_range()];
-				match enclosing_function_named(needle, spelled, contents) {
-					Some(nested) => Some(DeclaredName::Nested(nested)),
-					None => (names.qualified_declaration(spelled)).map(DeclaredName::Qualified),
-				}
-			}
+			CursorContext::Name { name, .. } => self.identifier_declaration(name, contents, names),
+			// TODO: a keyword argument names the parameter it binds
+			CursorContext::Call { .. } => None,
+		}
+	}
+	fn identifier_declaration<'a>(
+		&self,
+		name: Node<'a>,
+		contents: &'a str,
+		names: &'a SourceNames,
+	) -> Option<DeclaredName<'a, 'a>> {
+		let identifier = &contents[name.byte_range()];
+		match declaration_named(name, identifier, contents) {
+			Some(nested) => Some(DeclaredName::Declared(nested)),
+			None => (names.qualified_declaration(identifier)).map(DeclaredName::Qualified),
 		}
 	}
 	fn receiver_of<'a>(
@@ -286,19 +290,124 @@ impl Backend {
 				}),
 		}
 	}
+	fn resolved_site_at<'out>(
+		&self,
+		offset: usize,
+		file: Node<'out>,
+		root: Node,
+		contents: &'out str,
+		names: &'out SourceNames,
+	) -> Option<ResolvedSite<'out>> {
+		match context_at(offset, file, contents)? {
+			CursorContext::Import {
+				site,
+				needle,
+				replaced,
+				alias,
+			} => Some(ResolvedSite::ImportedName {
+				site,
+				needle,
+				replaced,
+				alias,
+			}),
+			CursorContext::Call {
+				callee,
+				needle,
+				replaced,
+			} => Some(ResolvedSite::NamedArgument {
+				callee,
+				needle,
+				replaced,
+			}),
+			CursorContext::Name { name, needle } => Some(ResolvedSite::Identifier {
+				needle: needle?,
+				replaced: name.byte_range(),
+			}),
+			CursorContext::Attribute {
+				receiver,
+				member,
+				replaced,
+			} => Some(match self.receiver_of(receiver, dotted_name(receiver, contents), root, contents, names) {
+				Some(Receiver::Model(model)) => ResolvedSite::ModelMember {
+					model,
+					member,
+					replaced,
+				},
+				Some(Receiver::Module { module, import }) => ResolvedSite::ModuleMember {
+					module,
+					import,
+					member,
+					replaced,
+				},
+				Some(Receiver::Value(value)) => ResolvedSite::ValueMember {
+					value,
+					member,
+					replaced,
+				},
+				None => return None,
+			}),
+		}
+	}
+}
+
+/// Derived from [CursorContext], these are general cases that used to
+/// belong to [PyCompletions] but now expanded to general statements,
+/// and are of interest to the user.
+enum ResolvedSite<'out> {
+	ImportedName {
+		site: ImportSite<'out>,
+		needle: &'out str,
+		replaced: core::ops::Range<usize>,
+		alias: Option<Node<'out>>,
+	},
+	ModelMember {
+		model: &'out str,
+		member: &'out str,
+		replaced: core::ops::Range<usize>,
+	},
+	ModuleMember {
+		module: Cow<'out, str>,
+		import: Option<&'out str>,
+		member: &'out str,
+		replaced: core::ops::Range<usize>,
+	},
+	ValueMember {
+		value: TypeId,
+		member: &'out str,
+		replaced: core::ops::Range<usize>,
+	},
+	NamedArgument {
+		callee: Node<'out>,
+		needle: &'out str,
+		replaced: core::ops::Range<usize>,
+	},
+	Identifier {
+		needle: &'out str,
+		replaced: core::ops::Range<usize>,
+	},
+}
+
+fn markdown_hover(value: String, range: Range) -> Hover {
+	Hover {
+		range: Some(range),
+		contents: HoverContents::Markup(MarkupContent {
+			kind: MarkupKind::Markdown,
+			value,
+		}),
+	}
 }
 
 fn receiver_before<'node>(root: Node<'node>, dot: usize) -> Option<Node<'node>> {
-	let spelled = dot.checked_sub(1)?;
-	let mut receiver = root.named_descendant_for_byte_range(spelled, spelled)?;
-	while let Some(outer) = (receiver.parent()).filter(|outer| outer.end_byte() <= dot && spells_a_receiver(outer)) {
+	let before_dot = dot.checked_sub(1)?;
+	let mut receiver = root.named_descendant_for_byte_range(before_dot, before_dot)?;
+	while let Some(outer) = (receiver.parent()).filter(|outer| outer.end_byte() <= dot && is_receiver_expression(outer)) {
 		receiver = outer;
 	}
 	// tree-sitter reads a dotted name across lines, which Python does not allow
 	(receiver.start_position().row == receiver.end_position().row).then_some(receiver)
 }
 
-fn spells_a_receiver(node: &Node) -> bool {
+fn is_receiver_expression(node: &Node) -> bool {
 	matches!(
 		node.kind(),
 		"attribute"
@@ -383,8 +492,39 @@ struct Mapped<'text> {
 	range: ByteRange,
 }
 
-/// Python extensions.
 impl Backend {
+	pub async fn did_save_python(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
+		let path = uri.to_file_path().unwrap();
+		let (zone, rope) = update_entry(&self.documents, uri.path().as_str(), |document| {
+			(document.damage_zone.take(), document.rope.clone())
+		})
+		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
+		let text = Cow::from(&rope).into_owned();
+		_ = self
+			.update_models(Text::Full(text), &path, root, rope.clone())
+			.inspect_err(|err| warn!(?err));
+		if zone.is_some() {
+			debug!("diagnostics");
+			let file_path = uri.to_file_path().unwrap();
+			let mut diags = self
+				.documents
+				.get(uri.path().as_str())
+				.unwrap()
+				.diagnostics_cache
+				.clone();
+			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), zone, &mut diags);
+			update_entry(&self.documents, uri.path().as_str(), |document| {
+				document.diagnostics_cache = diags.clone();
+			});
+			self.client.publish_diagnostics(uri, diags, None).await;
+		}
+
+		Ok(())
+	}
+}
+
+/// Python extensions.
+impl BackendInner {
 	#[tracing::instrument(skip_all, ret, fields(uri))]
 	pub fn on_change_python(
 		&self,
@@ -434,34 +574,6 @@ impl Backend {
 				}
 			}
 		}
-		Ok(())
-	}
-	pub async fn did_save_python(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
-		let path = uri.to_file_path().unwrap();
-		let (zone, rope) = update_entry(&self.documents, uri.path().as_str(), |document| {
-			(document.damage_zone.take(), document.rope.clone())
-		})
-		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
-		let text = Cow::from(&rope).into_owned();
-		_ = self
-			.update_models(Text::Full(text), &path, root, rope.clone())
-			.inspect_err(|err| warn!(?err));
-		if zone.is_some() {
-			debug!("diagnostics");
-			let file_path = uri.to_file_path().unwrap();
-			let mut diags = self
-				.documents
-				.get(uri.path().as_str())
-				.unwrap()
-				.diagnostics_cache
-				.clone();
-			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), zone, &mut diags);
-			update_entry(&self.documents, uri.path().as_str(), |document| {
-				document.diagnostics_cache = diags.clone();
-			});
-			self.client.publish_diagnostics(uri, diags, None).await;
-		}
-
 		Ok(())
 	}
 	/// Gathers common information regarding a mapped access aka dot access.
@@ -639,7 +751,7 @@ impl Backend {
 								return self.index.jump_def_property_name(needle, model);
 							}
 						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
-							&& Backend::is_commandlist(cmdlist, offset)
+							&& BackendInner::is_commandlist(cmdlist, offset)
 						{
 							let root = some!(top_level_stmt(root_node, range.end));
 							let (needle, _, model) = some!(self.gather_commandlist(
@@ -780,22 +892,31 @@ impl Backend {
 
 		let root = some!(top_level_stmt(root_node, offset));
 		let names = SourceNames::of(&contents);
-		if let Some(CursorSite::Attribute {
-			receiver, path, member, ..
-		}) = site_at_offset(offset, root_node, &contents)
-			&& let Some(Receiver::Model(model)) = self.receiver_of(receiver, path, root, &contents, &names)
-		{
-			return self.index.jump_def_property_name(member, model);
+		match self.resolved_site_at(offset, root_node, root, &contents, &names) {
+			Some(ResolvedSite::ModelMember { model, member, .. }) => {
+				return self.index.jump_def_property_name(member, model);
+			}
+			Some(ResolvedSite::ModuleMember {
+				module,
+				import: None,
+				member,
+				..
+			}) => {
+				if let Some(location) = self.qualified_location(&format!("{module}.{member}")) {
+					return Ok(Some(location));
+				}
+			}
+			Some(
+				ResolvedSite::ImportedName { .. }
+				| ResolvedSite::ModuleMember { .. }
+				| ResolvedSite::ValueMember { .. }
+				| ResolvedSite::NamedArgument { .. }
+				| ResolvedSite::Identifier { .. },
+			)
+			| None => {}
 		}
 
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
-		if let Some((type_, _)) = (self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
-			&& let Type::Method(receiver, member) = type_cache().resolve(type_)
-			&& let Some((class, _)) = type_cache().resolve(*receiver).accessed_class()
-			&& let Some(location) = self.index.jump_def_member(class, member)
-		{
-			return Ok(Some(location));
-		}
 		Ok(self.declared_location(needle, root, &contents, &names, uri))
 	}
 	/// Resolves the attribute at the cursor offset.
@@ -997,14 +1118,13 @@ impl Backend {
 
 		let root = some!(top_level_stmt(root_node, offset));
 		let names = SourceNames::of(&contents);
-		match some!(site_at_offset(offset, root_node, &contents)) {
-			CursorSite::Attribute {
-				receiver, path, member, ..
-			} => match self.receiver_of(receiver, path, root, &contents, &names) {
-				Some(Receiver::Model(model)) => self.index.method_references(member, model),
-				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => Ok(None),
-			},
-			CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
+		match some!(self.resolved_site_at(offset, root_node, root, &contents, &names)) {
+			ResolvedSite::ModelMember { model, member, .. } => self.index.method_references(member, model),
+			ResolvedSite::ImportedName { .. }
+			| ResolvedSite::ModuleMember { .. }
+			| ResolvedSite::ValueMember { .. }
+			| ResolvedSite::NamedArgument { .. }
+			| ResolvedSite::Identifier { .. } => Ok(None),
 		}
 	}
 
@@ -1072,7 +1192,7 @@ impl Backend {
 							let model = _R(model);
 							return (self.index).hover_property_name(needle, model, Some(rope_conv(range, rope)));
 						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
-							&& Backend::is_commandlist(cmdlist, offset)
+							&& BackendInner::is_commandlist(cmdlist, offset)
 						{
 							let Some((needle, range, model)) = self.gather_commandlist(
 								cmdlist,
@@ -1202,27 +1322,44 @@ impl Backend {
 			}
 		}
 		let names = SourceNames::of(&contents);
-		match site_at_offset(offset, ast.root_node(), &contents) {
-			Some(CursorSite::Attribute {
-				receiver,
-				path,
+		match self.resolved_site_at(offset, ast.root_node(), root, &contents, &names) {
+			Some(ResolvedSite::ModelMember {
+				model,
 				member,
 				replaced,
-			}) => match self.receiver_of(receiver, path, root, &contents, &names) {
-				Some(Receiver::Model(model)) => {
-					let lsp_range = Some(rope_conv(replaced.map_unit(ByteOffset), rope));
-					return self.index.hover_property_name(member, model, lsp_range);
+			}) => {
+				let lsp_range = Some(rope_conv(replaced.map_unit(ByteOffset), rope));
+				return self.index.hover_property_name(member, model, lsp_range);
+			}
+			Some(ResolvedSite::ModuleMember {
+				module,
+				import: None,
+				member,
+				replaced,
+			}) => {
+				let lsp_range = rope_conv(replaced.map_unit(ByteOffset), rope);
+				if let Some(hover) = self.qualified_hover(&format!("{module}.{member}"), lsp_range) {
+					return Ok(Some(hover));
 				}
-				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => {}
-			},
-			Some(CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. }) | None => {}
+			}
+			Some(
+				ResolvedSite::ImportedName { .. }
+				| ResolvedSite::ModuleMember { .. }
+				| ResolvedSite::ValueMember { .. }
+				| ResolvedSite::NamedArgument { .. }
+				| ResolvedSite::Identifier { .. },
+			)
+			| None => {}
 		}
 
 		// No matches, assume arbitrary expression.
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());
-		if matches!(spelled_name(needle), Some(SpelledName::Imported { .. })) {
+		if matches!(
+			referenced_identifier(needle).and_then(|name| context_at(name.end_byte() - 1, root, &contents)),
+			Some(CursorContext::Import { alias: None, .. })
+		) {
 			return Ok(self.declared_hover(needle, root, &contents, lsp_range));
 		}
 		let Some((type_, scope)) =
@@ -1373,7 +1510,9 @@ impl Backend {
 				method_signatures(stubs, class, method, access)
 			}
 			Type::ClassObject(class) => match declaration_of(stubs, class.0.qualified_name())? {
-				Declaration::Class(overloads) | Declaration::Function(overloads) => Some(overloads),
+				Declaration::Class(overloads) | Declaration::Function(overloads) | Declaration::Method(overloads) => {
+					Some(overloads)
+				}
 				Declaration::Module(_) | Declaration::Variable(_) => None,
 			},
 			// TODO: sign an instance by its `__call__`, and a callable binding by what it was annotated with
@@ -1392,12 +1531,17 @@ impl Backend {
 	}
 	fn declared_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
 		let names = SourceNames::of(contents);
-		// TODO: sign a function declared in an enclosing body
-		let DeclaredName::Qualified(qualified_name) = self.declared_name(needle, root, contents, &names)? else {
-			return None;
+		let declaration = match self.declared_name(needle, root, contents, &names)? {
+			DeclaredName::Qualified(qualified_name) => declaration_of(self.index.stubs.get()?, &qualified_name)?,
+			DeclaredName::Declared(declared) => declaration_at(contents, declared)?,
+			DeclaredName::Member { class, access, member } => {
+				member_declaration(self.index.stubs.get()?, class, member, access)?
+			}
 		};
-		match declaration_of(self.index.stubs.get()?, &qualified_name)? {
-			Declaration::Class(overloads) | Declaration::Function(overloads) => Some(overloads),
+		match declaration {
+			Declaration::Class(overloads) | Declaration::Function(overloads) | Declaration::Method(overloads) => {
+				Some(overloads)
+			}
 			Declaration::Module(_) | Declaration::Variable(_) => None,
 		}
 	}
@@ -1411,15 +1555,19 @@ impl Backend {
 	) -> Option<Location> {
 		let qualified_name = match self.declared_name(needle, root, contents, names)? {
 			DeclaredName::Qualified(qualified_name) => qualified_name,
-			DeclaredName::Nested(nested) => {
+			DeclaredName::Declared(nested) => {
 				return Some(Location {
 					uri: uri.clone(),
 					range: span_conv(nested.child_by_field_name("name")?.range()),
 				});
 			}
+			DeclaredName::Member { class, member, .. } => return self.index.jump_def_member(class, member),
 		};
+		self.qualified_location(&qualified_name)
+	}
+	fn qualified_location(&self, qualified_name: &str) -> Option<Location> {
 		let stubs = self.index.stubs.get()?;
-		match resolved_declaration(stubs, &qualified_name) {
+		match resolved_declaration(stubs, qualified_name) {
 			Some(Declared::Module(module)) => self.index.jump_def_declaration(&module, None),
 			Some(Declared::Symbol { module, name }) => self.index.jump_def_declaration(&module, Some(&name)),
 			None => {
@@ -1430,17 +1578,15 @@ impl Backend {
 	}
 	fn declared_hover(&self, needle: Node, root: Node, contents: &str, range: Range) -> Option<Hover> {
 		let names = SourceNames::of(contents);
-		// TODO: render a function declared in an enclosing body
-		let DeclaredName::Qualified(qualified_name) = self.declared_name(needle, root, contents, &names)? else {
-			return None;
+		let value = match self.declared_name(needle, root, contents, &names)? {
+			DeclaredName::Qualified(qualified_name) => self.index.declared_docstring(&qualified_name)?,
+			DeclaredName::Declared(declared) => rendered_declaration(declaration_at(contents, declared)?)?,
+			DeclaredName::Member { class, access, member } => self.index.member_docstring(class, member, access)?,
 		};
-		Some(Hover {
-			range: Some(range),
-			contents: HoverContents::Markup(MarkupContent {
-				kind: MarkupKind::Markdown,
-				value: self.index.declared_docstring(&qualified_name)?,
-			}),
-		})
+		Some(markdown_hover(value, range))
+	}
+	fn qualified_hover(&self, qualified_name: &str, range: Range) -> Option<Hover> {
+		Some(markdown_hover(self.index.declared_docstring(qualified_name)?, range))
 	}
 	pub(crate) fn python_code_action(
 		&self,
@@ -1485,7 +1631,7 @@ impl Backend {
 			&& cmdlist.byte_range().contains_end(offset)
 			&& cmdlist.parent().is_some_and(|parent| parent.kind() == "pair")
 	}
-	/// `cmdlist` must have been checked by [is_commandlist][Backend::is_commandlist] first
+	/// `cmdlist` must have been checked by [is_commandlist][BackendInner::is_commandlist] first
 	///
 	/// Returns `(needle, range, model)` for a field
 	#[instrument(skip_all, fields(offset))]

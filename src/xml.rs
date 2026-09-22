@@ -21,7 +21,7 @@ use crate::python::PyCompletions;
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
 use crate::{ImStr, errloc, format_loc, some, utils::*};
-use crate::{backend::Backend, backend::Text};
+use crate::{backend::BackendInner, backend::Text};
 
 #[cfg(test)]
 mod tests;
@@ -142,7 +142,7 @@ enum Tag<'a> {
 }
 
 /// XML extensions.
-impl Backend {
+impl BackendInner {
 	pub fn update_xml(
 		&self,
 		root: Spur,
@@ -1001,7 +1001,8 @@ impl Index {
 				let mut parser = Parser::new();
 				parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 				let ast = some!(parser.parse(value, None));
-				let Some((object, field, range)) = Backend::attribute_node_at_offset(py_offset, ast.root_node(), value)
+				let Some((object, field, range)) =
+					BackendInner::attribute_node_at_offset(py_offset, ast.root_node(), value)
 				else {
 					// Suggest items in the current scope
 					items.extend(scope.iter().map(|(ident, tid)| {

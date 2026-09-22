@@ -191,8 +191,8 @@ fn test_field_sites() {
 	let mut parser = Parser::new();
 	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 	let ast = parser.parse(contents, None).unwrap();
-	let role = |spelled: &str| {
-		let start = contents.find(spelled).unwrap() + spelled.find('\'').unwrap() + 1;
+	let role = |snippet: &str| {
+		let start = contents.find(snippet).unwrap() + snippet.find('\'').unwrap() + 1;
 		match index.field_site(ast.root_node(), start, contents)? {
 			FieldSite::OnModel(model, role) => Some((_R(model).to_string(), std::mem::discriminant(role))),
 			FieldSite::OnSelf(role) => Some(("self".to_string(), std::mem::discriminant(role))),
@@ -675,7 +675,7 @@ class Order(models.Model):
 }
 
 #[test]
-fn a_release_module_spells_its_series() {
+fn a_release_module_names_its_series() {
 	assert_eq!(
 		series_of_release("version_info = (17, 0, 0, FINAL, 0, '')"),
 		Some(Series(17, 0))

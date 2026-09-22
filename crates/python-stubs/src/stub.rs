@@ -213,6 +213,16 @@ impl StubModule {
 			.read_block(tree.root_node()),
 		)
 	}
+	pub fn declaration_at(guards: &Guards, declaration: Node) -> Option<(Arc<str>, Symbol)> {
+		let mut read = StubModule::default();
+		Reader {
+			guards,
+			package: None,
+			pool: RefCell::default(),
+		}
+		.read_statement(declaration, &mut read);
+		read.symbols.into_iter().next()
+	}
 	fn absorb(&mut self, other: Self) {
 		for (name, symbol) in other.symbols {
 			match (self.symbols.get_mut(&name), symbol) {

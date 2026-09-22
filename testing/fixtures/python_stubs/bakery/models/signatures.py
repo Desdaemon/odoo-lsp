@@ -18,3 +18,11 @@ class Loaf(models.Model):
 
     def peel(self):
         return str()
+
+
+def knead(dough, minutes=10):
+    return dough
+
+
+def proof():
+    return knead()

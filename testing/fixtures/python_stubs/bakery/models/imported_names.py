@@ -1,5 +1,6 @@
 import collections.abc
 #      ^hover (module) collections
+#                  ^hover (module) collections.abc
 import os.path
 #         ^hover (module) os.path
 from typing import TYPE_CHECKING
@@ -12,6 +13,9 @@ from collections import Counter
 #                       ^hover (class) Counter[_T](iterable: None = ...) +3 overloads
 import datetime as clock
 #      ^hover (module) datetime
+#                  ^hover (module) datetime
+from os.path import join as here
+#                           ^hover (variable) here: Callable[..., str]
 
 from odoo import models
 

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Configuration is changed via [`on_change_config`][crate::backend::Backend::on_change_config].
+/// Configuration is changed via [`on_change_config`][crate::backend::BackendInner::on_change_config].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
 	pub module: Option<ModuleConfig>,

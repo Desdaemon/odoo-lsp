@@ -22,8 +22,9 @@ mod scope;
 mod stub_types;
 pub use scope::Scope;
 pub(crate) use stub_types::{
-	Access, Binding, Declaration, ModuleBinding, SourceNames, StubSignature, declaration_of, declared_type,
-	declaring_member, method_signatures, resolved_declaration,
+	Access, Binding, Declaration, ModuleBinding, SourceNames, StubSignature, declaration_at, declaration_of,
+	declared_type,
+	declaring_member, member_declaration, method_signatures, resolved_declaration,
 };
 
 macro_rules! _C {
@@ -77,11 +78,11 @@ fn overridden_series(call: Node<'_>, contents: &str) -> Option<Series> {
 	}
 	let arguments = call.python_nth_named_child::<1>()?;
 	let mut cursor = arguments.walk();
-	let mut spelled = arguments
+	let mut numbers = arguments
 		.named_children(&mut cursor)
 		.filter(|argument| argument.kind() == "integer")
 		.map(|argument| contents[argument.byte_range()].parse().ok());
-	Some(Series(spelled.next()??, spelled.next()??))
+	Some(Series(numbers.next()??, numbers.next()??))
 }
 
 pub fn series_of_release(source: &str) -> Option<Series> {
@@ -97,10 +98,10 @@ pub fn series_of_release(source: &str) -> Option<Series> {
 		assignment.child_by_field_name("right")
 	})?;
 	let mut elements = version_info.walk();
-	let mut spelled = (version_info.named_children(&mut elements))
+	let mut numbers = (version_info.named_children(&mut elements))
 		.filter(|element| element.kind() == "integer")
 		.map(|element| source[element.byte_range()].parse().ok());
-	Some(Series(spelled.next()??, spelled.next()??))
+	Some(Series(numbers.next()??, numbers.next()??))
 }
 
 pub fn normalize<'r, 'n>(node: &'r mut Node<'n>) -> &'r mut Node<'n> {
@@ -261,10 +262,10 @@ impl Index {
 					&& let Some(rhs) = lhs.python_next_named_sibling()
 				{
 					let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-					let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+					let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 					let key = self.type_of(key, scope, contents);
 					scope.update(&contents[map.byte_range()], |type_| {
-						ascribed_into_map(type_, spelled_key, key, value)
+						ascribed_into_map(type_, literal_key, key, value)
 					});
 				} else if lhs.kind() == "pattern_list"
 					&& let Some(rhs) = lhs.python_next_named_sibling()
@@ -363,12 +364,12 @@ impl Index {
 						else {
 							return ControlFlow::Continue(false);
 						};
-						let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+						let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 						let key = self.type_of(key, scope, contents);
 
 						scope.update(&contents[map.byte_range()], |type_| match type_ {
 							Type::DictBag(properties) => {
-								spelled_key.is_some_and(|spelled| appended_into_bag(properties, spelled, tid))
+								literal_key.is_some_and(|literal| appended_into_bag(properties, literal, tid))
 							}
 							Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) => {
 								appended_into_dict(arguments, key, tid)
@@ -409,11 +410,11 @@ impl Index {
 					scope.update(&contents[map.byte_range()], |type_| {
 						let mut ascribed = false;
 						for (key, value) in properties.splay() {
-							let (spelled, key) = match key {
-								DictKey::String(spelled) => (Some(spelled.as_str()), Some(_T!(_C!(class::STR)))),
+							let (literal, key) = match key {
+								DictKey::String(literal) => (Some(literal.as_str()), Some(_T!(_C!(class::STR)))),
 								DictKey::Type(key) => (None, Some(*key)),
 							};
-							ascribed |= ascribed_into_map(type_, spelled, key, *value);
+							ascribed |= ascribed_into_map(type_, literal, key, *value);
 						}
 						ascribed
 					});
@@ -434,10 +435,10 @@ impl Index {
 						return ControlFlow::Continue(false);
 					};
 					let value = self.type_of(value, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-					let spelled_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
+					let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 					let key = self.type_of(key, scope, contents);
 					scope.update(&contents[map.byte_range()], |type_| {
-						ascribed_into_map(type_, spelled_key, key, value)
+						ascribed_into_map(type_, literal_key, key, value)
 					});
 				}
 			}
@@ -658,7 +659,7 @@ impl Index {
 						&& let Some(rhs) = child.child_by_field_name("value")
 					{
 						let key = match dig!(lhs, string_content[1]) {
-							Some(spelled) => DictKey::String(ImStr::from(&contents[spelled.byte_range()])),
+							Some(quoted) => DictKey::String(ImStr::from(&contents[quoted.byte_range()])),
 							None if lhs.kind() == "string" => DictKey::String(ImStr::from("")),
 							None => match self.type_of(lhs, scope, contents) {
 								Some(lhs) => DictKey::Type(lhs),
@@ -683,11 +684,11 @@ impl Index {
 						}
 					}
 				}
-				let has_spelled_key = properties
+				let has_literal_key = properties
 					.splay()
 					.iter()
 					.any(|(key, _)| matches!(key, DictKey::String(_)));
-				if has_spelled_key {
+				if has_literal_key {
 					return Some(_T!(Type::DictBag(properties)));
 				}
 				let value_id = _T!(Type::Value);
@@ -732,7 +733,7 @@ impl Index {
 				let body_ty = self.type_of(body, &comprehension_scope, contents);
 				Some(_T!(class_of(class::ITERABLE, body_ty)))
 			}
-			"string" => Some(_T!(_C!(spelled_string_class(&contents[node.byte_range()])))),
+			"string" => Some(_T!(_C!(string_literal_class(&contents[node.byte_range()])))),
 			"integer" => Some(_T!(_C!(class::INT))),
 			"float" => Some(_T!(_C!(class::FLOAT))),
 			"true" | "false" | "comparison_operator" => Some(_T!(_C!(class::BOOL))),
@@ -904,7 +905,11 @@ impl Index {
 			Type::ClassObject(class) => Some(fomat! {
 				"type[" (self.type_display_indent(_T!(Type::Class(class.clone())), indent).as_deref().unwrap_or("Unknown")) "]"
 			}),
-			Type::Class(ReifiedClass(class, arguments)) if arguments.is_empty() => Some(class.name().to_string()),
+			Type::Class(ReifiedClass(class, arguments))
+				if arguments.iter().all(|argument| matches!(_TR!(*argument), Type::Value)) =>
+			{
+				Some(class.name().to_string())
+			}
 			Type::Class(ReifiedClass(class, arguments)) => Some(fomat! {
 				(class.name()) "["
 				for argument in arguments.iter() {
@@ -1134,11 +1139,11 @@ fn appended_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> b
 	true
 }
 
-fn ascribed_into_map(type_: &mut Type, spelled_key: Option<&str>, key: Option<TypeId>, value: TypeId) -> bool {
+fn ascribed_into_map(type_: &mut Type, literal_key: Option<&str>, key: Option<TypeId>, value: TypeId) -> bool {
 	match type_ {
-		Type::DictBag(properties) => match (spelled_key, key) {
-			(Some(spelled), _) => {
-				properties.set_key(spelled.into(), value);
+		Type::DictBag(properties) => match (literal_key, key) {
+			(Some(literal), _) => {
+				properties.set_key(literal.into(), value);
 				true
 			}
 			(None, Some(key)) => {
@@ -1286,8 +1291,8 @@ fn dunder_of(operator: &str) -> Option<&'static str> {
 	})
 }
 
-fn spelled_string_class(spelled: &str) -> &'static str {
-	let prefix = spelled.split(['\'', '"']).next().unwrap_or_default();
+fn string_literal_class(literal: &str) -> &'static str {
+	let prefix = literal.split(['\'', '"']).next().unwrap_or_default();
 	match prefix.contains(['b', 'B']) {
 		true => class::BYTES,
 		false => class::STR,
@@ -1409,25 +1414,36 @@ fn anchored_scope(anchor: &ScopeAnchor, contents: &str) -> Scope {
 	scope
 }
 
-pub fn enclosing_function_named<'node>(needle: Node<'node>, name: &str, contents: &str) -> Option<Node<'node>> {
+pub fn declaration_named<'node>(needle: Node<'node>, name: &str, contents: &str) -> Option<Node<'node>> {
 	let mut node = needle;
 	while let Some(parent) = node.parent() {
 		node = parent;
-		if node.kind() != "block" || node.parent().is_some_and(|owner| owner.kind() == "class_definition") {
+		if !matches!(node.kind(), "block" | "module") {
+			continue;
+		}
+		if node.parent().is_some_and(|owner| owner.kind() == "class_definition") {
 			continue;
 		}
 		let mut cursor = node.walk();
 		let declared = (node.named_children(&mut cursor))
-			.filter(|statement| statement.kind() == "function_definition")
+			.map(undecorated)
+			.filter(|statement| matches!(statement.kind(), "function_definition" | "class_definition"))
 			.find(|statement| {
 				(statement.child_by_field_name("name"))
-					.is_some_and(|spelled| &contents[spelled.byte_range()] == name)
+					.is_some_and(|declared| &contents[declared.byte_range()] == name)
 			});
 		if declared.is_some() {
 			return declared;
 		}
 	}
 	None
+}
+
+fn undecorated(statement: Node) -> Node {
+	match statement.kind() {
+		"decorated_definition" => statement.child_by_field_name("definition").unwrap_or(statement),
+		_ => statement,
+	}
 }
 
 fn bound_names(anchor: Node, offset: usize, contents: &str) -> Vec<String> {
@@ -1444,7 +1460,7 @@ fn bound_names(anchor: Node, offset: usize, contents: &str) -> Vec<String> {
 		}
 		nested_until = None;
 		match node.kind() {
-			"function_definition" if node != anchor => {
+			"function_definition" | "class_definition" if node != anchor => {
 				match node.byte_range().contains(&offset) {
 					true => names.extend(
 						(function_parameters(node, contents).into_iter().flatten())

@@ -6,7 +6,7 @@ use tree_sitter::{QueryCursor, Tree};
 
 use crate::prelude::*;
 
-use crate::backend::Backend;
+use crate::backend::BackendInner;
 use crate::backend::Text;
 use crate::index::{_G, JsQuery};
 use crate::model::PropertyKind;
@@ -37,7 +37,7 @@ query! {
 }
 
 /// Javascript extensions.
-impl Backend {
+impl BackendInner {
 	pub fn on_change_js(
 		&self,
 		text: &Text,

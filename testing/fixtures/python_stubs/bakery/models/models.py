@@ -105,7 +105,7 @@ class Bread(models.Model):
         #^type str
         day = date(2024, 1, 1)
         #^type date
-        #     ^hover (class) date(year: SupportsIndex, month: SupportsIndex, day: SupportsIndex)
+        #     ^hover id:datetime-date-constructor
         tally = Counter()
         #^type Counter
         #       ^hover (class) Counter[_T](iterable: None = ...) +3 overloads
@@ -130,11 +130,14 @@ class Bread(models.Model):
         #^type str
         #                      ^complete gather
         #                      ^hover (method) def gather(name) -> str
-        #                      ^def odoo/tools/misc.py:38:5
+        #                      ^def odoo/tools/misc.py:41:5
         blanked = Collector.blank()
         #^type str
         unbound = Collector.flush(collector)
         #^type str
+        collector.capacity
+        #           ^hover id:collector-capacity-variable
+        #           ^def odoo/tools/misc.py:30:5
 
 
     def test_groupby(self):
@@ -214,3 +217,11 @@ class Bread(models.Model):
         flavours = self.flavours()
         first = flavours.pop()
         #                ^hover (method) def pop(index: SupportsIndex = ...) -> _T
+
+
+def knead_at_module_level(dough):
+    def stretch(folds, resting=5):
+        return folds
+
+    return stretch(dough)
+    #      ^hover (function) def stretch(folds, resting = ...) -> ...

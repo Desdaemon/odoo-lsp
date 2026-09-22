@@ -95,10 +95,10 @@ impl Index {
 	pub fn field_site(&self, root: Node<'_>, start: usize, contents: &str) -> Option<FieldSite> {
 		let needle = root.descendant_for_byte_range(start, start)?;
 		let (callee, argument) = enclosing_call_argument(needle)?;
-		let spelled = callee.child_by_field_name("attribute").unwrap_or(callee);
-		let spelled = &contents[spelled.byte_range()];
+		let callee_name = callee.child_by_field_name("attribute").unwrap_or(callee);
+		let callee_name = &contents[callee_name.byte_range()];
 		if decorates_a_method(callee) {
-			let role = DECORATOR_ARGUMENTS.get(spelled)?;
+			let role = DECORATOR_ARGUMENTS.get(callee_name)?;
 			let dotted = &contents[callee.byte_range()];
 			let names = SourceNames::of(contents);
 			let Binding::Imported(path) = names.binding_of_head(dotted) else {
@@ -106,7 +106,7 @@ impl Index {
 			};
 			return path.starts_with("odoo.api.").then_some(FieldSite::OnSelf(role));
 		}
-		let role = field_argument(FIELD_ARGUMENTS.get(spelled)?, &argument, contents)?;
+		let role = field_argument(FIELD_ARGUMENTS.get(callee_name)?, &argument, contents)?;
 		let (called, _) = self.type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents)?;
 		let (model, _) = _TR!(called).model_method()?;
 		Some(FieldSite::OnModel(model, role))

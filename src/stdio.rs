@@ -221,7 +221,8 @@ mod tokio_impl {
 		///
 		/// Fails if cannot create [`AsyncFd`].
 		pub fn try_into_tokio(self) -> Result<TokioPipeStdin> {
-			let inner = AsyncFd::with_interest(self, Interest::READABLE)?;
+			// SAFETY: PipeStdin is not Copy, and cannot outlive AsyncFd
+			let inner = unsafe { AsyncFd::register_with_interest(self, Interest::READABLE)? };
 			Ok(TokioPipeStdin { inner })
 		}
 	}
@@ -294,7 +295,8 @@ mod tokio_impl {
 		///
 		/// Fails if cannot create [`AsyncFd`].
 		pub fn try_into_tokio(self) -> Result<TokioPipeStdout> {
-			let inner = AsyncFd::with_interest(self, Interest::WRITABLE)?;
+			// SAFETY: PipeStdout is not Copy, and cannot outlive AsyncFd
+			let inner = unsafe { AsyncFd::register_with_interest(self, Interest::WRITABLE)? };
 			Ok(TokioPipeStdout { inner })
 		}
 	}

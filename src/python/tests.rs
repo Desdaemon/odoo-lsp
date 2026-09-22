@@ -228,7 +228,7 @@ fn test_attribute_node_at_offset() {
 	let contents = "foo.mapped(lambda f: f.bar)";
 	let offset = contents.find("bar").unwrap();
 	let ast = parser.parse(contents, None).unwrap();
-	let (object, field, range) = Backend::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
+	let (object, field, range) = BackendInner::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
 	assert_eq!(&contents[object.byte_range()], "f");
 	assert_eq!(field, "bar");
 	assert_eq!(&contents[range], "bar");
@@ -241,7 +241,7 @@ fn test_attribute_at_offset_2() {
 	let contents = "super().powerful()";
 	let offset = contents.find("powerful").unwrap();
 	let ast = parser.parse(contents, None).unwrap();
-	let (object, field, range) = Backend::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
+	let (object, field, range) = BackendInner::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
 	assert_eq!(&contents[object.byte_range()], "super()");
 	assert_eq!(field, "powerful");
 	assert_eq!(&contents[range], "powerful");

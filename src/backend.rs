@@ -23,7 +23,7 @@ use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use crate::analyze::{
 	Access, Declaration, ReifiedClass, Scope, StubSignature, Type, TypeId, declaration_of, declaring_member,
-	method_signatures, type_cache,
+	member_declaration, type_cache,
 };
 use crate::prelude::*;
 
@@ -214,79 +214,12 @@ pub struct CompletionData {
 	pub model: String,
 }
 
-/// General-purpose methods.
 impl Backend {
-	/// Maximum number of descendants to show in docstring.
-	const INHERITS_LIMIT: usize = 3;
-
-	/// Maximum file line count to process diagnostics each on_change
-	pub const DIAGNOSTICS_LINE_LIMIT: usize = 1200;
-
 	#[inline]
 	pub fn new(client: Client) -> Self {
 		Self {
 			client,
 			inner: Default::default(),
-		}
-	}
-
-	pub fn init_workspaces(&self, params: &InitializeParams) {
-		let mut workspaces = params
-			.workspace_folders
-			.as_ref()
-			.map(|dirs| {
-				dirs.iter()
-					.filter_map(|wsdir| {
-						let Some(path) = wsdir.uri.to_file_path() else {
-							error!("{:?} does not resolve to a proper path, ignoring", wsdir.uri);
-							return None;
-						};
-						Some(path.into_owned())
-					})
-					.collect::<Vec<_>>()
-			})
-			.unwrap_or_default();
-		if workspaces.is_empty() {
-			#[allow(deprecated)]
-			if let Some(root) = params
-				.root_uri
-				.as_ref()
-				.and_then(|uri| uri.to_file_path())
-				.or_else(|| params.root_path.as_deref().map(Path::new).map(Cow::<Path>::from))
-			{
-				workspaces.push(root.into_owned());
-			}
-		}
-		if workspaces.is_empty()
-			&& let Ok(pwd) = std::env::current_dir()
-		{
-			workspaces.push(pwd);
-		}
-		if workspaces.is_empty() {
-			warn!("No workspace folders were detected");
-		}
-
-		'outer: for dir in workspaces {
-			for choice in [".odoo_lsp", ".odoo_lsp.json"] {
-				let workspace = Path::new(&dir);
-				let path = workspace.join(choice);
-				let Ok(file) = std::fs::File::open(&path) else { continue };
-				match serde_json::from_reader(file) {
-					Ok(config) => {
-						self.on_change_config(config, Some(workspace));
-						continue 'outer;
-					}
-					Err(err) => error!("could not parse config at {}:\n{err}", path.display()),
-				}
-				break;
-			}
-			self.workspaces.insert(dir, Workspace::default());
-		}
-
-		if let Some(ref config) = params.initialization_options
-			&& let Ok(config) = serde_json::from_value(config.clone())
-		{
-			self.on_change_config(config, None);
 		}
 	}
 
@@ -389,6 +322,106 @@ impl Backend {
 		}
 		Ok(())
 	}
+	pub async fn debug_inspect_type(
+		&self,
+		params: TextDocumentPositionParams,
+	) -> tower_lsp_server::jsonrpc::Result<Option<String>> {
+		self.root_setup.wait(loc!()).await;
+		let uri = &params.text_document.uri;
+		await_did_open_document!(self, uri.path().as_str());
+		let rope = {
+			let document = some!(self.documents.get(uri.path().as_str()));
+			document.rope.clone()
+		};
+		let file_path = uri.to_file_path().unwrap();
+		match file_path.extension().and_then(|ext| ext.to_str()) {
+			Some("py") => {
+				let ast = some!(self.ast_map.get(file_path.to_str().unwrap()));
+				let ByteOffset(offset) = rope_conv(params.position, rope.slice(..));
+				let contents = Cow::from(&rope);
+				let root = some!(top_level_stmt(ast.root_node(), offset));
+				let needle = some!(root.named_descendant_for_byte_range(offset, offset));
+				let (type_, _) =
+					some!((self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents));
+				Ok(Some(format!("{type_:?}").replacen("Text::", "", 1)))
+			}
+			Some("xml") => {
+				let res = some!(self.xml_debug_inspect_type(params, rope.slice(..)).ok().flatten());
+				Ok(Some(res))
+			}
+			_ => Ok(None),
+		}
+	}
+}
+
+/// General-purpose methods.
+impl BackendInner {
+	/// Maximum number of descendants to show in docstring.
+	const INHERITS_LIMIT: usize = 3;
+
+	/// Maximum file line count to process diagnostics each on_change
+	pub const DIAGNOSTICS_LINE_LIMIT: usize = 1200;
+
+	pub fn init_workspaces(&self, params: &InitializeParams) {
+		let mut workspaces = params
+			.workspace_folders
+			.as_ref()
+			.map(|dirs| {
+				dirs.iter()
+					.filter_map(|wsdir| {
+						let Some(path) = wsdir.uri.to_file_path() else {
+							error!("{:?} does not resolve to a proper path, ignoring", wsdir.uri);
+							return None;
+						};
+						Some(path.into_owned())
+					})
+					.collect::<Vec<_>>()
+			})
+			.unwrap_or_default();
+		if workspaces.is_empty() {
+			#[allow(deprecated)]
+			if let Some(root) = params
+				.root_uri
+				.as_ref()
+				.and_then(|uri| uri.to_file_path())
+				.or_else(|| params.root_path.as_deref().map(Path::new).map(Cow::<Path>::from))
+			{
+				workspaces.push(root.into_owned());
+			}
+		}
+		if workspaces.is_empty()
+			&& let Ok(pwd) = std::env::current_dir()
+		{
+			workspaces.push(pwd);
+		}
+		if workspaces.is_empty() {
+			warn!("No workspace folders were detected");
+		}
+
+		'outer: for dir in workspaces {
+			for choice in [".odoo_lsp", ".odoo_lsp.json"] {
+				let workspace = Path::new(&dir);
+				let path = workspace.join(choice);
+				let Ok(file) = std::fs::File::open(&path) else { continue };
+				match serde_json::from_reader(file) {
+					Ok(config) => {
+						self.on_change_config(config, Some(workspace));
+						continue 'outer;
+					}
+					Err(err) => error!("could not parse config at {}:\n{err}", path.display()),
+				}
+				break;
+			}
+			self.workspaces.insert(dir, Workspace::default());
+		}
+
+		if let Some(ref config) = params.initialization_options
+			&& let Ok(config) = serde_json::from_value(config.clone())
+		{
+			self.on_change_config(config, None);
+		}
+	}
+
 	/// Whether diagnostics should be processed/pushed with each `on_change`.
 	pub fn eager_diagnostics(&self, open: bool, rope: &Rope) -> bool {
 		!self.capabilities.pull_diagnostics.load(Relaxed)
@@ -609,36 +642,6 @@ impl Backend {
 		}
 	}
 
-	pub async fn debug_inspect_type(
-		&self,
-		params: TextDocumentPositionParams,
-	) -> tower_lsp_server::jsonrpc::Result<Option<String>> {
-		self.root_setup.wait(loc!()).await;
-		let uri = &params.text_document.uri;
-		await_did_open_document!(self, uri.path().as_str());
-		let rope = {
-			let document = some!(self.documents.get(uri.path().as_str()));
-			document.rope.clone()
-		};
-		let file_path = uri.to_file_path().unwrap();
-		match file_path.extension().and_then(|ext| ext.to_str()) {
-			Some("py") => {
-				let ast = some!(self.ast_map.get(file_path.to_str().unwrap()));
-				let ByteOffset(offset) = rope_conv(params.position, rope.slice(..));
-				let contents = Cow::from(&rope);
-				let root = some!(top_level_stmt(ast.root_node(), offset));
-				let needle = some!(root.named_descendant_for_byte_range(offset, offset));
-				let (type_, _) =
-					some!((self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents));
-				Ok(Some(format!("{type_:?}").replacen("Text::", "", 1)))
-			}
-			Some("xml") => {
-				let res = some!(self.xml_debug_inspect_type(params, rope.slice(..)).ok().flatten());
-				Ok(Some(res))
-			}
-			_ => Ok(None),
-		}
-	}
 }
 
 // Helpers that can be scoped to Index and independently testable.
@@ -941,23 +944,29 @@ impl Index {
 
 		Some(())
 	}
-	pub fn stub_docstring(&self, class: &ReifiedClass, method: &str, access: Access) -> Option<String> {
-		let overloads = method_signatures(self.stubs.get()?, class, method, access)?;
-		Some(signature_docstring("method", &overloads.into_iter().next()?))
+	pub fn member_docstring(&self, class: &ReifiedClass, member: &str, access: Access) -> Option<String> {
+		rendered_declaration(member_declaration(self.stubs.get()?, class, member, access)?)
 	}
 	pub fn declared_docstring(&self, qualified_name: &str) -> Option<String> {
-		let stubs = self.stubs.get()?;
-		match declaration_of(stubs, qualified_name)? {
-			Declaration::Module(module) => Some(declaration_docstring("module", &module, None)),
-			Declaration::Variable(declaration) => Some(declaration_docstring("variable", &declaration, None)),
-			Declaration::Class(overloads) => {
-				overload_docstring("class", overloads, |signature| signature.label.clone())
-			}
-			Declaration::Function(overloads) => {
-				overload_docstring("function", overloads, |signature| format!("def {}", signature.label))
-			}
+		rendered_declaration(declaration_of(self.stubs.get()?, qualified_name)?)
+	}
+}
+
+pub fn rendered_declaration(declaration: Declaration) -> Option<String> {
+	match declaration {
+		Declaration::Module(module) => Some(declaration_docstring("module", &module, None)),
+		Declaration::Variable(declaration) => Some(declaration_docstring("variable", &declaration, None)),
+		Declaration::Class(overloads) => overload_docstring("class", overloads, |signature| signature.label.clone()),
+		Declaration::Function(overloads) => {
+			overload_docstring("function", overloads, |signature| format!("def {}", signature.label))
+		}
+		Declaration::Method(overloads) => {
+			overload_docstring("method", overloads, |signature| format!("def {}", signature.label))
 		}
 	}
+}
+
+impl Index {
 	pub fn method_docstring(&self, name: &str, method: &Method, rtype: Option<&str>) -> String {
 		let origin_fragment = match method.locations.as_slice() {
 			[] => String::new(),
@@ -1020,7 +1029,7 @@ impl Index {
 	) -> anyhow::Result<Option<Hover>> {
 		if let Type::Method(receiver, method) = type_cache().resolve(type_)
 			&& let Some((class, access)) = type_cache().resolve(*receiver).accessed_class()
-			&& let Some(value) = self.stub_docstring(class, method, access)
+			&& let Some(value) = self.member_docstring(class, method, access)
 		{
 			return Ok(Some(markdown_hover(value, range)));
 		}
@@ -1170,7 +1179,7 @@ impl Index {
 			}
 			for (idx, descendant) in descendants
 				.by_ref()
-				.take(Backend::INHERITS_LIMIT)
+				.take(BackendInner::INHERITS_LIMIT)
 				.enumerate()
 			{
 				if idx == 0 { "*Inherited in:* " } "`" (_R(descendant)) "`"
@@ -1597,14 +1606,6 @@ fn point_of(rope: RopeSlice<'_>, byte: usize) -> Point {
 
 #[cfg(test)]
 mod tests;
-
-fn signature_docstring(kind: &str, signature: &StubSignature) -> String {
-	declaration_docstring(
-		kind,
-		&format!("def {}", signature.label),
-		signature.docstring.as_deref(),
-	)
-}
 
 fn overload_docstring(
 	kind: &str,

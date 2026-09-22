@@ -4,13 +4,13 @@ use std::ops::ControlFlow;
 use tower_lsp_server::ls_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams};
 
 use crate::analyze::{FunctionParam, ReifiedClass, Scope, ScopeAnchor, Type, TypeId, method_anchor, type_cache};
-use crate::backend::Backend;
+use crate::backend::BackendInner;
 use crate::index::Index;
 use crate::prelude::*;
 
 pub type PythonInlay = (ByteOffset, InlayHintKind, String);
 
-impl Backend {
+impl BackendInner {
 	pub(crate) fn python_inlay_hints(
 		&self,
 		params: InlayHintParams,
@@ -157,8 +157,8 @@ impl Index {
 				_ => {}
 			}
 			let Some(name) = names.next() else { break };
-			let spelled = &contents[argument.byte_range()];
-			let member = spelled.rsplit_once('.').map_or(spelled, |(_, member)| member);
+			let argument_text = &contents[argument.byte_range()];
+			let member = (argument_text.rsplit_once('.')).map_or(argument_text, |(_, member)| member);
 			if member != &**name {
 				hints.push((
 					ByteOffset(argument.start_byte()),

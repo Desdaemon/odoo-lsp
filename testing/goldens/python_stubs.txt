@@ -1,5 +1,38 @@
+[str-split-on-the-class]
+(method) def split(
+    self: LiteralString,
+    sep: LiteralString | None = ...,
+    maxsplit: SupportsIndex = ...
+) -> list[LiteralString]
++1 overload
+
+[datetime-date-constructor]
+(class) date(
+    year: SupportsIndex,
+    month: SupportsIndex,
+    day: SupportsIndex
+)
+
 [json-dumps-function]
-(function) def dumps(obj: Any, skipkeys: bool = ..., ensure_ascii: bool = ...,
-check_circular: bool = ..., allow_nan: bool = ..., cls: type[JSONEncoder] | None = ...,
-indent: None | int | str = ..., separators: tuple[str, str] | None = ...,
-default: Callable[[Any], Any] | None = ..., sort_keys: bool = ..., **kwds: Any) -> str
+(function) def dumps(
+    obj: Any,
+    skipkeys: bool = ...,
+    ensure_ascii: bool = ...,
+    check_circular: bool = ...,
+    allow_nan: bool = ...,
+    cls: type[JSONEncoder] | None = ...,
+    indent: None | int | str = ...,
+    separators: tuple[str, str] | None = ...,
+    default: Callable[[Any], Any] | None = ...,
+    sort_keys: bool = ...,
+    **kwds: Any
+) -> str
+
+[int-numerator-property]
+(variable) numerator: int
+
+[int-bit-length-method]
+(method) def bit_length() -> int
+
+[collector-capacity-variable]
+(variable) capacity: int

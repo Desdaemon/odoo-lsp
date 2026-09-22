@@ -27,6 +27,9 @@ def groups_of(records, size=10):
 
 
 class Collector:
+    capacity: int = 10
+    """How much the collector holds."""
+
     def __init__(self, name):
         self.name = name
 

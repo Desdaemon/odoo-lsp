@@ -72,12 +72,12 @@ impl ModuleMounts {
 		let Ok(entries) = std::fs::read_dir(&directory) else {
 			return vec![];
 		};
-		let spelled = &prefix[..prefix.len() - named.len()];
+		let parent_path = &prefix[..prefix.len() - named.len()];
 		(entries.flatten())
 			.filter_map(|entry| {
 				let name = entry.file_name().into_string().ok()?;
 				let name = importable_name(&entry.path(), &name)?;
-				(name.starts_with(named) && is_public(name)).then(|| format!("{spelled}{name}").into())
+				(name.starts_with(named) && is_public(name)).then(|| format!("{parent_path}{name}").into())
 			})
 			.collect()
 	}
@@ -93,11 +93,11 @@ impl ModuleMounts {
 }
 
 fn package_root<'a>(dotted_path: &str, directory: &'a Path) -> Option<&'a Path> {
-	let spelled = dotted_path.split('.').collect::<PathBuf>();
-	if !directory.ends_with(&spelled) {
+	let relative = dotted_path.split('.').collect::<PathBuf>();
+	if !directory.ends_with(&relative) {
 		return None;
 	}
-	directory.ancestors().nth(spelled.components().count())
+	directory.ancestors().nth(relative.components().count())
 }
 
 fn importable_name<'a>(path: &Path, file_name: &'a str) -> Option<&'a str> {

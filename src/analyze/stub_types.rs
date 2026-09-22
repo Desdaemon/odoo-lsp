@@ -4,6 +4,8 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
+use tree_sitter::Node;
+
 use python_stubs::{
 	Ancestor, Declared, Function, Guards, Import, Parameter, ParameterKind, StubModule, Stubs, Symbol, TypeExpr,
 };
@@ -209,6 +211,7 @@ pub enum Declaration {
 	Module(Arc<str>),
 	Class(Vec<StubSignature>),
 	Function(Vec<StubSignature>),
+	Method(Vec<StubSignature>),
 	Variable(String),
 }
 
@@ -247,31 +250,70 @@ pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration
 		Declared::Module(path) => return Some(Declaration::Module(path)),
 		Declared::Symbol { module, name } => (module, name),
 	};
-	match stubs.module(&module)?.symbols.get(&name)? {
+	let stub = stubs.module(&module)?;
+	let symbol = stub.symbols.get(&name)?;
+	if let Symbol::Class(_) = symbol {
+		let class = ReifiedClass(ClassId::new(&format!("{module}.{name}")), TypeArguments::default());
+		let head = parameterized_head(stubs, &module, &name);
+		let constructor = ["__init__", "__new__"].into_iter().find_map(|ctor| {
+			let declaring = DeclaringClass::of(stubs, &class, ctor)?;
+			let Symbol::Functions(overloads) = declaring.member(ctor)? else {
+				return None;
+			};
+			Some(constructor_signatures(&head, overloads))
+		});
+		if let Some(constructor) = constructor {
+			return Some(Declaration::Class(constructor));
+		}
+		return declared_symbol(&head, symbol);
+	}
+	declared_symbol(&name, symbol)
+}
+
+pub fn member_declaration(stubs: &Stubs, class: &ReifiedClass, name: &str, access: Access) -> Option<Declaration> {
+	let declaring = DeclaringClass::of(stubs, class, name)?;
+	// TODO: a type expression renders unbound, so `Pattern[str].pattern` reads as `AnyStr`
+	match declaring.member(name)? {
+		Symbol::Functions(overloads) => Some(match property_return(overloads) {
+			Some(returns) => Declaration::Variable(format!("{name}: {returns}")),
+			None => Declaration::Method(rendered_signatures(name, overloads, access.parameters())),
+		}),
+		member @ (Symbol::Class(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_)) => {
+			declared_symbol(name, member)
+		}
+	}
+}
+
+fn property_return(overloads: &[Function]) -> Option<&TypeExpr> {
+	(overloads.iter().find(|function| function.is_property())?.returns).as_ref()
+}
+
+pub fn declaration_at(contents: &str, declaration: Node) -> Option<Declaration> {
+	let guards = Guards {
+		source: contents,
+		version: None,
+		platform: None,
+	};
+	let (name, symbol) = StubModule::declaration_at(&guards, declaration)?;
+	declared_symbol(&name, &symbol)
+}
+
+fn declared_symbol(name: &str, symbol: &Symbol) -> Option<Declaration> {
+	match symbol {
 		Symbol::Functions(overloads) => Some(Declaration::Function(rendered_signatures(
-			&name,
+			name,
 			overloads,
 			|function| &function.parameters,
 		))),
-		Symbol::Class(declared) => {
-			let class = ReifiedClass(ClassId::new(&format!("{module}.{name}")), TypeArguments::default());
-			let head = parameterized_head(stubs, &module, &name);
-			let constructor = ["__init__", "__new__"].into_iter().find_map(|ctor| {
-				let declaring = DeclaringClass::of(stubs, &class, ctor)?;
-				let Symbol::Functions(overloads) = declaring.member(ctor)? else {
-					return None;
-				};
-				Some(constructor_signatures(&head, overloads))
-			});
-			Some(Declaration::Class(constructor.unwrap_or_else(|| {
-				vec![StubSignature {
-					label: format!("{head}()"),
-					parameters: Box::default(),
-					named_parameters: Box::default(),
-					docstring: declared.docstring.clone(),
-				}]
-			})))
-		}
+		Symbol::Class(declared) => match declared.members.get("__init__") {
+			Some(Symbol::Functions(overloads)) => Some(Declaration::Class(constructor_signatures(name, overloads))),
+			_ => Some(Declaration::Class(vec![StubSignature {
+				label: format!("{name}()"),
+				parameters: Box::default(),
+				named_parameters: Box::default(),
+				docstring: declared.docstring.clone(),
+			}])),
+		},
 		Symbol::Variable(declaration) => Some(Declaration::Variable(match &declaration.type_expr {
 			Some(type_expr) => format!("{name}: {type_expr}"),
 			None => name.to_string(),
@@ -321,17 +363,26 @@ fn constructor_signatures(name: &str, overloads: &[Function]) -> Vec<StubSignatu
 		.collect()
 }
 
+const SPILLED_ARITY: usize = 2;
+
 fn signature_of(name: &str, parameters: &[Parameter], function: &Function, returns: Option<&str>) -> StubSignature {
+	let nameable = (parameters.iter()).filter(|parameter| parameter.kind.nameable()).count();
+	let (opening, separator, closing) = match nameable > SPILLED_ARITY {
+		true => ("\n    ", ",\n    ", "\n"),
+		false => ("", ", ", ""),
+	};
 	let mut label = format!("{name}(");
 	let mut spans = vec![];
 	for (index, parameter) in parameters.iter().enumerate() {
-		if index > 0 {
-			label.push_str(", ");
-		}
+		label.push_str(match index {
+			0 => opening,
+			_ => separator,
+		});
 		let start = label.len() as u32;
 		_ = write!(&mut label, "{parameter}");
 		spans.push(start..label.len() as u32);
 	}
+	label.push_str(closing);
 	label.push(')');
 	if let Some(returns) = returns {
 		_ = write!(&mut label, " -> {returns}");
@@ -885,7 +936,9 @@ mod tests {
 		let stubs = index.stubs.get().unwrap();
 		let heads = |qualified_name| match declaration_of(stubs, qualified_name)? {
 			Declaration::Class(overloads) => Some(overloads.into_iter().map(|overload| overload.label).collect()),
-			Declaration::Module(_) | Declaration::Function(_) | Declaration::Variable(_) => None,
+			Declaration::Module(_) | Declaration::Function(_) | Declaration::Method(_) | Declaration::Variable(_) => {
+				None
+			}
 		};
 
 		assert_eq!(heads("abc.ABC"), Some(vec!["ABC()".to_string()]));
@@ -898,7 +951,7 @@ mod tests {
 		assert!(
 			timedelta
 				.first()
-				.is_some_and(|head| head.starts_with("timedelta(days: float")),
+				.is_some_and(|head| head.starts_with("timedelta(\n    days: float")),
 			"a declared constructor still signs the class: {timedelta:?}"
 		);
 	}
@@ -1140,8 +1193,8 @@ mod tests {
 		assert_eq!(labels("builtins.len"), ["len(obj: Sized) -> int"]);
 		let timedelta = labels("datetime.timedelta");
 		assert!(
-			timedelta[0].starts_with("timedelta(days: float = ..., seconds: float = ...")
-				&& timedelta[0].ends_with("weeks: float = ...)"),
+			timedelta[0].starts_with("timedelta(\n    days: float = ...,\n    seconds: float = ...")
+				&& timedelta[0].ends_with("weeks: float = ...\n)"),
 			"{timedelta:?}"
 		);
 		assert_eq!(
@@ -1173,7 +1226,7 @@ mod tests {
 		};
 
 		assert!(
-			label(Access::OnClass).starts_with("split(self: "),
+			label(Access::OnClass).starts_with("split(\n    self: "),
 			"{}",
 			label(Access::OnClass)
 		);
@@ -1208,6 +1261,23 @@ mod tests {
 		assert_eq!(
 			spans,
 			["sep: LiteralString | None = ...", "maxsplit: SupportsIndex = ..."]
+		);
+
+		let spilled = method_signatures(stubs, &reified(class::STR, &[]), "split", Access::OnClass)
+			.unwrap()
+			.remove(0);
+		let spans = spilled
+			.parameters
+			.iter()
+			.map(|span| &spilled.label[span.start as usize..span.end as usize])
+			.collect::<Vec<_>>();
+		assert_eq!(
+			spans,
+			[
+				"self: LiteralString",
+				"sep: LiteralString | None = ...",
+				"maxsplit: SupportsIndex = ..."
+			]
 		);
 	}
 
