@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use tree_sitter::Tree;
 
-use crate::analyze::{DictKey, Type, type_cache};
+use std::sync::Arc;
+
+use crate::analyze::{DictKey, FunctionParam, Type, type_cache};
 use crate::backend::Backend;
 use crate::index::{_G, _I, _R, symbol::Symbol};
 use crate::model::{FieldKind, ModelEntry, ModelName, PropertyKind};
@@ -618,10 +620,58 @@ impl Backend {
 				},
 				None => Ok(None),
 			},
+			CursorSite::Call {
+				callee,
+				needle,
+				replaced,
+			} => {
+				let mut items = MaxVec::new(completions_limit);
+				self.complete_named_argument(callee, needle, replaced.clone(), root, source, &mut items);
+				self.importable_items(needle, replaced, source, &mut items);
+				Ok(Some(completion_list(items)))
+			}
 			CursorSite::Name { needle, replaced } => {
 				Ok(self.complete_importable_name(needle, replaced, source, completions_limit))
 			}
 		}
+	}
+	fn complete_named_argument(
+		&self,
+		callee: Node,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		root: Node,
+		source: ParsedSource,
+		items: &mut MaxVec<CompletionItem>,
+	) {
+		let ParsedSource { contents, rope, .. } = source;
+		let spelled = spelled_arguments(callee, contents);
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let mut offered = self.nameable_parameters(callee, root, contents);
+		offered.sort_unstable();
+		offered.dedup();
+		items.extend(
+			(offered.into_iter())
+				.filter(|name| name.starts_with(needle) && !spelled.contains(&&**name))
+				.map(|name| named_argument_item(&name, range)),
+		);
+	}
+	fn nameable_parameters(&self, callee: Node, root: Node, contents: &str) -> Vec<Arc<str>> {
+		let typed = (self.index).type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents);
+		if let Some((callee_type, _)) = typed
+			&& let Some((.., method)) = self.index.called_method(callee_type)
+		{
+			let parameters = method.arguments.as_deref().unwrap_or_default();
+			return (FunctionParam::nameable(parameters).into_iter())
+				.map(|name| Arc::from(&**name))
+				.collect();
+		}
+		let overloads = (typed.and_then(|(callee_type, _)| self.callee_overloads(callee_type)))
+			.or_else(|| self.declared_at(callee, root, contents))
+			.unwrap_or_default();
+		(overloads.into_iter())
+			.flat_map(|overload| overload.named_parameters.into_vec())
+			.collect()
 	}
 	/// `range` is the entire range of the mapped **string**, quotes included.
 	///
@@ -675,5 +725,28 @@ impl Backend {
 			is_incomplete: !items.has_space(),
 			items: items.into_inner(),
 		})))
+	}
+}
+
+fn spelled_arguments<'out>(callee: Node, contents: &'out str) -> Vec<&'out str> {
+	let Some(arguments) = callee.python_next_named_sibling() else {
+		return vec![];
+	};
+	let mut cursor = arguments.walk();
+	(arguments.named_children(&mut cursor))
+		.filter(|argument| argument.kind() == "keyword_argument")
+		.filter_map(|argument| Some(&contents[argument.child_by_field_name("name")?.byte_range()]))
+		.collect()
+}
+
+fn named_argument_item(name: &str, range: Range) -> CompletionItem {
+	CompletionItem {
+		label: format!("{name}="),
+		kind: Some(CompletionItemKind::VARIABLE),
+		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+			range,
+			new_text: format!("{name}="),
+		})),
+		..Default::default()
 	}
 }

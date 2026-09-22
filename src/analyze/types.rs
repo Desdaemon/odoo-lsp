@@ -347,6 +347,17 @@ pub enum FunctionParam {
 }
 
 impl FunctionParam {
+	pub fn nameable(parameters: &[Self]) -> Vec<&ImStr> {
+		let mut nameable = vec![];
+		for parameter in parameters {
+			match parameter {
+				FunctionParam::Param(name) | FunctionParam::Named(name) => nameable.push(name),
+				FunctionParam::PosEnd => nameable.clear(),
+				FunctionParam::EitherEnd(_) | FunctionParam::Kwargs(_) => {}
+			}
+		}
+		nameable
+	}
 	pub fn bound_name(&self) -> Option<&ImStr> {
 		match self {
 			FunctionParam::Param(param) | FunctionParam::Named(param) => Some(param),

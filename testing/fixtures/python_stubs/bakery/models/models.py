@@ -201,6 +201,14 @@ class Bread(models.Model):
         #          ^hover (variable) year: int
         label = str(123)
         #       ^hover (class) str(object: object = ...) +1 overload
+        blank = str()
+        #          ^hover (class) str(object: object = ...) +1 overload
+        ordered = sorted()
+        #                ^complete key= reverse=
+        found = self.search()
+        #                   ^complete domain= offset= limit= order=
+        picked = sorted(blan)
+        #                   ^complete blank blank_re
         total = len(self.flavours())
         #       ^hover (function) def len(obj: Sized) -> int
         flavours = self.flavours()

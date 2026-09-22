@@ -49,6 +49,7 @@ impl SourceNames {
 	pub fn qualified_class(&self, name: &str) -> Option<Cow<'_, str>> {
 		let (head, member) = split_head(name);
 		let head = match self.binding_of(head) {
+			// FIXME: a class declared in this file is no type, so an annotation naming it reads as nothing
 			Binding::Declared => return None,
 			Binding::Imported(path) => path,
 			// TODO: look a free name up in the stubs; an annotation is lowered without them
@@ -187,6 +188,7 @@ pub fn eval_call_rtype(
 pub struct StubSignature {
 	pub label: String,
 	pub parameters: Box<[Range<u32>]>,
+	pub named_parameters: Box<[Arc<str>]>,
 	pub docstring: Option<Arc<str>>,
 }
 
@@ -266,6 +268,7 @@ pub fn declaration_of(stubs: &Stubs, qualified_name: &str) -> Option<Declaration
 				vec![StubSignature {
 					label: format!("{head}()"),
 					parameters: Box::default(),
+					named_parameters: Box::default(),
 					docstring: declared.docstring.clone(),
 				}]
 			})))
@@ -337,6 +340,10 @@ fn signature_of(name: &str, parameters: &[Parameter], function: &Function, retur
 	StubSignature {
 		label,
 		parameters: spans.into(),
+		named_parameters: (parameters.iter())
+			.filter(|parameter| parameter.kind.nameable())
+			.map(|parameter| parameter.name.clone())
+			.collect(),
 		docstring: function.docstring.clone(),
 	}
 }
@@ -649,7 +656,7 @@ fn protocol_bindings(stubs: &Stubs, module: &str, name: &str, argument: &Reified
 	})?;
 	let arity = bound_parameters(declared)
 		.iter()
-		.filter(|parameter| matches!(parameter.kind, ParameterKind::Required))
+		.filter(|parameter| matches!(parameter.kind, ParameterKind::Required | ParameterKind::Positional))
 		.count();
 	let returns = eval_call_rtype(stubs, argument, method, &vec![None; arity], Access::OnInstance)?;
 	let mut bound = Bindings::new();
@@ -718,8 +725,8 @@ fn accepts(parameters: &[Parameter], arity: usize) -> bool {
 	let mut defaulted = 0;
 	for parameter in parameters {
 		match parameter.kind {
-			ParameterKind::Required => required += 1,
-			ParameterKind::Defaulted => defaulted += 1,
+			ParameterKind::Required | ParameterKind::Positional => required += 1,
+			ParameterKind::Defaulted | ParameterKind::PositionalDefaulted => defaulted += 1,
 			ParameterKind::Star | ParameterKind::DoubleStar => return arity >= required,
 		}
 	}

@@ -11,6 +11,7 @@ use crate::backend::Backend;
 use crate::index::Index;
 use crate::utils::{ByteOffset, MaxVec, NodeExt, RangeExt, rope_conv};
 
+#[derive(Clone, Copy)]
 pub(super) struct ParsedSource<'a> {
 	pub file: Node<'a>,
 	pub contents: &'a str,
@@ -103,6 +104,17 @@ impl Backend {
 		source: ParsedSource,
 		limit: usize,
 	) -> Option<CompletionResponse> {
+		let mut items = MaxVec::new(limit);
+		self.importable_items(needle, replaced, source, &mut items)?;
+		Some(completion_list(items))
+	}
+	pub(super) fn importable_items(
+		&self,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		source: ParsedSource,
+		items: &mut MaxVec<CompletionItem>,
+	) -> Option<()> {
 		if needle.is_empty() {
 			return None;
 		}
@@ -114,7 +126,6 @@ impl Backend {
 		let cutoff = module_cutoff(file, replaced.start, contents.len());
 		let spelled_at = replaced.start;
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
-		let mut items = MaxVec::new(limit);
 		let locals = (self.index.scope_at(file, spelled_at, contents))
 			.map(|scope| {
 				(scope.iter())
@@ -148,7 +159,7 @@ impl Backend {
 					export_item(export, range, detail, import)
 				}),
 		);
-		Some(completion_list(items))
+		Some(())
 	}
 }
 

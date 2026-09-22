@@ -160,7 +160,9 @@ fn spelled_name<'out>(needle: Node<'out>) -> Option<SpelledName<'out>> {
 	let name = match needle.kind() {
 		"identifier" => needle,
 		"attribute" => needle.child_by_field_name("attribute")?,
-		// TODO: sign a call or a subscript by what its callee resolves to
+		"call" => return spelled_name(needle.child_by_field_name("function")?),
+		"subscript" => return spelled_name(needle.child_by_field_name("value")?),
+		"argument_list" => return spelled_name(needle.parent()?),
 		_ => return None,
 	};
 	let Some(parent) = name.parent() else {
@@ -985,7 +987,7 @@ impl Backend {
 				Some(Receiver::Model(model)) => self.index.method_references(member, model),
 				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => Ok(None),
 			},
-			CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
+			CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. } => Ok(None),
 		}
 	}
 
@@ -1196,7 +1198,7 @@ impl Backend {
 				}
 				Some(Receiver::Module { .. } | Receiver::Value(_)) | None => {}
 			},
-			Some(CursorSite::Import { .. } | CursorSite::Name { .. }) | None => {}
+			Some(CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. }) | None => {}
 		}
 
 		// No matches, assume arbitrary expression.
@@ -1344,15 +1346,18 @@ impl Backend {
 		arity: usize,
 		active_parameter: Option<u32>,
 	) -> Option<SignatureHelp> {
+		Some(help_of(self.callee_overloads(callee)?, arity, active_parameter))
+	}
+	fn callee_overloads(&self, callee: TypeId) -> Option<Vec<StubSignature>> {
 		let stubs = self.index.stubs.get()?;
-		let overloads = match type_cache().resolve(callee) {
+		match type_cache().resolve(callee) {
 			Type::Method(receiver, method) => {
 				let (class, access) = type_cache().resolve(*receiver).accessed_class()?;
-				method_signatures(stubs, class, method, access)?
+				method_signatures(stubs, class, method, access)
 			}
 			Type::ClassObject(class) => match declaration_of(stubs, class.0.qualified_name())? {
-				Declaration::Class(overloads) | Declaration::Function(overloads) => overloads,
-				Declaration::Module(_) | Declaration::Variable(_) => return None,
+				Declaration::Class(overloads) | Declaration::Function(overloads) => Some(overloads),
+				Declaration::Module(_) | Declaration::Variable(_) => None,
 			},
 			// TODO: sign an instance by its `__call__`, and a callable binding by what it was annotated with
 			Type::Class(..)
@@ -1365,9 +1370,8 @@ impl Backend {
 			| Type::DictBag(_)
 			| Type::Tuple(_)
 			| Type::Module(_)
-			| Type::Value => return None,
-		};
-		Some(help_of(overloads, arity, active_parameter))
+			| Type::Value => None,
+		}
 	}
 	fn declared_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
 		let names = SourceNames::of(contents);

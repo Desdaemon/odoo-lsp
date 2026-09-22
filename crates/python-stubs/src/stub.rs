@@ -53,8 +53,27 @@ impl Display for Joined<'_> {
 pub enum ParameterKind {
 	Required,
 	Defaulted,
+	Positional,
+	PositionalDefaulted,
 	Star,
 	DoubleStar,
+}
+
+impl ParameterKind {
+	pub fn nameable(self) -> bool {
+		matches!(self, Self::Required | Self::Defaulted)
+	}
+	fn defaulted(self) -> bool {
+		matches!(self, Self::Defaulted | Self::PositionalDefaulted)
+	}
+	fn positional(self) -> Self {
+		match self {
+			Self::Required | Self::Positional => Self::Positional,
+			Self::Defaulted | Self::PositionalDefaulted => Self::PositionalDefaulted,
+			Self::Star => Self::Star,
+			Self::DoubleStar => Self::DoubleStar,
+		}
+	}
 }
 
 #[derive(Debug)]
@@ -75,7 +94,7 @@ impl Display for Parameter {
 		if let Some(annotation) = &self.annotation {
 			write!(f, ": {annotation}")?;
 		}
-		if self.kind == ParameterKind::Defaulted {
+		if self.kind.defaulted() {
 			f.write_str(" = ...")?;
 		}
 		Ok(())
@@ -353,11 +372,18 @@ impl<'a> Reader<'a> {
 			return Box::default();
 		};
 		let mut cursor = parameters.walk();
-		parameters
-			.named_children(&mut cursor)
-			.filter(|node| !node.is_extra())
-			.filter_map(|parameter| self.read_parameter(parameter))
-			.collect()
+		let mut read = Vec::new();
+		for parameter in parameters.named_children(&mut cursor).filter(|node| !node.is_extra()) {
+			if parameter.kind() == "positional_separator" {
+				for earlier in &mut read {
+					let earlier: &mut Parameter = earlier;
+					earlier.kind = earlier.kind.positional();
+				}
+				continue;
+			}
+			read.extend(self.read_parameter(parameter));
+		}
+		read.into()
 	}
 	fn read_parameter(&self, parameter: Node) -> Option<Parameter> {
 		let (target, annotation, kind) = match parameter.kind() {

@@ -22,6 +22,12 @@ pub(crate) enum CursorSite<'out> {
 		member: &'out str,
 		replaced: Range<usize>,
 	},
+	/// `sorted(^)`, `sorted(rev^)`
+	Call {
+		callee: Node<'out>,
+		needle: &'out str,
+		replaced: Range<usize>,
+	},
 	/// `cha^in`
 	Name { needle: &'out str, replaced: Range<usize> },
 }
@@ -29,6 +35,13 @@ pub(crate) enum CursorSite<'out> {
 pub(crate) fn site_at_offset<'out>(offset: usize, root: Node<'out>, contents: &'out str) -> Option<CursorSite<'out>> {
 	if let Some((site, needle, replaced)) = import_site_at_offset(offset, root, contents) {
 		return Some(CursorSite::Import { site, needle, replaced });
+	}
+	if let Some((callee, needle, replaced)) = call_site_at_offset(offset, root, contents) {
+		return Some(CursorSite::Call {
+			callee,
+			needle,
+			replaced,
+		});
 	}
 	if let Some((receiver, member, replaced)) = Backend::attribute_node_at_offset(offset, root, contents) {
 		return Some(CursorSite::Attribute {
@@ -38,12 +51,46 @@ pub(crate) fn site_at_offset<'out>(offset: usize, root: Node<'out>, contents: &'
 			replaced,
 		});
 	}
-	// TODO: a string, a subscript or a call at the cursor has no site of its own
 	let node = importable_name_at_offset(offset, root)?;
 	Some(CursorSite::Name {
 		needle: contents.get(node.start_byte()..offset)?,
 		replaced: node.byte_range(),
 	})
+}
+
+fn opens_an_argument(offset: usize, contents: &str) -> bool {
+	matches!(
+		contents[..offset].trim_end_matches([' ', '\t', '\n']).as_bytes().last(),
+		Some(b'(' | b',')
+	)
+}
+
+fn spelled_argument<'out>(offset: usize, root: Node<'out>, contents: &str) -> Option<Node<'out>> {
+	let name = root.named_descendant_for_byte_range(offset.checked_sub(1)?, offset - 1)?;
+	let spelled = name.kind() == "identifier" && name.start_byte() < offset && name.end_byte() >= offset;
+	(spelled && !contents[name.end_byte()..].starts_with('.')).then_some(name)
+}
+
+fn call_site_at_offset<'out>(
+	offset: usize,
+	root: Node<'out>,
+	contents: &'out str,
+) -> Option<(Node<'out>, &'out str, Range<usize>)> {
+	let (arguments, spelled) = match spelled_argument(offset, root, contents) {
+		Some(name) => (name.parent()?, name.byte_range()),
+		None if opens_an_argument(offset, contents) => {
+			(root.named_descendant_for_byte_range(offset, offset)?, offset..offset)
+		}
+		None => return None,
+	};
+	if arguments.kind() != "argument_list" {
+		return None;
+	}
+	let callee = arguments
+		.parent()
+		.filter(|call| call.kind() == "call")?
+		.child_by_field_name("function")?;
+	Some((callee, contents.get(spelled.start..offset)?, spelled))
 }
 
 #[cfg(test)]
@@ -84,6 +131,16 @@ mod tests {
 				member.to_string(),
 				replaced(at),
 			),
+			CursorSite::Call {
+				callee,
+				needle,
+				replaced: at,
+			} => (
+				"call",
+				source[callee.byte_range()].to_string(),
+				needle.to_string(),
+				replaced(at),
+			),
 			CursorSite::Name { needle, replaced: at } => ("name", String::new(), needle.to_string(), replaced(at)),
 		})
 	}
@@ -96,7 +153,7 @@ mod tests {
 		let ast = parser.parse(source.as_bytes(), None).unwrap();
 		match site_at_offset(offset, ast.root_node(), &source)? {
 			CursorSite::Attribute { receiver, .. } => Some(source[receiver.byte_range()].to_string()),
-			CursorSite::Import { .. } | CursorSite::Name { .. } => None,
+			CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. } => None,
 		}
 	}
 
@@ -106,6 +163,10 @@ mod tests {
 
 	fn attribute(path: &str, member: &str, replaced: &str) -> Option<Shape> {
 		Some(("attribute", path.to_string(), member.to_string(), replaced.to_string()))
+	}
+
+	fn call(callee: &str, needle: &str, replaced: &str) -> Option<Shape> {
+		Some(("call", callee.to_string(), needle.to_string(), replaced.to_string()))
 	}
 
 	fn name(needle: &str, replaced: &str) -> Option<Shape> {
@@ -224,5 +285,20 @@ mod tests {
 			site_of("class Oven:\n    def heat(self):\n        return os.pa^\n"),
 			attribute("os", "pa", "pa")
 		);
+	}
+
+	#[test]
+	fn reads_a_named_argument() {
+		assert_eq!(site_of("sorted(^)"), call("sorted", "", ""));
+		assert_eq!(
+			site_of("class A:\n    def f(self):\n        ordered = sorted(^)\n"),
+			call("sorted", "", "")
+		);
+		assert_eq!(site_of("sorted(items, ^)"), call("sorted", "", ""));
+		assert_eq!(site_of("sorted(rev^)"), call("sorted", "rev", "rev"));
+		assert_eq!(site_of("sorted(rev^erse)"), call("sorted", "rev", "reverse"));
+		assert_eq!(site_of("sorted(items[^])"), None);
+		assert_eq!(site_of("class Foo(^): pass"), None);
+		assert_eq!(site_of("class Foo(Ba^se): pass"), name("Ba", "Base"));
 	}
 }
