@@ -11,7 +11,7 @@ use tracing::instrument;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 use crate::index::{_G, _R, Index, Symbol};
-use crate::model::{Method, ModelName, PropertyInfo};
+use crate::model::{Evaluated, Method, ModelName, PropertyInfo};
 use crate::prelude::*;
 use crate::test_utils;
 use crate::{ImStr, dig, format_loc};
@@ -877,6 +877,14 @@ impl Index {
 		}
 		(scope, None)
 	}
+	/// The method a callee names, with its parameters and docstring populated.
+	pub fn called_method(&self, callee: TypeId) -> Option<(ModelName, ImStr, Arc<Method>)> {
+		let (model, method) = type_cache().resolve(callee).model_method()?;
+		let key = _G(method)?;
+		let entry = self.models.populate_properties(model, &[])?;
+		let resolved = entry.methods.as_ref()?.get(&key)?.clone();
+		Some((model, method.clone(), resolved))
+	}
 	/// Resolves the return type of a method as well as populating its arguments and docstring.
 	///
 	/// `parameters` can be provided using [`Index::prepare_call_scope`].  
@@ -903,9 +911,16 @@ impl Index {
 			.into_iter()
 			.map(|arg| scope.get(&*arg).unwrap_or_else(|| _T!(Type::Value)))
 			.collect::<Vec<_>>();
-		if let Some(tid) = method_obj.eval_cache.get(&cache_key) {
-			drop(model_entry);
-			return Some(tid);
+		match method_obj.eval_cache.get(&cache_key) {
+			Some(Evaluated::Returns(tid)) => {
+				drop(model_entry);
+				return Some(tid);
+			}
+			Some(Evaluated::Nothing) => {
+				drop(model_entry);
+				return None;
+			}
+			None => {}
 		}
 
 		// The parse below must not hold a `models` shard guard, or it stalls every writer.
@@ -934,13 +949,19 @@ impl Index {
 			.map(|doc| ImStr::from(Method::postprocess_docstring(doc)));
 		method.docstring = docstring;
 
-		if let Some(type_) = type_ {
-			let tid = _T!(type_);
-			method.eval_cache.insert(cache_key.into_boxed_slice(), tid);
-			Some(tid)
-		} else {
-			None
-		}
+		let Some(type_) = type_ else {
+			if EVALUATING.with_borrow(|evaluating| evaluating.len() == 1) {
+				method
+					.eval_cache
+					.insert(cache_key.into_boxed_slice(), Evaluated::Nothing);
+			}
+			return None;
+		};
+		let tid = _T!(type_);
+		method
+			.eval_cache
+			.insert(cache_key.into_boxed_slice(), Evaluated::Returns(tid));
+		Some(tid)
 	}
 	pub(super) fn parsed_source(&self, path: PathBuf) -> Option<Arc<crate::index::AstCacheItem>> {
 		if let Some(cached) = self.ast_cache.get(&path) {

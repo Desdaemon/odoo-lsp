@@ -579,6 +579,7 @@ fn inlay_hints_name_only_what_the_value_hides() {
 	use crate::index::Index;
 	use crate::test_utils::index::index_models_with_properties;
 	use crate::utils::{ByteOffset, RangeExt};
+	use tower_lsp_server::ls_types::InlayHintKind;
 
 	let py: &'static str = r#"
 class Line(models.Model):
@@ -607,7 +608,7 @@ class Order(models.Model):
 
 	let actual = hints
 		.into_iter()
-		.map(|(ByteOffset(at), label)| (&py[..at], label))
+		.map(|(ByteOffset(at), _, label)| (&py[..at], label))
 		.map(|(before, label)| (before.rsplit_once('\n').unwrap().1.trim().to_string(), label))
 		.collect::<Vec<_>>();
 	assert_eq!(
@@ -624,6 +625,7 @@ class Order(models.Model):
 		narrowed,
 		vec![(
 			ByteOffset(py.find("line in").unwrap() + 4),
+			InlayHintKind::TYPE,
 			r#": Model["sale.order.line"]"#.to_string()
 		)]
 	);
@@ -678,10 +680,73 @@ def freestanding(order):
 
 	let hinted = hints
 		.into_iter()
-		.map(|(ByteOffset(at), _)| py[..at].rsplit_once(' ').unwrap().1.to_string())
+		.map(|(ByteOffset(at), _, _)| py[..at].rsplit_once(' ').unwrap().1.to_string())
 		.collect::<Vec<_>>();
 	assert_eq!(
 		hinted,
 		vec!["bound_plain", "bound_decorated", "bound_nested", "bound_renamed"]
+	);
+}
+
+#[test]
+fn argument_hints_name_the_positionals_a_model_method_declares() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+	use tower_lsp_server::ls_types::InlayHintKind;
+
+	let py: &'static str = r#"
+class Order(models.Model):
+    _name = 'sale.order'
+
+    def plain(self, alpha, beta):
+        pass
+
+    def defaulted(self, alpha, beta=3):
+        pass
+
+    def variadic(self, alpha, *rest):
+        pass
+
+    def nothing(self):
+        pass
+
+    def caller(self):
+        self.plain(1, 2)
+        self.plain(alpha, 2)
+        self.plain(1, beta=2)
+        self.defaulted(1, 2)
+        self.variadic(1, 2, 3)
+        self.nothing()
+        self.plain(*args)
+        len('abc')
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let named = hints
+		.into_iter()
+		.map(|(ByteOffset(at), kind, label)| {
+			assert_eq!(kind, InlayHintKind::PARAMETER);
+			let call = py[..at].rsplit_once('\n').unwrap().1.trim().to_string();
+			(call, label)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(
+		named,
+		vec![
+			("self.plain(".to_string(), "alpha:".to_string()),
+			("self.plain(1,".to_string(), "beta:".to_string()),
+			("self.plain(alpha,".to_string(), "beta:".to_string()),
+			("self.plain(".to_string(), "alpha:".to_string()),
+			("self.defaulted(".to_string(), "alpha:".to_string()),
+			("self.defaulted(1,".to_string(), "beta:".to_string()),
+			("self.variadic(".to_string(), "alpha:".to_string()),
+		]
 	);
 }

@@ -635,3 +635,36 @@ fn test_scope_prep() {
 		],
 	)
 }
+
+#[test]
+fn a_guarded_recursion_does_not_poison_the_cache() {
+	let py: &'static str = r#"
+class Order(models.Model):
+    _name = 'sale.order'
+
+    def leader(self):
+        if self.name:
+            return self.follower()
+        return self.env['sale.order.line']
+
+    def follower(self):
+        return self.leader()
+"#;
+	let mut index = Index::default();
+	crate::test_utils::index::index_models_with_properties(&mut index, Some(py), None, None);
+
+	let model = _I("sale.order");
+	let leader = _I("leader").into();
+	let follower = _I("follower").into();
+
+	assert_eq!(
+		index.eval_method_rtype(leader, model, None),
+		Some(_T!(Type::Model("sale.order.line".into()))),
+		"leader returns a recordset"
+	);
+	assert_eq!(
+		index.eval_method_rtype(follower, model, None),
+		Some(_T!(Type::Model("sale.order.line".into()))),
+		"follower is evaluated on its own stack, not the one leader guarded"
+	);
+}

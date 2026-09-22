@@ -1266,13 +1266,11 @@ impl Backend {
 			let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
 			return Ok(Some(help_of(overloads, arity, active_parameter)));
 		};
-		let Some((model_key, method)) = type_cache().resolve(tid).model_method() else {
+		let Some((model_key, method, method_obj)) = self.index.called_method(tid) else {
 			return Ok(self.stub_signature_help(tid, arity, active_parameter));
 		};
-		let method_key = some!(_G(method));
+		let method_key = some!(_G(&method));
 		let rtype = (self.index).eval_method_rtype(method_key.into(), model_key.into(), None);
-		let model = some!((self.index).models.get(&model_key));
-		let method_obj = some!(some!(model.methods.as_ref()).get(&method_key));
 
 		let mut label = format!("{method}(");
 		let mut parameters = vec![];

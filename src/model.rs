@@ -116,16 +116,24 @@ pub struct Method {
 const EVALUATIONS_KEPT: usize = 8;
 
 #[derive(Debug, Default)]
-pub struct EvalCache(RwLock<Vec<(Box<[TypeId]>, TypeId)>>);
+pub struct EvalCache(RwLock<Vec<(Box<[TypeId]>, Evaluated)>>);
+
+/// What a past evaluation of a method concluded for one set of argument types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evaluated {
+	Returns(TypeId),
+	/// The method declares and infers no return type.
+	Nothing,
+}
 
 impl EvalCache {
-	pub fn get(&self, arguments: &[TypeId]) -> Option<TypeId> {
+	pub fn get(&self, arguments: &[TypeId]) -> Option<Evaluated> {
 		let evaluated = self.0.read().unwrap();
 		(evaluated.iter())
 			.find(|(key, _)| &**key == arguments)
 			.map(|(_, returns)| *returns)
 	}
-	pub fn insert(&self, arguments: Box<[TypeId]>, returns: TypeId) {
+	pub fn insert(&self, arguments: Box<[TypeId]>, returns: Evaluated) {
 		let mut evaluated = self.0.write().unwrap();
 		if evaluated.len() >= EVALUATIONS_KEPT {
 			evaluated.remove(0);
