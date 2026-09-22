@@ -9,6 +9,8 @@ use crate::stub::{Import, Symbol};
 use crate::stubs::package_of;
 use crate::{Guards, ModuleMounts, StubModule, Version, typeshed};
 
+pub mod precomputed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
 	Class,
@@ -128,6 +130,7 @@ pub enum Provenance {
 	SiteRuntime,
 }
 
+#[derive(Clone)]
 pub struct Declaration {
 	names: HashMap<Arc<str>, ExportKind>,
 	reexports: Vec<(Arc<str>, Arc<str>)>,
@@ -260,17 +263,26 @@ pub fn exposed_names(module: &str, read: &ReadModule) -> Vec<ExportedName> {
 }
 
 fn read_typeshed(version: Version, platform: &str) -> Vec<(Arc<str>, Declaration)> {
+	match precomputed::declarations(version, platform) {
+		Some(tabulated) => tabulated,
+		None => parse_typeshed(version, platform),
+	}
+}
+
+fn parse_typeshed(version: Version, platform: &str) -> Vec<(Arc<str>, Declaration)> {
 	let available = (typeshed().modules())
 		.filter(|module| typeshed().available(module, version))
 		.collect::<Vec<_>>();
-	(available.into_par_iter())
+	let mut parsed: Vec<(Arc<str>, Declaration)> = (available.into_par_iter())
 		.filter_map(|module| {
 			let source = typeshed().source(module)?;
 			let package = package_of(module, typeshed().is_package(module));
 			let parsed = parse(source, package, version, platform)?;
 			Some((module.into(), declaration_of(&parsed, package, Provenance::Typeshed)))
 		})
-		.collect()
+		.collect();
+	parsed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+	parsed
 }
 
 fn read_site(version: Version, platform: &str, installed: &[SiteModule]) -> Vec<(Arc<str>, Declaration)> {

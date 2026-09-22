@@ -164,6 +164,13 @@ impl Index {
 		else {
 			return;
 		};
+		let interpreter = stubs.interpreter();
+		if !python_stubs::exports::precomputed::tabulates(interpreter.version, &interpreter.platform) {
+			info!(
+				"No precomputed export table for Python {}.{} on {}; parsing typeshed instead",
+				interpreter.version.0, interpreter.version.1, interpreter.platform
+			);
+		}
 		stubs.index_stdlib_names();
 		std::thread::spawn(move || {
 			let started = std::time::Instant::now();

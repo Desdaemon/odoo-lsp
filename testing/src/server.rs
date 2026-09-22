@@ -51,10 +51,15 @@ pub fn initialize_params(root: &Path) -> InitializeParams {
 				.map(|name| name.to_string_lossy().into_owned())
 				.unwrap_or("odoo-lsp".to_string()),
 		}]),
-		initialization_options: runnable_python()
-			.map(|python| serde_json::json!({ "python": { "interpreter": python } })),
+		initialization_options: test_venv()
+			.map(|venv| serde_json::json!({ "python": { "venv": venv } }))
+			.or_else(|| runnable_python().map(|python| serde_json::json!({ "python": { "interpreter": python } }))),
 		..Default::default()
 	}
+}
+
+fn test_venv() -> Option<&'static str> {
+	option_env!("TEST_VENV")
 }
 
 fn runnable_python() -> Option<&'static str> {

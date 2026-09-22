@@ -28,6 +28,9 @@ members = [
 [profile.dev.package."*"]
 opt-level = 1
 
+[profile.dev.package.python-stubs]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 debug = "full"
