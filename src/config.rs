@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::lint::Ruleset;
+
 /// Configuration is changed via [`on_change_config`][crate::backend::BackendInner::on_change_config].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
@@ -13,6 +15,8 @@ pub struct Config {
 	pub xml: Option<XmlConfig>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub python: Option<PythonConfig>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lint: Option<Ruleset>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

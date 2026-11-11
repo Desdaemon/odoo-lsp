@@ -30,6 +30,7 @@ use crate::prelude::*;
 use crate::component::{Prop, PropDescriptor};
 use crate::config::{CompletionsConfig, Config, ModuleConfig, PythonConfig, ReferencesConfig, XmlConfig};
 use crate::index::{Component, Index, ModuleName, RecordId, Symbol, SymbolSet};
+use crate::lint::{Deny, Ruleset, Strictness};
 use crate::model::{Field, FieldKind, Method, MethodKind, ModelEntry, ModelLocation, ModelName, PropertyKind};
 use crate::python::top_level_stmt;
 use crate::record::Record;
@@ -65,6 +66,7 @@ pub struct Workspace {
 	pub completions: CompletionsConfig,
 	pub references: ReferencesConfig,
 	pub xml: XmlConfig,
+	pub lint: Ruleset,
 }
 
 #[derive(SmartDefault)]
@@ -261,6 +263,7 @@ impl Backend {
 						slice,
 						params.text.damage_zone(old_rope.as_ref(), None),
 						&mut diagnostics,
+						self.editor_strictness(&file_path),
 					);
 					update_entry(&self.documents, document_path, |document| {
 						document.diagnostics_cache = diagnostics
@@ -398,21 +401,10 @@ impl BackendInner {
 			warn!("No workspace folders were detected");
 		}
 
-		'outer: for dir in workspaces {
-			for choice in [".odoo_lsp", ".odoo_lsp.json"] {
-				let workspace = Path::new(&dir);
-				let path = workspace.join(choice);
-				let Ok(file) = std::fs::File::open(&path) else { continue };
-				match serde_json::from_reader(file) {
-					Ok(config) => {
-						self.on_change_config(config, Some(workspace));
-						continue 'outer;
-					}
-					Err(err) => error!("could not parse config at {}:\n{err}", path.display()),
-				}
-				break;
+		for dir in workspaces {
+			if !self.load_config_file(&dir) {
+				self.workspaces.insert(dir, Workspace::default());
 			}
-			self.workspaces.insert(dir, Workspace::default());
 		}
 
 		if let Some(ref config) = params.initialization_options
@@ -422,6 +414,31 @@ impl BackendInner {
 		}
 	}
 
+	pub fn load_config_file(&self, workspace: &Path) -> bool {
+		for choice in [".odoo_lsp", ".odoo_lsp.json"] {
+			let path = workspace.join(choice);
+			let Ok(file) = std::fs::File::open(&path) else { continue };
+			match serde_json::from_reader(file) {
+				Ok(config) => {
+					self.on_change_config(config, Some(workspace));
+					return true;
+				}
+				Err(err) => error!("could not parse config at {}:\n{err}", path.display()),
+			}
+			return false;
+		}
+		false
+	}
+
+	pub fn editor_strictness(&self, path: &Path) -> Strictness {
+		let ruleset = (self.workspaces)
+			.find_workspace_of(path, |_, workspace| Some(workspace.lint))
+			.unwrap_or_default();
+		Strictness {
+			ruleset,
+			deny: Deny::Errors,
+		}
+	}
 	/// Whether diagnostics should be processed/pushed with each `on_change`.
 	pub fn eager_diagnostics(&self, open: bool, rope: &Rope) -> bool {
 		!self.capabilities.pull_diagnostics.load(Relaxed)
@@ -511,6 +528,7 @@ impl BackendInner {
 			completions,
 			xml,
 			python,
+			lint,
 		} = config;
 		self.resolve_interpreter(python.unwrap_or_default(), root);
 
@@ -543,6 +561,7 @@ impl BackendInner {
 			references: references.unwrap_or_default(),
 			completions: completions.unwrap_or_default(),
 			xml: xml.unwrap_or_default(),
+			lint: lint.unwrap_or_default(),
 		};
 
 		let Some(ModuleConfig { roots: Some(subroots) }) = module else {

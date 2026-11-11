@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::{borrow::Cow, cmp::Ordering, ops::ControlFlow, path::Path};
 
-use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location};
 use tracing::{debug, warn};
 use tree_sitter::{Node, QueryCursor};
 
@@ -12,6 +12,7 @@ use crate::prelude::*;
 use crate::{
 	analyze::{FORM_METHODS, Scope, ScopeAnchor, Type, determine_scope},
 	backend::BackendInner,
+	lint::{Rule, Strictness},
 	model::{ModelName, ResolveMappedError},
 };
 
@@ -25,6 +26,7 @@ impl BackendInner {
 		rope: RopeSlice<'_>,
 		damage_zone: Option<ByteRange>,
 		diagnostics: &mut Vec<Diagnostic>,
+		strictness: Strictness,
 	) {
 		let Some(ast) = self.ast_map.get(path) else {
 			warn!("Did not build AST for {path}");
@@ -101,22 +103,20 @@ impl BackendInner {
 								id_found = self.index.records.contains_key(&id);
 							}
 
-							let message = if !id_found {
-								format!("No XML record with ID `{xmlid}` found")
+							let rule = if !id_found {
+								Rule::MissingXmlId(xmlid)
 							} else if let Some(owner) = self.index.module_of_record(xmlid)
 								&& let Some(module) = module
 								&& self.index.lacks_dependency(module, owner)
 							{
-								format!("`{}` is not a dependency of `{}`", _R(owner), _R(module))
+								Rule::MissingDependency {
+									owner: _R(owner),
+									module: _R(module),
+								}
 							} else {
 								continue;
 							};
-							diagnostics.push(Diagnostic {
-								range: rope_conv(range.map_unit(ByteOffset), rope),
-								message,
-								severity: Some(DiagnosticSeverity::WARNING),
-								..Default::default()
-							})
+							diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)))
 						}
 					}
 					Some(PyCompletions::Model) => {
@@ -128,12 +128,8 @@ impl BackendInner {
 								let model_key = _G(model);
 								let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 								if !has_model.unwrap_or(false) {
-									diagnostics.push(Diagnostic {
-										range: rope_conv(range.map_unit(ByteOffset), rope),
-										message: format!("`{model}` is not a valid model name"),
-										severity: Some(DiagnosticSeverity::ERROR),
-										..Default::default()
-									})
+									let rule = Rule::UnknownModel(model);
+									diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
 								}
 								continue;
 							}
@@ -151,12 +147,8 @@ impl BackendInner {
 							let model_key = _G(model);
 							let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 							if !has_model.unwrap_or(false) {
-								diagnostics.push(Diagnostic {
-									range: rope_conv(range.map_unit(ByteOffset), rope),
-									message: format!("`{model}` is not a valid model name"),
-									severity: Some(DiagnosticSeverity::ERROR),
-									..Default::default()
-								})
+								let rule = Rule::UnknownModel(model);
+								diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
 							} else if field_model.is_none() {
 								field_model = Some(&contents[range]);
 							}
@@ -191,15 +183,20 @@ impl BackendInner {
 							field_descriptors.push((descriptor, desc_value));
 						}
 					}
-					Some(PyCompletions::Mapped) => self.diagnose_mapped(
-						rope,
-						diagnostics,
-						&contents,
-						root,
-						this_model.inner,
-						capture.node.byte_range(),
-						MappedSite::Argument,
-					),
+					Some(PyCompletions::Mapped) => {
+						if let Some(span) = mapped_ids_span(capture.node, &contents) {
+							diagnostics.push(Rule::MappedIds.diagnostic(span_conv(span)));
+						}
+						self.diagnose_mapped(
+							rope,
+							diagnostics,
+							&contents,
+							root,
+							this_model.inner,
+							capture.node.byte_range(),
+							MappedSite::Argument,
+						)
+					}
 					Some(PyCompletions::Scope) => {
 						self.diagnose_python_scope(root, capture.node, &contents, diagnostics, path);
 					}
@@ -238,12 +235,8 @@ impl BackendInner {
 						let model_key = _G(model);
 						let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 						if !has_model.unwrap_or(false) {
-							diagnostics.push(Diagnostic {
-								range: rope_conv(range.map_unit(ByteOffset), rope),
-								message: format!("`{model}` is not a valid model name"),
-								severity: Some(DiagnosticSeverity::ERROR),
-								..Default::default()
-							})
+							let rule = Rule::UnknownModel(model);
+							diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
 						}
 					}
 					"domain" => {
@@ -294,6 +287,7 @@ impl BackendInner {
 				}
 			}
 		}
+		strictness.retain_reported(diagnostics, rope);
 	}
 	fn diagnose_python_scope(
 		&self,
@@ -347,36 +341,18 @@ impl BackendInner {
 				return ControlFlow::Continue(entered);
 			}
 
-			// Check if the attribute might belong to an unloaded auto_install module
 			let attr_name = &contents[attribute.byte_range()];
-			debug!(
-				"Checking unloaded auto_install for model: {} attribute: {}",
-				_R(model_name),
-				attr_name
-			);
-			let diagnostic_message = format!("Model `{}` has no property `{}`", _R(model_name), attr_name);
+			let related_information = (self.index.stranded_bridge_extending(_R(model_name)))
+				.and_then(|bridge| self.stranded_bridge_hints(bridge, model_name, attr_name, path));
 
-			// Build related information if this is an auto_install issue
-			let related_information = if let Some((module_name, missing_deps_with_chains)) =
-				self.index.get_unloaded_auto_install_for_model(_R(model_name))
-			{
-				self.build_auto_install_related_info(
-					module_name,
-					&missing_deps_with_chains,
-					model_name,
-					attr_name,
-					path,
-				)
-			} else {
-				None
+			let rule = Rule::UnknownMember {
+				model: _R(model_name),
+				kind: PropertyKind::Property,
+				member: attr_name,
 			};
-
 			diagnostics.push(Diagnostic {
-				range: span_conv(attribute.range()),
-				severity: Some(DiagnosticSeverity::ERROR),
-				message: diagnostic_message,
 				related_information,
-				..Default::default()
+				..rule.diagnostic(span_conv(attribute.range()))
 			});
 
 			ControlFlow::Continue(entered)
@@ -425,12 +401,7 @@ impl BackendInner {
 
 				// Try to resolve the module path
 				if self.index.resolve_py_module(&full_module_path).is_none() {
-					diagnostics.push(Diagnostic {
-						range: span_conv(node.range()),
-						message: format!("Cannot resolve import '{name}'"),
-						severity: Some(DiagnosticSeverity::ERROR),
-						..Default::default()
-					});
+					diagnostics.push(Rule::UnresolvedImport(&name).diagnostic(span_conv(node.range())));
 				}
 			}
 		}
@@ -458,12 +429,7 @@ impl BackendInner {
 		if single_field {
 			if let Some(dot) = needle.find('.') {
 				let message_range = range.start.0 + dot..range.end.0;
-				diagnostics.push(Diagnostic {
-					range: rope_conv(message_range.map_unit(ByteOffset), rope),
-					severity: Some(DiagnosticSeverity::ERROR),
-					message: "Dotted access is not supported in this context".to_string(),
-					..Default::default()
-				});
+				diagnostics.push(Rule::DottedAccess.diagnostic(rope_conv(message_range.map_unit(ByteOffset), rope)));
 				needle = &needle[..dot];
 				range = (range.start.0..range.start.0 + dot).map_unit(ByteOffset);
 			}
@@ -471,12 +437,7 @@ impl BackendInner {
 			match (self.index.models).resolve_mapped(&mut model, &mut needle, Some(&mut range)) {
 				Ok(()) => {}
 				Err(ResolveMappedError::NonRelational) => {
-					diagnostics.push(Diagnostic {
-						range: rope_conv(range, rope),
-						severity: Some(DiagnosticSeverity::ERROR),
-						message: format!("`{needle}` is not a relational field"),
-						..Default::default()
-					});
+					diagnostics.push(Rule::NonRelational(needle).diagnostic(rope_conv(range, rope)));
 					return;
 				}
 			}
@@ -515,20 +476,12 @@ impl BackendInner {
 			}
 		}
 		if !has_property {
-			diagnostics.push(Diagnostic {
-				range: rope_conv(range, rope),
-				severity: Some(DiagnosticSeverity::ERROR),
-				message: format!(
-					"Model `{}` has no {} `{needle}`",
-					_R(model),
-					match site.expects() {
-						PropertyKind::Field => "field",
-						PropertyKind::Method => "method",
-						PropertyKind::Property => "property",
-					}
-				),
-				..Default::default()
-			});
+			let rule = Rule::UnknownMember {
+				model: _R(model),
+				kind: site.expects(),
+				member: needle,
+			};
+			diagnostics.push(rule.diagnostic(rope_conv(range, rope)));
 		}
 	}
 
@@ -579,12 +532,7 @@ impl BackendInner {
 						range.start_point.column += 2; // Skip quote and following space
 						range.end_point.column -= 1;
 
-						diagnostics.push(Diagnostic {
-							range: span_conv(range),
-							severity: Some(DiagnosticSeverity::ERROR),
-							message: format!("Module '{dep_name}' is not available in your path"),
-							..Default::default()
-						});
+						diagnostics.push(Rule::UnavailableModule(dep_name).diagnostic(span_conv(range)));
 					}
 				}
 				None => {}
@@ -592,11 +540,9 @@ impl BackendInner {
 		}
 	}
 
-	/// Build related information for auto_install module diagnostics
-	fn build_auto_install_related_info(
+	fn stranded_bridge_hints(
 		&self,
 		module_name: crate::index::ModuleName,
-		_missing_deps_with_chains: &[(crate::index::ModuleName, Vec<crate::index::ModuleName>)],
 		model_name: ModelName,
 		attr_name: &str,
 		current_path: &str,
@@ -671,11 +617,6 @@ impl BackendInner {
 			});
 		}
 
-		debug!("Total related information entries: {}", related_info.len());
-		for (i, info) in related_info.iter().enumerate() {
-			debug!("  {}. {}", i + 1, info.message);
-		}
-
 		(!related_info.is_empty()).then_some(related_info)
 	}
 
@@ -714,7 +655,6 @@ impl BackendInner {
 	fn find_manifest_depends_location(&self, current_path: &str) -> Option<Location> {
 		use tree_sitter::Parser;
 		use ts_macros::query;
-		tracing::warn!("find_manifest_depends_location called with path: {}", current_path);
 
 		// Define a simple query for finding the depends list
 		query! {
@@ -730,7 +670,6 @@ impl BackendInner {
 
 		let path_buf = std::path::PathBuf::from(current_path);
 		if let Some(current_module) = self.index.find_module_of(&path_buf) {
-			tracing::warn!("Found module: {:?}", current_module);
 			// Find the module's manifest
 			for root_entry in self.index.roots.iter() {
 				let (root_path, modules) = root_entry.pair();
@@ -738,7 +677,6 @@ impl BackendInner {
 					let mut manifest_path = root_path.clone();
 					manifest_path.push(module_entry.path.as_str());
 					manifest_path.push("__manifest__.py");
-					tracing::warn!("Manifest path: {:?}, exists: {}", manifest_path, manifest_path.exists());
 
 					if let Ok(contents) = crate::test_utils::fs::read_to_string(&manifest_path) {
 						let uri = Uri::from_file_path(&manifest_path).unwrap();
@@ -830,4 +768,18 @@ impl BackendInner {
 		}
 		None
 	}
+}
+
+fn mapped_ids_span(argument: Node, contents: &str) -> Option<tree_sitter::Range> {
+	let arguments = argument.parent().filter(|arguments| arguments.named_child_count() == 1)?;
+	let method = (arguments.parent()?.child_by_field_name("function")?).child_by_field_name("attribute")?;
+	if &contents[method.byte_range()] != "mapped" || &contents[argument.byte_range().shrink(1)] != "id" {
+		return None;
+	}
+	Some(tree_sitter::Range {
+		start_byte: method.start_byte(),
+		end_byte: arguments.end_byte(),
+		start_point: method.start_position(),
+		end_point: arguments.end_position(),
+	})
 }

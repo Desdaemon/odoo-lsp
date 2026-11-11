@@ -723,7 +723,8 @@ impl LanguageServer for Backend {
 				)
 			}) {
 			let file_path = params.text_document.uri.to_file_path().unwrap();
-			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), damage_zone, &mut cache);
+			let strictness = self.editor_strictness(&file_path);
+			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), damage_zone, &mut cache, strictness);
 			diagnostics.clone_from(&cache);
 			update_entry(&self.documents, path, |document| document.diagnostics_cache = cache);
 		} else if let Some((_, "xml")) = path.rsplit_once('.')

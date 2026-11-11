@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod index;
+pub mod lint;
 pub mod str;
 pub mod utils;
 pub use str::ImStr;

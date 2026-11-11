@@ -10,6 +10,10 @@ USAGE:
 		Generate a tsconfig.json file for TypeScript support
 	odoo-lsp self-update [--nightly]
 		Update to the latest version available
+	odoo-lsp check [--addons-path ..] [PATHS..]
+		Report mistakes in the Python files under PATHS, or under the current directory
+		Reads `.odoo_lsp` in the current directory; --addons-path adds roots to it
+		Exit with 1 on any error, or on any warning --deny covers
 
 OPTIONS:
 	-h, --help
@@ -25,6 +29,15 @@ OPTIONS:
 		Prints the current version and exit.
 	--nightly
 		[self-update] Selects the latest nightly available.
+	--pedantic
+		[check] Also reports pedantic rules: patterns that may be intentional.
+	--tui
+		[check] Browses the findings in a terminal UI, grouped by module or by rule,
+		with a key to rescan. Enter opens a finding in $VISUAL or $EDITOR at its line.
+		Needs a build with the `tui` feature.
+	--deny warnings|pedantic
+		[check] Also fails on warnings, or on warnings and pedantic rules.
+		`# noqa: CODE` does not silence a rule that --deny covers.
 	-j, --threads NUMBER
 		Specifies the number of threads to use. Defaults to four threads, or half
 		of the core count if it is less than four, minimum of one.

@@ -76,7 +76,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use tower_lsp_server::{LspService, Server};
-use tracing_subscriber::fmt::writer::MakeWriterExt;
+use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
@@ -160,7 +160,11 @@ fn parse_args_and_init_logger(args: &[String]) -> cli::Args<'_> {
 	let registry = tracing_subscriber::registry().with(EnvFilter::from_default_env());
 	let layer = tracing_fmt::layer()
 		.without_time()
-		.with_writer(std::io::stderr)
+		.with_writer(if args.logs_to_stderr() {
+			BoxMakeWriter::new(std::io::stderr)
+		} else {
+			BoxMakeWriter::new(std::io::sink)
+		})
 		.with_file(true)
 		.with_line_number(true)
 		.with_ansi(false)

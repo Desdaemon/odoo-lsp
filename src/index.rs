@@ -79,13 +79,12 @@ pub struct Index {
 	/// ir.config_parameter key -> definition sites (XML records, config_parameter= kwargs, set_param() calls)
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub config_parameters: DashMap<ImStr, Vec<MinLoc>>,
-	/// Tracks auto_install modules that couldn't be loaded due to missing dependencies
-	/// Maps module_name -> list of missing dependencies with their dependency chains
-	#[default(_code = "DashMap::with_shard_amount(4)")]
-	pub unloaded_auto_install: DashMap<ModuleName, Vec<(ModuleName, Vec<ModuleName>)>>,
 	/// Cache for transitive dependencies to avoid recalculation
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) extended_models_cache: DashMap<ModuleName, Arc<HashSet<ImStr>>>,
+	pub(crate) stranded_bridges_cache: std::sync::RwLock<Option<Arc<[ModuleName]>>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
 	#[default(_code = "DashMap::with_shard_amount(4)")]
@@ -298,15 +297,8 @@ impl Index {
 		// Add implicit base dependencies to all modules
 		self.add_implicit_base_dependencies();
 
-		// Clear transitive dependencies cache since modules have been added/modified
 		self.transitive_deps_cache.clear();
-
-		// After adding all modules in the root, check for auto_install modules with unsatisfied dependencies
-		// We pass an empty set because no modules are loaded yet, this will identify all auto_install
-		// modules and track those with missing dependencies
-		debug!("Checking for auto_install modules after adding root");
-		let auto_install_check = self.find_auto_install_modules(&HashSet::new());
-		debug!("Found {} auto_install modules to check", auto_install_check.len());
+		*self.stranded_bridges_cache.write().expect(format_loc!("stranded bridges lock poisoned")) = None;
 
 		Ok(())
 	}
@@ -334,7 +326,7 @@ impl Index {
 		}
 	}
 	#[instrument(skip_all, ret, fields(path = path.display().to_string()))]
-	pub(crate) async fn load_modules_for_document(&self, path: &Path) -> Option<()> {
+	pub async fn load_modules_for_document(&self, path: &Path) -> Option<()> {
 		let module_name = self.find_module_of(path)?;
 
 		self.load_module(module_name).await
@@ -396,38 +388,6 @@ impl Index {
 		self.find_module_of(&location)
 	}
 
-	/// Find the dependency chain from source module to target module
-	/// Returns None if no path exists, or Some(path) where path includes both source and target
-	fn find_dependency_chain(&self, source: ModuleName, target: ModuleName) -> Option<Vec<ModuleName>> {
-		let mut visited = HashSet::new();
-		let mut stack = vec![(source, vec![source])];
-
-		while let Some((current, path)) = stack.pop() {
-			if current == target {
-				return Some(path);
-			}
-
-			if !visited.insert(current) {
-				continue;
-			}
-
-			// Find the module in any root
-			for root in self.roots.iter() {
-				if let Some(module_entry) = root.get(&current) {
-					for &dep in module_entry.dependencies.iter() {
-						if !visited.contains(&dep) {
-							let mut new_path = path.clone();
-							new_path.push(dep);
-							stack.push((dep, new_path));
-						}
-					}
-					break;
-				}
-			}
-		}
-
-		None
-	}
 	/// Get all modules that are physically present in the filesystem
 	pub fn get_all_available_modules(&self) -> HashSet<ModuleName> {
 		let mut modules = HashSet::new();
@@ -472,160 +432,64 @@ impl Index {
 		}
 	}
 
-	/// Find all auto_install modules whose dependencies are satisfied by the given set of modules
-	fn find_auto_install_modules(&self, loaded_modules: &HashSet<ModuleName>) -> Vec<ModuleName> {
-		let mut auto_install_modules = Vec::new();
-
-		// Get all available modules (not just loaded ones)
-		let all_available_modules = self.get_all_available_modules();
-
+	fn installable_bridges(&self) -> Vec<ModuleName> {
+		let is_loaded = |module: &ModuleName| {
+			(self.roots.iter()).any(|root| root.get(module).is_some_and(|entry| entry.loaded.load(Relaxed)))
+		};
+		let mut bridges = vec![];
 		for root in self.roots.iter() {
-			debug!("Checking root: {:?}", root.key());
-			for (&module_key, module_entry) in root.iter() {
-				debug!(
-					"Checking module: {} auto_install={}",
-					_R(module_key),
-					module_entry.auto_install
-				);
-				if module_entry.auto_install && !loaded_modules.contains(&module_key) {
-					// Get all transitive dependencies for this module
-					let transitive_deps = self.resolve_transitive_dependencies(module_key);
-
-					// Check if all transitive dependencies are available (not necessarily loaded)
-					let missing_deps: Vec<ModuleName> = transitive_deps
-						.iter()
-						.filter(|&dep| *dep != module_key && !all_available_modules.contains(dep))
-						.cloned()
-						.collect();
-
-					if missing_deps.is_empty() {
-						// Now check if all transitive dependencies are loaded
-						let unloaded_deps: Vec<ModuleName> = transitive_deps
-							.iter()
-							.filter(|&dep| *dep != module_key && !loaded_modules.contains(dep))
-							.cloned()
-							.collect();
-
-						if unloaded_deps.is_empty() {
-							debug!(
-								"Module {} is auto_install and all transitive dependencies are loaded",
-								_R(module_key)
-							);
-							auto_install_modules.push(module_key);
-						} else {
-							debug!(
-								"Module {} is auto_install but not all transitive dependencies are loaded. Unloaded: {:?}",
-								_R(module_key),
-								unloaded_deps
-							);
-						}
-					} else {
-						debug!(
-							"Module {} is auto_install but some transitive dependencies are not available. Missing: {:?}",
-							_R(module_key),
-							missing_deps
-						);
-						// Track this module as unloaded with its missing dependencies and their chains
-						let missing_with_chains: Vec<(ModuleName, Vec<ModuleName>)> = missing_deps
-							.into_iter()
-							.map(|missing_dep| {
-								let chain = self
-									.find_dependency_chain(module_key, missing_dep)
-									.unwrap_or_else(|| vec![module_key, missing_dep]);
-								(missing_dep, chain)
-							})
-							.collect();
-						self.unloaded_auto_install.insert(module_key, missing_with_chains);
-					}
+			for (&module, entry) in root.iter() {
+				if entry.auto_install && !entry.loaded.load(Relaxed) && entry.dependencies.iter().all(is_loaded) {
+					bridges.push(module);
 				}
 			}
 		}
-
-		auto_install_modules
+		bridges
 	}
 
-	/// Check if there are any unloaded auto_install modules that might extend a model
-	/// Returns the first unloaded auto_install module with its missing dependencies and chains
-	pub fn get_unloaded_auto_install_for_model(
-		&self,
-		model_name: &str,
-	) -> Option<(ModuleName, Vec<(ModuleName, Vec<ModuleName>)>)> {
-		// Check each unloaded auto_install module to see if it extends the given model
-		for entry in self.unloaded_auto_install.iter() {
-			let module_name = *entry.key();
-
-			// Find the module's root and path
-			let Some(root_path) = self.find_root_from_module(module_name) else {
-				continue;
-			};
-
-			let Some(root) = self.roots.get(&root_path) else {
-				continue;
-			};
-
-			let Some(module_entry) = root.get(&module_name) else {
-				continue;
-			};
-
-			// Check if this module extends the given model by scanning its Python files
-			let module_path = root_path.join(module_entry.path.as_str());
-			if self.check_module_extends_model(&module_path, model_name) {
-				return Some((module_name, entry.value().clone()));
-			}
+	fn stranded_bridges(&self) -> Arc<[ModuleName]> {
+		if let Some(bridges) = &*self.stranded_bridges_cache.read().expect(format_loc!("stranded bridges lock poisoned")) {
+			return bridges.clone();
 		}
-		None
-	}
-
-	/// Check if a module extends a specific model by scanning its Python files
-	fn check_module_extends_model(&self, module_path: &Path, target_model: &str) -> bool {
-		// Look for Python files in the module
-		let models_path = module_path.join("models");
-		let py_files = if models_path.exists() {
-			// Check models directory
-			std::fs::read_dir(&models_path).ok()
-		} else {
-			// Check module root
-			std::fs::read_dir(module_path).ok()
-		};
-
-		let Some(entries) = py_files else {
-			return false;
-		};
-
-		for entry in entries.flatten() {
-			let path = entry.path();
-			if path.extension().and_then(|s| s.to_str()) != Some("py") {
-				continue;
-			}
-
-			// Read and parse the Python file
-			let Ok(contents) = test_utils::fs::read_to_string(&path) else {
-				continue;
-			};
-
-			// Parse models from the file
-			let Ok(models) = index_models(&contents) else {
-				continue;
-			};
-
-			// Check if any model inherits from the target model
-			for model in models {
-				match &model.type_ {
-					ModelType::Base { ancestors, .. } => {
-						if ancestors.iter().any(|ancestor| ancestor.as_str() == target_model) {
-							return true;
-						}
-					}
-					ModelType::Inherit(inherits) => {
-						if inherits.iter().any(|inherit| inherit.as_str() == target_model) {
-							return true;
-						}
-					}
+		let mut bridges = vec![];
+		for root in self.roots.iter() {
+			for (&module, entry) in root.iter() {
+				let stranded = entry.auto_install
+					&& (self.resolve_transitive_dependencies(module).into_iter())
+						.any(|dependency| !self.is_module_available(dependency));
+				if stranded {
+					bridges.push(module);
 				}
 			}
 		}
+		let bridges = Arc::<[ModuleName]>::from(bridges);
+		*self.stranded_bridges_cache.write().expect(format_loc!("stranded bridges lock poisoned")) = Some(bridges.clone());
+		bridges
+	}
 
-		false
+	pub fn stranded_bridge_extending(&self, model: &str) -> Option<ModuleName> {
+		let model = ImStr::from(model);
+		(self.stranded_bridges().iter().copied()).find(|&bridge| {
+			let Some(root) = self.find_root_from_module(bridge) else {
+				return false;
+			};
+			let Some(module_path) = self.roots.get(&root).and_then(|modules| {
+				let entry = modules.get(&bridge)?;
+				Some(root.join(entry.path.as_str()))
+			}) else {
+				return false;
+			};
+			self.models_extended_by(bridge, &module_path).contains(&model)
+		})
+	}
+
+	fn models_extended_by(&self, module_name: ModuleName, module_path: &Path) -> Arc<HashSet<ImStr>> {
+		if let Some(extended) = self.extended_models_cache.get(&module_name) {
+			return extended.clone();
+		}
+		let extended = Arc::new(scan_extended_models(module_path));
+		self.extended_models_cache.insert(module_name, extended.clone());
+		extended
 	}
 
 	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
@@ -794,37 +658,8 @@ impl Index {
 		drop(loaded_all);
 		self.loading_modules.retain(|_, load| !load.same_channel(&loading));
 
-		// After loading all requested modules, check for auto_install modules
-		let mut all_loaded_modules = HashSet::new();
-		for root in self.roots.iter() {
-			for (&module_key, module_entry) in root.iter() {
-				if module_entry.loaded.load(Relaxed) {
-					all_loaded_modules.insert(module_key);
-				}
-			}
-		}
-		trace!(
-			"Currently loaded modules: {:?}",
-			all_loaded_modules.iter().map(|m| _R(*m)).collect::<Vec<_>>()
-		);
-
-		// Find and load auto_install modules
-		let auto_install_candidates = self.find_auto_install_modules(&all_loaded_modules);
-		if !auto_install_candidates.is_empty() {
-			debug!(
-				"Found {} auto_install candidates after loading modules",
-				auto_install_candidates.len()
-			);
-			for auto_module in auto_install_candidates {
-				trace!(
-					"Auto-installing module {} because all dependencies are satisfied",
-					_R(auto_module)
-				);
-				// Remove from unloaded_auto_install since it's now being loaded
-				self.unloaded_auto_install.remove(&auto_module);
-				// Recursively load auto_install modules
-				Box::pin(self.load_module(auto_module)).await;
-			}
+		for bridge in self.installable_bridges() {
+			Box::pin(self.load_module(bridge)).await;
 		}
 
 		Some(())
@@ -1203,6 +1038,33 @@ query! {
   (identifier) @_config_parameter
   (string) @KEY)
   (#eq? @_config_parameter "config_parameter"))
+}
+
+fn scan_extended_models(module_path: &Path) -> HashSet<ImStr> {
+	let models_path = module_path.join("models");
+	let source_dir = if models_path.exists() { &models_path } else { module_path };
+	let Ok(entries) = std::fs::read_dir(source_dir) else {
+		return HashSet::new();
+	};
+	let mut extended = HashSet::new();
+	for path in entries.flatten().map(|entry| entry.path()) {
+		if path.extension().and_then(|extension| extension.to_str()) != Some("py") {
+			continue;
+		}
+		let Ok(contents) = test_utils::fs::read_to_string(&path) else {
+			continue;
+		};
+		let Ok(models) = index_models(&contents) else {
+			continue;
+		};
+		for model in models {
+			match model.type_ {
+				ModelType::Base { ancestors, .. } => extended.extend(ancestors),
+				ModelType::Inherit(inherits) => extended.extend(inherits),
+			}
+		}
+	}
+	extended
 }
 
 fn add_root_py(root: Spur, path: PathBuf) -> anyhow::Result<Output> {

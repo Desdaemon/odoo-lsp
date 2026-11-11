@@ -512,7 +512,8 @@ impl Backend {
 				.unwrap()
 				.diagnostics_cache
 				.clone();
-			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), zone, &mut diags);
+			let strictness = self.editor_strictness(&file_path);
+			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), zone, &mut diags, strictness);
 			update_entry(&self.documents, uri.path().as_str(), |document| {
 				document.diagnostics_cache = diags.clone();
 			});
