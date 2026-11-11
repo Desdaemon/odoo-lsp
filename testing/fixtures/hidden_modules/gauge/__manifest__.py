@@ -1,0 +1,1 @@
+{"name": "gauge", "depends": ["ghost"]}

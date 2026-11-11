@@ -213,7 +213,7 @@ impl Index {
 		}
 
 		let manifests = ok!(
-			globwalk::glob_builder(root.join("**/__manifest__.py").to_string_lossy())
+			globwalk::GlobWalkerBuilder::from_patterns(root, &["**/__manifest__.py", "!.*/"])
 				.file_type(FileType::FILE | FileType::SYMLINK)
 				.follow_links(true)
 				.build(),
@@ -1179,7 +1179,7 @@ query! {
     (expression_statement
       (assignment (identifier) @NAME)) )) @MODEL
   (#eq? @_models "models")
-  (#match? @_Model "^(Transient|Abstract)?Model$")
+  (#match? @_Model "^(Transient|Abstract|Cached)?Model$")
   (#match? @NAME "^_(name|inherits?)$"))
 }
 
@@ -2169,6 +2169,9 @@ class Base(models.Model):
 	_description = 'What?'
 	_order = 'foo, bar'
 
+class Company(models.CachedModel):
+	_name = 'res.company'
+
 "#;
 		let ast = parser.parse(&contents[..], None).unwrap();
 		let query = ModelQuery::query();
@@ -2179,6 +2182,7 @@ class Base(models.Model):
 			&["models", "Model", "_name"],
 			&["models", "Model", "_inherit"],
 			&["models", "Model", "_name"],
+			&["models", "CachedModel", "_name"],
 		];
 		let actual = cursor
 			.matches(query, ast.root_node(), &contents[..])
