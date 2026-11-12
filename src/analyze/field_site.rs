@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::{Binding, Index, SourceNames};
+use super::{Availability, Binding, Index, Series, SourceNames};
 use crate::model::ModelName;
 use crate::prelude::*;
 
@@ -8,7 +8,10 @@ pub enum FieldArgument {
 	Path,
 	Name,
 	Aggregate,
+	GroupBy,
 }
+
+pub const DOTTED_GROUPBY: Availability = Availability::Added(Series(19, 0));
 
 pub enum FieldSite {
 	OnModel(ModelName, &'static FieldArgument),
@@ -41,11 +44,11 @@ static FIELD_ARGUMENTS: phf::Map<&str, ArgumentRoles> = phf::phf_map! {
 	"read_group" => &[
 		(0, "domain", FieldArgument::Path),
 		(1, "fields", FieldArgument::Aggregate),
-		(2, "groupby", FieldArgument::Name),
+		(2, "groupby", FieldArgument::GroupBy),
 	],
 	"_read_group" => &[
 		(0, "domain", FieldArgument::Path),
-		(1, "groupby", FieldArgument::Name),
+		(1, "groupby", FieldArgument::GroupBy),
 		(2, "aggregates", FieldArgument::Aggregate),
 	],
 	"write" => &[(0, "vals", FieldArgument::Name)],

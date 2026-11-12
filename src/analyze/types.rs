@@ -250,6 +250,7 @@ pub mod class {
 	pub const REQUEST: &str = "odoo.http.Request";
 	pub const REGISTRY: &str = "odoo.modules.registry.Registry";
 	pub const QUERY: &str = "odoo.osv.query.Query";
+	pub const FIELD: &str = "odoo.fields.Field";
 	pub const NONE: &str = "types.NoneType";
 
 	/// The classes an annotation may name without importing them.

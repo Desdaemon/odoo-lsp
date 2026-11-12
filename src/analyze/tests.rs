@@ -179,6 +179,7 @@ fn test_field_sites() {
 		"\t\tself.mapped('bar')\n",
 		"\t\tself.read(['bar'])\n",
 		"\t\tself.read_group([], ['total:sum(bar)'], ['bar'])\n",
+		"\t\tself._read_group([], groupby=['bar'])\n",
 		"\t\tself.search([('bar', '=', 1)])\n",
 		"\t\tself.search_read([], fields=['bar'])\n",
 		"\t\tself.write({'bar': 1})\n",
@@ -202,6 +203,7 @@ fn test_field_sites() {
 	let path = std::mem::discriminant(&FieldArgument::Path);
 	let name = std::mem::discriminant(&FieldArgument::Name);
 	let aggregate = std::mem::discriminant(&FieldArgument::Aggregate);
+	let groupby = std::mem::discriminant(&FieldArgument::GroupBy);
 
 	assert_eq!(
 		role("mapped('bar'"),
@@ -210,6 +212,8 @@ fn test_field_sites() {
 	);
 	assert_eq!(role("read(['bar'"), Some((foo.clone(), name)), "read names one field");
 	assert_eq!(role("['total:sum(bar)'"), Some((foo.clone(), aggregate)));
+	assert_eq!(role("], ['bar'"), Some((foo.clone(), groupby)), "read_group takes groupby third");
+	assert_eq!(role("groupby=['bar'"), Some((foo.clone(), groupby)));
 	assert_eq!(role("search([('bar'"), Some((foo.clone(), path)), "a domain leaf");
 	assert_eq!(
 		role("fields=['bar'"),

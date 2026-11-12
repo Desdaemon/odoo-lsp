@@ -18,9 +18,9 @@ use ts_macros::query;
 use crate::prelude::*;
 
 use crate::analyze::{
-	Access, Binding, Declaration, FieldArgument, FieldSite, ReifiedClass, SourceNames, StubSignature, Type, TypeId,
-	aggregate_spec, declaration_at, declaration_named, declaration_of, member_declaration, method_signatures,
-	resolved_declaration, type_cache,
+	Access, Binding, DOTTED_GROUPBY, Declaration, FieldArgument, FieldSite, ReifiedClass, SourceNames, StubSignature,
+	Type, TypeId, aggregate_spec, declaration_at, declaration_named, declaration_of, member_declaration,
+	method_signatures, resolved_declaration, type_cache,
 };
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind};
@@ -652,6 +652,14 @@ impl BackendInner {
 		match role {
 			FieldArgument::Path => {}
 			FieldArgument::Name => single_field = true,
+			FieldArgument::GroupBy => {
+				if let Some(granularity) = needle.find(':') {
+					needle = &needle[..granularity];
+					range.end = range.start + granularity;
+				}
+				let spec = root.descendant_for_byte_range(range.start, range.start)?;
+				single_field = !DOTTED_GROUPBY.allows(self.index.series_enclosing(spec, contents));
+			}
 			FieldArgument::Aggregate => {
 				single_field = true;
 				if needle == "__count" {

@@ -106,7 +106,9 @@ class Bread(models.Model):
         foobar = ['what']
         #^type list[str]
         self._fields
-             #^type dict[str, Model("ir.model.fields")]
+             #^type dict[str, Field]
+        self._fields['name'].string
+                             #^type None
 
     def test_builtins(self):
         for aaaa, bbbb in enumerate(self):

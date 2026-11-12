@@ -214,6 +214,7 @@ impl BackendInner {
 			// post-process for field_descriptors
 			for &(descriptor, node) in &field_descriptors {
 				match descriptor {
+					"compute" | "search" | "inverse" | "related" | "comodel_name" if node.kind() != "string" => {}
 					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(
 						rope,
 						diagnostics,

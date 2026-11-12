@@ -9,7 +9,7 @@ pub enum MemberType {
 	Class(&'static str),
 	ListOf(&'static str),
 	Model(&'static str),
-	ModelsByName(&'static str),
+	ClassesByName(&'static str),
 }
 
 impl MemberType {
@@ -19,8 +19,8 @@ impl MemberType {
 			MemberType::Class(qualified_name) => _C!(*qualified_name),
 			MemberType::ListOf(qualified_name) => _C!(class::LIST, _T!(_C!(*qualified_name))),
 			MemberType::Model(model) => Type::Model((*model).into()),
-			MemberType::ModelsByName(model) => {
-				_C!(class::DICT, _T!(_C!(class::STR)), _T!(Type::Model((*model).into())))
+			MemberType::ClassesByName(qualified_name) => {
+				_C!(class::DICT, _T!(_C!(class::STR)), _T!(_C!(*qualified_name)))
 			}
 		}
 	}
@@ -42,7 +42,7 @@ pub enum Availability {
 }
 
 impl Availability {
-	fn allows(&self, series: Option<Series>) -> bool {
+	pub fn allows(&self, series: Option<Series>) -> bool {
 		let Some(series) = series else {
 			return true;
 		};
@@ -106,7 +106,7 @@ pub static RECORDSET_MEMBERS: phf::Map<&str, (Availability, RecordsetMember)> = 
 	"_name" => (Availability::Always, RecordsetMember::Property(MemberType::Class(class::STR))),
 	"_table" => (Availability::Always, RecordsetMember::Property(MemberType::Class(class::STR))),
 	"_description" => (Availability::Always, RecordsetMember::Property(MemberType::Class(class::STR))),
-	"_fields" => (Availability::Always, RecordsetMember::Property(MemberType::ModelsByName("ir.model.fields"))),
+	"_fields" => (Availability::Always, RecordsetMember::Property(MemberType::ClassesByName(class::FIELD))),
 };
 
 pub(super) fn member_at(name: &str, series: Option<Series>) -> Option<&'static RecordsetMember> {

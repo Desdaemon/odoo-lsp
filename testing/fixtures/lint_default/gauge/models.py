@@ -1,6 +1,8 @@
 class Gauge(Model):
     _name = "gauge"
 
+    parent_id = fields.Many2one("gauge", related=None)
+
     def action_read(self):
         self.mapped("id")
         self.env.ref("gauge.nowhere")

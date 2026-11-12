@@ -62,7 +62,7 @@ mod field_site;
 mod recordset;
 mod types;
 pub use calls::{Aggregate, aggregate_spec};
-pub use field_site::{FieldArgument, FieldSite};
+pub use field_site::{DOTTED_GROUPBY, FieldArgument, FieldSite};
 pub use recordset::{Availability, FORM_METHODS, MemberType, RECORDSET_MEMBERS, RecordsetMember, Series};
 use recordset::{member_at, recordset_call, recordset_member};
 pub use types::{
@@ -854,6 +854,15 @@ impl Index {
 	}
 	pub(crate) fn series_at(&self, scope: &Scope) -> Option<Series> {
 		scope.series.or_else(|| self.odoo_series())
+	}
+	pub(crate) fn series_enclosing(&self, node: Node<'_>, contents: &str) -> Option<Series> {
+		let mut ancestors = core::iter::successors(Some(node), |node| node.parent());
+		ancestors
+			.find_map(|ancestor| match ancestor.kind() {
+				"with_statement" => overridden_series(dig!(ancestor, with_clause.with_item.call)?, contents),
+				_ => None,
+			})
+			.or_else(|| self.odoo_series())
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
