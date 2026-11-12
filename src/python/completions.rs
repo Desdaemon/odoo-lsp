@@ -180,8 +180,9 @@ impl BackendInner {
 											if parent.kind() == "dictionary" {
 												// Found the dictionary, now look for the field assignment
 												if let Some(list_parent) = parent.parent()
-													&& list_parent.kind() == "list" && let Some(pair_parent) =
-													list_parent.parent() && pair_parent.kind() == "pair"
+													&& list_parent.kind() == "list"
+													&& let Some(pair_parent) = list_parent.parent()
+													&& pair_parent.kind() == "pair"
 													&& let Some(key) = pair_parent.child_by_field_name("key")
 													&& key.kind() == "string"
 												{
@@ -192,9 +193,9 @@ impl BackendInner {
 
 														if let Some(props) =
 															self.index.models.populate_properties(model_key, &[])
-															&& let Some(fields) = &props.fields && let Some(field_key) =
-															_G(field_name) && let Some(field_info) =
-															fields.get(&field_key)
+															&& let Some(fields) = &props.fields
+															&& let Some(field_key) = _G(field_name)
+															&& let Some(field_info) = fields.get(&field_key)
 														{
 															// Check if this field has a relational type
 															if let FieldKind::Relational(relation) = &field_info.kind {
@@ -478,7 +479,8 @@ impl BackendInner {
 								&& list_parent.kind() == "pair"
 							{
 								if let Some(key) = list_parent.child_by_field_name("key")
-									&& key.kind() == "string" && let Some(model_str) = &this_model.inner
+									&& key.kind() == "string"
+									&& let Some(model_str) = &this_model.inner
 								{
 									let field_name = &contents[key.byte_range().shrink(1)];
 
@@ -580,7 +582,7 @@ impl BackendInner {
 			contents: &contents,
 			rope,
 		};
-		let names = SourceNames::of(&contents);
+		let names = SourceNames::parse(&contents);
 		match some!(self.resolved_site_at(offset, file, root, &contents, &names)) {
 			ResolvedSite::ImportedName { alias: Some(_), .. } => Ok(None),
 			ResolvedSite::ImportedName {
@@ -629,8 +631,8 @@ impl BackendInner {
 				replaced,
 			} => {
 				let mut items = MaxVec::new(completions_limit);
-				self.complete_named_argument(callee, needle, replaced.clone(), root, source, &mut items);
-				self.importable_items(needle, replaced, source, &mut items);
+				self.complete_keyword_argument(callee, needle, replaced.clone(), root, source, &mut items);
+				self.push_importable_completions(needle, replaced, source, &mut items);
 				Ok(Some(completion_list(items)))
 			}
 			ResolvedSite::Identifier { needle, replaced } => {
@@ -638,7 +640,7 @@ impl BackendInner {
 			}
 		}
 	}
-	fn complete_named_argument(
+	fn complete_keyword_argument(
 		&self,
 		callee: Node,
 		needle: &str,
@@ -650,30 +652,30 @@ impl BackendInner {
 		let ParsedSource { contents, rope, .. } = source;
 		let already_named = named_arguments(callee, contents);
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
-		let mut offered = self.nameable_parameters(callee, root, contents);
+		let mut offered = self.keyword_parameter_names(callee, root, contents);
 		offered.sort_unstable();
 		offered.dedup();
 		items.extend(
 			(offered.into_iter())
 				.filter(|name| name.starts_with(needle) && !already_named.contains(&&**name))
-				.map(|name| named_argument_item(&name, range)),
+				.map(|name| keyword_argument_completion(&name, range)),
 		);
 	}
-	fn nameable_parameters(&self, callee: Node, root: Node, contents: &str) -> Vec<Arc<str>> {
+	fn keyword_parameter_names(&self, callee: Node, root: Node, contents: &str) -> Vec<Arc<str>> {
 		let typed = (self.index).type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents);
 		if let Some((callee_type, _)) = typed
 			&& let Some((.., method)) = self.index.called_method(callee_type)
 		{
 			let parameters = method.arguments.as_deref().unwrap_or_default();
-			return (FunctionParam::nameable(parameters).into_iter())
+			return (FunctionParam::keyword_names(parameters).into_iter())
 				.map(|name| Arc::from(&**name))
 				.collect();
 		}
 		let overloads = (typed.and_then(|(callee_type, _)| self.callee_overloads(callee_type)))
-			.or_else(|| self.declared_at(callee, root, contents))
+			.or_else(|| self.declared_signatures_at(callee, root, contents))
 			.unwrap_or_default();
 		(overloads.into_iter())
-			.flat_map(|overload| overload.named_parameters.into_vec())
+			.flat_map(|overload| overload.keyword_parameters.into_vec())
 			.collect()
 	}
 	/// `range` is the entire range of the mapped **string**, quotes included.
@@ -742,7 +744,7 @@ fn named_arguments<'out>(callee: Node, contents: &'out str) -> Vec<&'out str> {
 		.collect()
 }
 
-fn named_argument_item(name: &str, range: Range) -> CompletionItem {
+fn keyword_argument_completion(name: &str, range: Range) -> CompletionItem {
 	CompletionItem {
 		label: format!("{name}="),
 		kind: Some(CompletionItemKind::VARIABLE),

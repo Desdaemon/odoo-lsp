@@ -829,7 +829,7 @@ impl NodeExt for Node<'_> {
 	}
 }
 
-pub fn update_entry<K, Q, V, R>(map: &dashmap::DashMap<K, V>, key: &Q, change: impl FnOnce(&mut V) -> R) -> Option<R>
+pub fn with_entry_mut<K, Q, V, R>(map: &dashmap::DashMap<K, V>, key: &Q, change: impl FnOnce(&mut V) -> R) -> Option<R>
 where
 	K: core::hash::Hash + Eq + Clone + core::borrow::Borrow<Q>,
 	Q: core::hash::Hash + Eq + ?Sized,

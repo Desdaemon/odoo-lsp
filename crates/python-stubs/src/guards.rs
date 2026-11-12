@@ -11,27 +11,27 @@ pub struct Guards<'a> {
 }
 
 impl<'a> Guards<'a> {
-	pub fn evaluate(&self, condition: Node) -> Option<bool> {
+	pub fn evaluate_guard(&self, condition: Node) -> Option<bool> {
 		match condition.kind() {
-			"parenthesized_expression" => self.evaluate(operand(condition, 0)?),
-			"not_operator" => Some(!self.evaluate(condition.child_by_field_name("argument")?)?),
+			"parenthesized_expression" => self.evaluate_guard(python_nth_named_child(condition, 0)?),
+			"not_operator" => Some(!self.evaluate_guard(condition.child_by_field_name("argument")?)?),
 			"boolean_operator" => {
-				let left = self.evaluate(condition.child_by_field_name("left")?)?;
-				let right = self.evaluate(condition.child_by_field_name("right")?)?;
+				let left = self.evaluate_guard(condition.child_by_field_name("left")?)?;
+				let right = self.evaluate_guard(condition.child_by_field_name("right")?)?;
 				match condition.child_by_field_name("operator")?.kind() {
 					"and" => Some(left && right),
 					"or" => Some(left || right),
 					_ => None,
 				}
 			}
-			"comparison_operator" => self.compare(condition),
-			"identifier" => (self.text(condition) == "TYPE_CHECKING").then_some(true),
+			"comparison_operator" => self.evaluate_sys_comparison(condition),
+			"identifier" => (self.node_text(condition) == "TYPE_CHECKING").then_some(true),
 			_ => None,
 		}
 	}
-	fn compare(&self, comparison: Node) -> Option<bool> {
-		let left = operand(comparison, 0)?;
-		let right = operand(comparison, 1)?;
+	fn evaluate_sys_comparison(&self, comparison: Node) -> Option<bool> {
+		let left = python_nth_named_child(comparison, 0)?;
+		let right = python_nth_named_child(comparison, 1)?;
 		let operator = comparison.child(1)?.kind();
 		if self.is_sys_constant(left, "version_info") {
 			return comparison_holds(operator, self.version?.cmp(&version_tuple(right, self.source)?));
@@ -51,12 +51,12 @@ impl<'a> Guards<'a> {
 		node.kind() == "attribute"
 			&& node
 				.child_by_field_name("object")
-				.is_some_and(|object| self.text(object) == "sys")
+				.is_some_and(|object| self.node_text(object) == "sys")
 			&& node
 				.child_by_field_name("attribute")
-				.is_some_and(|attribute| self.text(attribute) == name)
+				.is_some_and(|attribute| self.node_text(attribute) == name)
 	}
-	pub fn text(&self, node: Node) -> &'a str {
+	pub fn node_text(&self, node: Node) -> &'a str {
 		&self.source[node.byte_range()]
 	}
 }
@@ -73,7 +73,7 @@ fn comparison_holds(operator: &str, ordering: Ordering) -> Option<bool> {
 	})
 }
 
-pub(crate) fn operand(node: Node, nth: usize) -> Option<Node> {
+pub(crate) fn python_nth_named_child(node: Node, nth: usize) -> Option<Node> {
 	let mut cursor = node.walk();
 	node.named_children(&mut cursor)
 		.filter(|child| !child.is_extra())
@@ -91,7 +91,7 @@ fn version_tuple(node: Node, source: &str) -> Option<Version> {
 	components.next().is_none().then_some((major, minor))
 }
 
-fn string_literal<'a>(node: Node, source: &'a str) -> Option<&'a str> {
+pub(crate) fn string_literal<'a>(node: Node, source: &'a str) -> Option<&'a str> {
 	if node.kind() != "string" {
 		return None;
 	}
@@ -107,48 +107,72 @@ mod tests {
 	use tree_sitter::Parser;
 
 	use super::*;
-	use crate::typeshed;
+	use crate::embedded_typeshed;
 
-	fn parser() -> Parser {
+	fn python_parser() -> Parser {
 		let mut parser = Parser::new();
 		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 		parser
 	}
 
-	fn evaluate(condition: &str, version: Version, platform: &str) -> Option<bool> {
+	fn evaluate_guard_text(condition: &str, version: Version, platform: &str) -> Option<bool> {
 		let source = format!("if {condition}:\n    pass\n");
-		let mut parser = parser();
+		let mut parser = python_parser();
 		let tree = parser.parse(&source, None).unwrap();
-		let statement = operand(tree.root_node(), 0).unwrap();
+		let statement = python_nth_named_child(tree.root_node(), 0).unwrap();
 		let condition = statement.child_by_field_name("condition").unwrap();
 		Guards {
 			source: &source,
 			version: Some(version),
 			platform: Some(platform),
 		}
-		.evaluate(condition)
+		.evaluate_guard(condition)
 	}
 
 	#[test]
 	fn compares_the_version_as_a_tuple() {
-		assert_eq!(evaluate("sys.version_info >= (3, 11)", (3, 12), "linux"), Some(true));
-		assert_eq!(evaluate("sys.version_info >= (3, 11)", (3, 11), "linux"), Some(true));
-		assert_eq!(evaluate("sys.version_info >= (3, 11)", (3, 9), "linux"), Some(false));
-		assert_eq!(evaluate("sys.version_info < (3, 11)", (3, 9), "linux"), Some(true));
-		assert_eq!(evaluate("sys.version_info < (3, 9)", (3, 10), "linux"), Some(false));
+		assert_eq!(
+			evaluate_guard_text("sys.version_info >= (3, 11)", (3, 12), "linux"),
+			Some(true)
+		);
+		assert_eq!(
+			evaluate_guard_text("sys.version_info >= (3, 11)", (3, 11), "linux"),
+			Some(true)
+		);
+		assert_eq!(
+			evaluate_guard_text("sys.version_info >= (3, 11)", (3, 9), "linux"),
+			Some(false)
+		);
+		assert_eq!(
+			evaluate_guard_text("sys.version_info < (3, 11)", (3, 9), "linux"),
+			Some(true)
+		);
+		assert_eq!(
+			evaluate_guard_text("sys.version_info < (3, 9)", (3, 10), "linux"),
+			Some(false)
+		);
 	}
 
 	#[test]
 	fn compares_the_platform_as_a_string() {
-		assert_eq!(evaluate(r#"sys.platform == "win32""#, (3, 12), "linux"), Some(false));
-		assert_eq!(evaluate(r#"sys.platform != "win32""#, (3, 12), "linux"), Some(true));
-		assert_eq!(evaluate(r#"sys.platform == "linux""#, (3, 12), "linux"), Some(true));
+		assert_eq!(
+			evaluate_guard_text(r#"sys.platform == "win32""#, (3, 12), "linux"),
+			Some(false)
+		);
+		assert_eq!(
+			evaluate_guard_text(r#"sys.platform != "win32""#, (3, 12), "linux"),
+			Some(true)
+		);
+		assert_eq!(
+			evaluate_guard_text(r#"sys.platform == "linux""#, (3, 12), "linux"),
+			Some(true)
+		);
 	}
 
 	#[test]
 	fn combines_and_negates_known_operands() {
 		assert_eq!(
-			evaluate(
+			evaluate_guard_text(
 				r#"sys.platform != "win32" and sys.version_info >= (3, 11)"#,
 				(3, 12),
 				"linux"
@@ -156,34 +180,40 @@ mod tests {
 			Some(true)
 		);
 		assert_eq!(
-			evaluate(
+			evaluate_guard_text(
 				r#"sys.platform == "win32" or sys.version_info < (3, 11)"#,
 				(3, 12),
 				"linux"
 			),
 			Some(false)
 		);
-		assert_eq!(evaluate(r#"not sys.platform == "win32""#, (3, 12), "linux"), Some(true));
-		assert_eq!(evaluate("TYPE_CHECKING", (3, 12), "linux"), Some(true));
+		assert_eq!(
+			evaluate_guard_text(r#"not sys.platform == "win32""#, (3, 12), "linux"),
+			Some(true)
+		);
+		assert_eq!(evaluate_guard_text("TYPE_CHECKING", (3, 12), "linux"), Some(true));
 	}
 
 	#[test]
 	fn keeps_the_branch_it_cannot_decide() {
-		assert_eq!(evaluate("sys.maxsize > 2**32", (3, 12), "linux"), None);
-		assert_eq!(evaluate("sys.version_info[:2] >= (3, 11)", (3, 12), "linux"), None);
-		assert_eq!(evaluate("some_flag", (3, 12), "linux"), None);
+		assert_eq!(evaluate_guard_text("sys.maxsize > 2**32", (3, 12), "linux"), None);
 		assert_eq!(
-			evaluate(r#"sys.platform == "linux" and some_flag"#, (3, 12), "linux"),
+			evaluate_guard_text("sys.version_info[:2] >= (3, 11)", (3, 12), "linux"),
+			None
+		);
+		assert_eq!(evaluate_guard_text("some_flag", (3, 12), "linux"), None);
+		assert_eq!(
+			evaluate_guard_text(r#"sys.platform == "linux" and some_flag"#, (3, 12), "linux"),
 			None
 		);
 	}
 
 	#[test]
 	fn every_stdlib_guard_evaluates() {
-		let mut parser = parser();
+		let mut parser = python_parser();
 		let mut total = 0;
 		let mut unresolved = vec![];
-		for (module, source) in typeshed().all_sources() {
+		for (module, source) in embedded_typeshed().all_stub_texts() {
 			let tree = parser.parse(source, None).unwrap();
 			let guards = Guards {
 				source,
@@ -196,7 +226,7 @@ mod tests {
 					&& let Some(condition) = node.child_by_field_name("condition")
 				{
 					total += 1;
-					if guards.evaluate(condition).is_none() {
+					if guards.evaluate_guard(condition).is_none() {
 						unresolved.push(format!("{module}: {}", &source[condition.byte_range()]));
 					}
 				}

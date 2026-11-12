@@ -23,9 +23,9 @@ use crate::prelude::*;
 
 const ODOO_ADDONS: &str = "odoo.addons";
 
+use crate::analyze::{MixinDefinition, MixinGap, Series, series_of_release};
 pub use crate::component::{Component, ComponentName};
-use crate::analyze::{Series, series_of_release};
-use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelType};
+use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelName, ModelType, Storage};
 use crate::record::{Record, RecordMetadata};
 use crate::template::{NewTemplate, gather_templates};
 pub use crate::template::{Template, TemplateName};
@@ -85,6 +85,10 @@ pub struct Index {
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) extended_models_cache: DashMap<ModuleName, Arc<HashSet<ImStr>>>,
 	pub(crate) stranded_bridges_cache: std::sync::RwLock<Option<Arc<[ModuleName]>>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) mixin_gaps_cache: DashMap<(ModelName, Spur), Arc<[MixinGap]>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) mixin_definitions_cache: DashMap<(PathSymbol, usize), Arc<MixinDefinition>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
 	#[default(_code = "DashMap::with_shard_amount(4)")]
@@ -152,7 +156,7 @@ impl Index {
 	pub fn install_stubs(&self, interpreter: python_stubs::Interpreter) {
 		let stubs = Arc::new(Stubs::new(interpreter, self.addon_packages.clone()));
 		for root in self.roots.iter() {
-			stubs.add_source(root.key());
+			stubs.add_workspace_root(root.key());
 		}
 		_ = self.stubs.set(stubs);
 		self.detect_odoo_series();
@@ -184,7 +188,7 @@ impl Index {
 			return;
 		};
 		let interpreter = stubs.interpreter();
-		if !python_stubs::exports::precomputed::tabulates(interpreter.version, &interpreter.platform) {
+		if !python_stubs::exports::precomputed::has_tabulated_exports(interpreter.version, &interpreter.platform) {
 			info!(
 				"No precomputed export table for Python {}.{} on {}; parsing typeshed instead",
 				interpreter.version.0, interpreter.version.1, interpreter.platform
@@ -207,7 +211,7 @@ impl Index {
 			return Ok(());
 		}
 		if let Some(stubs) = self.stubs.get() {
-			stubs.add_source(root);
+			stubs.add_workspace_root(root);
 			self.detect_odoo_series();
 		}
 
@@ -298,7 +302,10 @@ impl Index {
 		self.add_implicit_base_dependencies();
 
 		self.transitive_deps_cache.clear();
-		*self.stranded_bridges_cache.write().expect(format_loc!("stranded bridges lock poisoned")) = None;
+		*self
+			.stranded_bridges_cache
+			.write()
+			.expect(format_loc!("stranded bridges lock poisoned")) = None;
 
 		Ok(())
 	}
@@ -448,7 +455,11 @@ impl Index {
 	}
 
 	fn stranded_bridges(&self) -> Arc<[ModuleName]> {
-		if let Some(bridges) = &*self.stranded_bridges_cache.read().expect(format_loc!("stranded bridges lock poisoned")) {
+		if let Some(bridges) = &*self
+			.stranded_bridges_cache
+			.read()
+			.expect(format_loc!("stranded bridges lock poisoned"))
+		{
 			return bridges.clone();
 		}
 		let mut bridges = vec![];
@@ -463,7 +474,10 @@ impl Index {
 			}
 		}
 		let bridges = Arc::<[ModuleName]>::from(bridges);
-		*self.stranded_bridges_cache.write().expect(format_loc!("stranded bridges lock poisoned")) = Some(bridges.clone());
+		*self
+			.stranded_bridges_cache
+			.write()
+			.expect(format_loc!("stranded bridges lock poisoned")) = Some(bridges.clone());
 		bridges
 	}
 
@@ -1042,7 +1056,11 @@ query! {
 
 fn scan_extended_models(module_path: &Path) -> HashSet<ImStr> {
 	let models_path = module_path.join("models");
-	let source_dir = if models_path.exists() { &models_path } else { module_path };
+	let source_dir = if models_path.exists() {
+		&models_path
+	} else {
+		module_path
+	};
 	let Ok(entries) = std::fs::read_dir(source_dir) else {
 		return HashSet::new();
 	};
@@ -1130,6 +1148,22 @@ pub fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
 	Ok(models)
 }
 
+fn storage_of_class(class: tree_sitter::Node<'_>, contents: &str) -> Storage {
+	let Some(superclasses) = class.child_by_field_name("superclasses") else {
+		return Storage::Table;
+	};
+	let mut cursor = superclasses.walk();
+	let mut bases = superclasses.named_children(&mut cursor).map(|base| match base.kind() {
+		"attribute" => base.child_by_field_name("attribute").unwrap_or(base),
+		_ => base,
+	});
+	if bases.any(|base| &contents[base.byte_range()] == "AbstractModel") {
+		Storage::Abstract
+	} else {
+		Storage::Table
+	}
+}
+
 pub fn index_models(contents: &str) -> anyhow::Result<Vec<Model>> {
 	Ok(index_models_with_config_parameters(contents)?.0)
 }
@@ -1155,6 +1189,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 		byte_range: ByteRange,
 		name: Option<&'a str>,
 		inherits: Vec<&'a str>,
+		storage: Storage,
 	}
 	let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 	while let Some(match_) = matches.next() {
@@ -1171,6 +1206,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 			range: model_node.range(),
 			byte_range: model_node.byte_range().map_unit(ByteOffset),
 			inherits: vec![],
+			storage: storage_of_class(model_node, contents),
 		});
 		match &contents[capture.byte_range()] {
 			"_name" => {
@@ -1266,6 +1302,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 						type_: ModelType::Base {
 							name: base.into(),
 							ancestors: inherits,
+							storage: model.storage,
 						},
 						range,
 						byte_range,
@@ -1921,6 +1958,7 @@ mod tests {
 			type_: ModelType::Base {
 				name: "test_model".into(),
 				ancestors: vec![],
+				storage: crate::model::Storage::Table,
 			},
 			range: Default::default(),
 			byte_range: Default::default(),

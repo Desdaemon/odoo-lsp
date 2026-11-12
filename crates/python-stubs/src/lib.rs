@@ -18,7 +18,7 @@ pub use mounts::ModuleMounts;
 pub use site::{SiteModule, site_modules};
 pub use stub::{Class, Function, Import, Parameter, ParameterKind, StubModule, Symbol, TypeExpr};
 pub use stubs::{Ancestor, Declared, Stubs};
-pub use typeshed::{Typeshed, Version, typeshed};
+pub use typeshed::{Typeshed, Version, embedded_typeshed};
 
 pub(crate) fn module_file<'a>(mut roots: impl Iterator<Item = &'a PathBuf>, dotted_path: &str) -> Option<PathBuf> {
 	let relative = dotted_path.replace('.', "/");
@@ -74,7 +74,7 @@ struct Probe {
 }
 
 impl Interpreter {
-	pub fn discover(discovery: Discovery) -> Option<PathBuf> {
+	pub fn discover_executable(discovery: Discovery) -> Option<PathBuf> {
 		let Discovery {
 			interpreter,
 			venv,
@@ -93,7 +93,7 @@ impl Interpreter {
 			.chain(root.map(|root| root.join(".venv").join(VENV_PYTHON)))
 			.find(|candidate| candidate.exists())
 	}
-	pub fn probe(executable: &Path) -> io::Result<Self> {
+	pub fn probe_executable(executable: &Path) -> io::Result<Self> {
 		let (stream, mut sink) = io::pipe()?;
 		let child = Command::new(executable)
 			.arg("-")
@@ -133,10 +133,10 @@ mod tests {
 			root: Some(Path::new(".")),
 			..Default::default()
 		};
-		let Some(executable) = Interpreter::discover(discovery).or_else(which_python3) else {
+		let Some(executable) = Interpreter::discover_executable(discovery).or_else(which_python3) else {
 			return;
 		};
-		let interpreter = Interpreter::probe(&executable).unwrap();
+		let interpreter = Interpreter::probe_executable(&executable).unwrap();
 		assert_eq!(interpreter.version.0, 3);
 		assert!(!interpreter.platform.is_empty());
 		assert!(interpreter.stdlib.is_dir(), "{:?}", interpreter.stdlib);
@@ -156,7 +156,7 @@ mod tests {
 			..Default::default()
 		};
 		assert_eq!(
-			Interpreter::discover(venv).unwrap(),
+			Interpreter::discover_executable(venv).unwrap(),
 			Path::new("/workspace/sub/.venv").join(VENV_PYTHON)
 		);
 
@@ -166,7 +166,7 @@ mod tests {
 			..Default::default()
 		};
 		assert_eq!(
-			Interpreter::discover(absolute).unwrap(),
+			Interpreter::discover_executable(absolute).unwrap(),
 			Path::new("/elsewhere/.venv").join(VENV_PYTHON)
 		);
 
@@ -175,7 +175,10 @@ mod tests {
 			venv: Some(Path::new("sub/.venv")),
 			root: Some(root),
 		};
-		assert_eq!(Interpreter::discover(both).unwrap(), Path::new("/workspace/bin/py"));
+		assert_eq!(
+			Interpreter::discover_executable(both).unwrap(),
+			Path::new("/workspace/bin/py")
+		);
 	}
 
 	fn which_python3() -> Option<PathBuf> {

@@ -19,13 +19,13 @@ struct Module {
 	package: bool,
 }
 
-pub fn typeshed() -> &'static Typeshed {
+pub fn embedded_typeshed() -> &'static Typeshed {
 	static TYPESHED: OnceLock<Typeshed> = OnceLock::new();
-	TYPESHED.get_or_init(|| Typeshed::unpack(ARCHIVE).expect("the embedded typeshed archive is corrupt"))
+	TYPESHED.get_or_init(|| Typeshed::unpack_archive(ARCHIVE).expect("the embedded typeshed archive is corrupt"))
 }
 
 impl Typeshed {
-	pub fn unpack(archive: &[u8]) -> io::Result<Self> {
+	pub fn unpack_archive(archive: &[u8]) -> io::Result<Self> {
 		let decoder = ruzstd::decoding::StreamingDecoder::new(archive).map_err(io::Error::other)?;
 		let mut entries = tar::Archive::new(decoder);
 
@@ -63,7 +63,7 @@ impl Typeshed {
 		})
 	}
 	#[cfg(test)]
-	pub(crate) fn all_sources(&self) -> impl Iterator<Item = (&str, &str)> {
+	pub(crate) fn all_stub_texts(&self) -> impl Iterator<Item = (&str, &str)> {
 		self.modules
 			.iter()
 			.filter_map(|(module, entry)| Some((&**module, str::from_utf8(&self.sources[entry.source.clone()]).ok()?)))
@@ -71,24 +71,24 @@ impl Typeshed {
 	pub fn modules(&self) -> impl Iterator<Item = &str> {
 		self.modules.keys().map(|module| &**module)
 	}
-	pub fn source(&self, module: &str) -> Option<&str> {
+	pub fn stub_text(&self, module: &str) -> Option<&str> {
 		let entry = self.modules.get(module)?;
 		str::from_utf8(&self.sources[entry.source.clone()]).ok()
 	}
 	pub fn is_package(&self, module: &str) -> bool {
 		self.modules.get(module).is_some_and(|entry| entry.package)
 	}
-	pub fn available(&self, module: &str, version: Version) -> bool {
-		let Some(&(since, until)) = self.nearest_entry(module) else {
+	pub fn has_module_in_version(&self, module: &str, version: Version) -> bool {
+		let Some(&(since, until)) = self.nearest_availability_range(module) else {
 			return false;
 		};
 		version >= since && until.is_none_or(|until| version <= until)
 	}
 	#[cfg(test)]
 	fn has_availability_entry(&self, module: &str) -> bool {
-		self.nearest_entry(module).is_some()
+		self.nearest_availability_range(module).is_some()
 	}
-	fn nearest_entry(&self, module: &str) -> Option<&(Version, Option<Version>)> {
+	fn nearest_availability_range(&self, module: &str) -> Option<&(Version, Option<Version>)> {
 		let mut candidate = module;
 		loop {
 			if let Some(entry) = self.availability.get(candidate) {
@@ -97,8 +97,10 @@ impl Typeshed {
 			candidate = candidate.rsplit_once('.')?.0;
 		}
 	}
-	pub fn stub(&self, module: &str, version: Version) -> Option<&str> {
-		self.available(module, version).then(|| self.source(module)).flatten()
+	pub fn available_stub_text(&self, module: &str, version: Version) -> Option<&str> {
+		self.has_module_in_version(module, version)
+			.then(|| self.stub_text(module))
+			.flatten()
 	}
 }
 
@@ -135,35 +137,37 @@ mod tests {
 
 	#[test]
 	fn unpacks_modules_the_venv_cannot_see() {
-		let typeshed = typeshed();
+		let typeshed = embedded_typeshed();
 		for module in ["builtins", "itertools", "collections", "datetime"] {
-			let source = typeshed.source(module).unwrap_or_else(|| panic!("{module} is missing"));
+			let source = typeshed
+				.stub_text(module)
+				.unwrap_or_else(|| panic!("{module} is missing"));
 			assert!(source.contains("class "), "{module} declares no classes");
 		}
-		assert!(typeshed.source("builtins").unwrap().contains("class str"));
-		assert!(typeshed.source("itertools").unwrap().contains("class groupby"));
-		assert!(typeshed.source("collections").unwrap().contains("class defaultdict"));
+		assert!(typeshed.stub_text("builtins").unwrap().contains("class str"));
+		assert!(typeshed.stub_text("itertools").unwrap().contains("class groupby"));
+		assert!(typeshed.stub_text("collections").unwrap().contains("class defaultdict"));
 		assert_eq!(
-			typeshed.source("collections.abc").unwrap().lines().next(),
+			typeshed.stub_text("collections.abc").unwrap().lines().next(),
 			Some("from _collections_abc import *")
 		);
 	}
 
 	#[test]
 	fn gates_modules_on_the_interpreter_version() {
-		let typeshed = typeshed();
-		assert!(!typeshed.available("tomllib", (3, 10)));
-		assert!(typeshed.available("tomllib", (3, 11)));
-		assert!(typeshed.available("distutils", (3, 11)));
-		assert!(!typeshed.available("distutils", (3, 12)));
+		let typeshed = embedded_typeshed();
+		assert!(!typeshed.has_module_in_version("tomllib", (3, 10)));
+		assert!(typeshed.has_module_in_version("tomllib", (3, 11)));
+		assert!(typeshed.has_module_in_version("distutils", (3, 11)));
+		assert!(!typeshed.has_module_in_version("distutils", (3, 12)));
 
-		assert!(typeshed.stub("tomllib", (3, 11)).is_some());
-		assert!(typeshed.stub("tomllib", (3, 10)).is_none());
+		assert!(typeshed.available_stub_text("tomllib", (3, 11)).is_some());
+		assert!(typeshed.available_stub_text("tomllib", (3, 10)).is_none());
 	}
 
 	#[test]
 	fn every_stub_has_an_availability_entry() {
-		let typeshed = typeshed();
+		let typeshed = embedded_typeshed();
 		let orphans = typeshed
 			.modules
 			.keys()
@@ -176,14 +180,14 @@ mod tests {
 
 	#[test]
 	fn availability_falls_back_to_the_nearest_ancestor() {
-		let typeshed = typeshed();
+		let typeshed = embedded_typeshed();
 		assert!(!typeshed.availability.contains_key("os.path"));
-		assert!(typeshed.available("os.path", (3, 9)));
+		assert!(typeshed.has_module_in_version("os.path", (3, 9)));
 
-		assert!(!typeshed.available("asyncio.taskgroups", (3, 10)));
-		assert!(typeshed.available("asyncio.taskgroups", (3, 11)));
-		assert!(typeshed.available("asyncio", (3, 10)));
+		assert!(!typeshed.has_module_in_version("asyncio.taskgroups", (3, 10)));
+		assert!(typeshed.has_module_in_version("asyncio.taskgroups", (3, 11)));
+		assert!(typeshed.has_module_in_version("asyncio", (3, 10)));
 
-		assert!(!typeshed.available("not_a_module", (3, 13)));
+		assert!(!typeshed.has_module_in_version("not_a_module", (3, 13)));
 	}
 }

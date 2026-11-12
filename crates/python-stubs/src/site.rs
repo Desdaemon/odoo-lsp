@@ -13,17 +13,17 @@ pub struct SiteModule {
 
 pub fn site_modules(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<SiteModule> {
 	let mut found = vec![];
-	let grafted = mounts.directories().into_iter().collect::<HashSet<_>>();
+	let grafted = mounts.mounted_directories().into_iter().collect::<HashSet<_>>();
 	for directory in installed {
-		collect(directory, None, false, &grafted, &mut found);
+		collect_site_modules(directory, None, false, &grafted, &mut found);
 	}
 	for directory in workspaces {
-		collect(directory, None, true, &grafted, &mut found);
+		collect_site_modules(directory, None, true, &grafted, &mut found);
 	}
 	found
 }
 
-fn collect(
+fn collect_site_modules(
 	directory: &Path,
 	dotted_path: Option<&str>,
 	indexed: bool,
@@ -60,7 +60,7 @@ fn collect(
 		});
 	}
 	for (stem, file) in sources {
-		let dotted_path = qualified(dotted_path, &stem);
+		let dotted_path = dotted_in_package(dotted_path, &stem);
 		found.push(SiteModule {
 			exports_indexed: indexed || !dotted_path.contains('.'),
 			dotted_path,
@@ -72,12 +72,12 @@ fn collect(
 		if grafted.contains(&subdirectory) {
 			continue;
 		}
-		let dotted_path = qualified(dotted_path, &name);
-		collect(&subdirectory, Some(&dotted_path), indexed, grafted, found);
+		let dotted_path = dotted_in_package(dotted_path, &name);
+		collect_site_modules(&subdirectory, Some(&dotted_path), indexed, grafted, found);
 	}
 }
 
-fn qualified(package: Option<&str>, name: &str) -> Arc<str> {
+fn dotted_in_package(package: Option<&str>, name: &str) -> Arc<str> {
 	match package {
 		Some(package) => format!("{package}.{name}").into(),
 		None => name.into(),
@@ -99,11 +99,11 @@ fn is_identifier(name: &str) -> bool {
 mod tests {
 	use super::*;
 
-	fn fixture() -> PathBuf {
+	fn site_packages_fixture() -> PathBuf {
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages")
 	}
 
-	fn walked(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<String> {
+	fn site_module_names(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<String> {
 		let mut names = (site_modules(installed, workspaces, mounts).into_iter())
 			.map(|found| found.dotted_path.to_string())
 			.collect::<Vec<_>>();
@@ -114,7 +114,7 @@ mod tests {
 	#[test]
 	fn lists_every_module_under_a_directory() {
 		assert_eq!(
-			walked(&[fixture()], &[], &ModuleMounts::default()),
+			site_module_names(&[site_packages_fixture()], &[], &ModuleMounts::default()),
 			[
 				"_private",
 				"buzz",
@@ -131,14 +131,14 @@ mod tests {
 
 	#[test]
 	fn prefers_a_stub_beside_its_implementation() {
-		let found = site_modules(&[fixture()], &[], &ModuleMounts::default());
+		let found = site_modules(&[site_packages_fixture()], &[], &ModuleMounts::default());
 		let gadget = (found.iter()).find(|found| &*found.dotted_path == "gadget").unwrap();
 		assert_eq!(gadget.file.extension().unwrap(), "pyi");
 	}
 
 	#[test]
 	fn indexes_the_exports_of_a_workspace_at_every_depth() {
-		let installed = site_modules(&[fixture()], &[], &ModuleMounts::default());
+		let installed = site_modules(&[site_packages_fixture()], &[], &ModuleMounts::default());
 		let deep = |found: &Vec<SiteModule>, module: &str| {
 			(found.iter().find(|found| &*found.dotted_path == module))
 				.unwrap()
@@ -147,15 +147,15 @@ mod tests {
 		assert!(deep(&installed, "fizz"));
 		assert!(!deep(&installed, "fizz.api"), "an installed submodule is listed only");
 
-		let workspace = site_modules(&[], &[fixture()], &ModuleMounts::default());
+		let workspace = site_modules(&[], &[site_packages_fixture()], &ModuleMounts::default());
 		assert!(deep(&workspace, "fizz.api"));
 	}
 
 	#[test]
 	fn leaves_a_grafted_directory_to_the_mount_that_names_it() {
 		let mounts = ModuleMounts::default();
-		mounts.mount("odoo.addons.fizz", fixture().join("fizz"));
-		let names = walked(&[], &[fixture()], &mounts);
+		mounts.mount("odoo.addons.fizz", site_packages_fixture().join("fizz"));
+		let names = site_module_names(&[], &[site_packages_fixture()], &mounts);
 		assert!(!names.contains(&"fizz".to_string()));
 		assert!(!names.contains(&"fizz.api".to_string()));
 		assert!(names.contains(&"buzz".to_string()));

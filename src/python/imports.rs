@@ -33,17 +33,20 @@ impl BackendInner {
 		match site {
 			ImportSite::Module => items.extend(
 				(stubs.modules_starting_with(needle).into_iter())
-					.map(|module| imported_item(module.to_string(), CompletionItemKind::MODULE, range)),
+					.map(|module| imported_completion(module.to_string(), CompletionItemKind::MODULE, range)),
 			),
 			ImportSite::Member(module) => {
 				let submodules = stubs.submodules_of(module, needle);
 				items.extend(
-					(submodules.iter()).map(|name| imported_item(name.to_string(), CompletionItemKind::MODULE, range)),
+					(submodules.iter())
+						.map(|name| imported_completion(name.to_string(), CompletionItemKind::MODULE, range)),
 				);
 				items.extend(
 					(stubs.members_of_module(module, needle).into_iter())
 						.filter(|export| !submodules.contains(&export.name))
-						.map(|export| imported_item(export.name.to_string(), item_kind(export.kind), range)),
+						.map(|export| {
+							imported_completion(export.name.to_string(), completion_item_kind(export.kind), range)
+						}),
 				);
 			}
 		}
@@ -60,7 +63,7 @@ impl BackendInner {
 	) -> Option<CompletionResponse> {
 		let ParsedSource { file, contents, rope } = source;
 		let stubs = self.index.stubs.get()?;
-		let names = SourceNames::of(contents);
+		let names = SourceNames::parse(contents);
 		let prologue = import_prologue(file);
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let import = import.map(|module| vec![import_module_edit(&prologue, rope, module)]);
@@ -70,11 +73,12 @@ impl BackendInner {
 		};
 		let mut items = MaxVec::new(limit);
 		let submodules = stubs.submodules_of(module, needle);
-		items.extend((submodules.iter()).map(|name| submodule_item(module, name, range, &prologue, rope, &names)));
+		items
+			.extend((submodules.iter()).map(|name| submodule_completion(module, name, range, &prologue, rope, &names)));
 		items.extend(
 			(stubs.members_of_module(module, needle).iter())
 				.filter(|export| !submodules.contains(&export.name))
-				.map(|export| export_item(export, range, detail.clone(), import.clone())),
+				.map(|export| export_completion(export, range, detail.clone(), import.clone())),
 		);
 		Some(completion_list(items))
 	}
@@ -93,7 +97,7 @@ impl BackendInner {
 		let mut items = MaxVec::new(limit);
 		items.extend(
 			(stubs.members_of_class(module, class, needle).iter())
-				.map(|member| export_item(member, range, qualified_name.to_string(), None)),
+				.map(|member| export_completion(member, range, qualified_name.to_string(), None)),
 		);
 		Some(completion_list(items))
 	}
@@ -105,10 +109,10 @@ impl BackendInner {
 		limit: usize,
 	) -> Option<CompletionResponse> {
 		let mut items = MaxVec::new(limit);
-		self.importable_items(needle, replaced, source, &mut items)?;
+		self.push_importable_completions(needle, replaced, source, &mut items)?;
 		Some(completion_list(items))
 	}
-	pub(super) fn importable_items(
+	pub(super) fn push_importable_completions(
 		&self,
 		needle: &str,
 		replaced: core::ops::Range<usize>,
@@ -121,9 +125,9 @@ impl BackendInner {
 		let ParsedSource { file, contents, rope } = source;
 		let stubs = self.index.stubs.get()?;
 		let exports = stubs.exported_names()?;
-		let names = SourceNames::of(contents);
+		let names = SourceNames::parse(contents);
 		let prologue = import_prologue(file);
-		let cutoff = module_cutoff(file, replaced.start, contents.len());
+		let cutoff = module_names_cutoff(file, replaced.start, contents.len());
 		let name_start = replaced.start;
 		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
 		let locals = (self.index.scope_at(file, name_start, contents))
@@ -134,20 +138,20 @@ impl BackendInner {
 					.collect::<HashMap<_, _>>()
 			})
 			.unwrap_or_default();
-		items.extend((locals.iter()).map(|(name, type_)| local_item(name, *type_, range, &self.index)));
+		items.extend((locals.iter()).map(|(name, type_)| local_completion(name, *type_, range, &self.index)));
 		items.extend(
-			(names.visible_at(cutoff))
+			(names.names_bound_before(cutoff))
 				.filter(|(name, _)| name.starts_with(needle) && !locals.contains_key(*name))
-				.map(|(name, binding)| binding_item(name, binding, range, contents, &exports)),
+				.map(|(name, binding)| binding_completion(name, binding, range, contents, &exports)),
 		);
 		items.extend(
 			(stubs.modules_starting_with(needle).into_iter())
-				.filter(|module| !names.binds(module) && !locals.contains_key(&**module))
-				.map(|module| module_item(&module, range, &prologue, rope)),
+				.filter(|module| !names.binds_name(module) && !locals.contains_key(&**module))
+				.map(|module| module_completion(&module, range, &prologue, rope)),
 		);
 		items.extend(
-			(exports.starting_with(needle).iter())
-				.filter(|export| !names.binds(&export.name) && !locals.contains_key(&*export.name))
+			(exports.names_starting_with(needle).iter())
+				.filter(|export| !names.binds_name(&export.name) && !locals.contains_key(&*export.name))
 				.map(|export| {
 					let (import, detail) = match &*export.module {
 						"builtins" => (None, export.module.to_string()),
@@ -156,14 +160,14 @@ impl BackendInner {
 							format!("from {module} import {}", export.name),
 						),
 					};
-					export_item(export, range, detail, import)
+					export_completion(export, range, detail, import)
 				}),
 		);
 		Some(())
 	}
 }
 
-fn module_cutoff(file: Node, offset: usize, length: usize) -> usize {
+fn module_names_cutoff(file: Node, offset: usize, length: usize) -> usize {
 	let mut node = file.named_descendant_for_byte_range(offset, offset);
 	while let Some(current) = node {
 		if current.kind() == "function_definition" {
@@ -174,7 +178,7 @@ fn module_cutoff(file: Node, offset: usize, length: usize) -> usize {
 	offset
 }
 
-fn binding_item(
+fn binding_completion(
 	name: &str,
 	binding: ModuleBinding,
 	range: Range,
@@ -182,13 +186,13 @@ fn binding_item(
 	exports: &ExportedNames,
 ) -> CompletionItem {
 	let (kind, detail) = match binding {
-		ModuleBinding::Declared(symbol) => (symbol.export_kind(), None),
+		ModuleBinding::Declared(symbol) => (symbol.export_kind().unwrap_or(ExportKind::Variable), None),
 		ModuleBinding::Imported(import) => (imported_kind(import, exports), Some(import_line(import, contents))),
 	};
 	CompletionItem {
 		label: name.to_string(),
 		detail,
-		kind: Some(item_kind(kind)),
+		kind: Some(completion_item_kind(kind)),
 		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
 			range,
 			new_text: name.to_string(),
@@ -197,7 +201,7 @@ fn binding_item(
 	}
 }
 
-fn local_item(name: &str, type_: TypeId, range: Range, index: &Index) -> CompletionItem {
+fn local_completion(name: &str, type_: TypeId, range: Range, index: &Index) -> CompletionItem {
 	CompletionItem {
 		label: name.to_string(),
 		detail: index.type_display(type_),
@@ -231,17 +235,17 @@ pub(super) fn completion_list(items: MaxVec<CompletionItem>) -> CompletionRespon
 	})
 }
 
-pub(super) fn export_item(
+pub(super) fn export_completion(
 	export: &ExportedName,
 	range: Range,
 	detail: String,
 	import: Option<Vec<TextEdit>>,
 ) -> CompletionItem {
-	let called = matches!(export.kind, ExportKind::Class | ExportKind::Function);
+	let called = export.kind.is_callable();
 	CompletionItem {
 		label: export.name.to_string(),
 		detail: Some(detail),
-		kind: Some(item_kind(export.kind)),
+		kind: Some(completion_item_kind(export.kind)),
 		insert_text_format: called.then_some(InsertTextFormat::SNIPPET),
 		label_details: Some(CompletionItemLabelDetails {
 			detail: None,
@@ -259,7 +263,7 @@ pub(super) fn export_item(
 	}
 }
 
-fn submodule_item(
+fn submodule_completion(
 	package: &str,
 	name: &str,
 	range: Range,
@@ -285,7 +289,7 @@ fn submodule_item(
 	}
 }
 
-fn item_kind(kind: ExportKind) -> CompletionItemKind {
+fn completion_item_kind(kind: ExportKind) -> CompletionItemKind {
 	match kind {
 		ExportKind::Class => CompletionItemKind::CLASS,
 		ExportKind::Function => CompletionItemKind::FUNCTION,
@@ -293,7 +297,7 @@ fn item_kind(kind: ExportKind) -> CompletionItemKind {
 	}
 }
 
-fn imported_item(label: String, kind: CompletionItemKind, range: Range) -> CompletionItem {
+fn imported_completion(label: String, kind: CompletionItemKind, range: Range) -> CompletionItem {
 	CompletionItem {
 		kind: Some(kind),
 		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
@@ -305,7 +309,7 @@ fn imported_item(label: String, kind: CompletionItemKind, range: Range) -> Compl
 	}
 }
 
-fn module_item(module: &Arc<str>, range: Range, prologue: &[Node], rope: RopeSlice<'_>) -> CompletionItem {
+fn module_completion(module: &Arc<str>, range: Range, prologue: &[Node], rope: RopeSlice<'_>) -> CompletionItem {
 	CompletionItem {
 		label: module.to_string(),
 		detail: Some(format!("import {module}")),
@@ -419,19 +423,19 @@ fn import_name_edit(prologue: &[Node], contents: &str, rope: RopeSlice<'_>, modu
 		};
 	}
 	TextEdit {
-		range: after_prologue(prologue, rope),
+		range: insertion_after_prologue(prologue, rope),
 		new_text: format!("from {module} import {name}\n"),
 	}
 }
 
 fn import_module_edit(prologue: &[Node], rope: RopeSlice<'_>, module: &str) -> TextEdit {
 	TextEdit {
-		range: after_prologue(prologue, rope),
+		range: insertion_after_prologue(prologue, rope),
 		new_text: format!("import {module}\n"),
 	}
 }
 
-fn after_prologue(prologue: &[Node], rope: RopeSlice<'_>) -> Range {
+fn insertion_after_prologue(prologue: &[Node], rope: RopeSlice<'_>) -> Range {
 	let line = match prologue.last() {
 		Some(last) => rope_conv::<_, Position>(ByteOffset(last.end_byte()), rope).line + 1,
 		None => 0,
@@ -476,7 +480,7 @@ mod tests {
 	use pretty_assertions::assert_eq;
 	use tree_sitter::Parser;
 
-	fn site_of(source: &str) -> Option<(Option<String>, String, String)> {
+	fn import_site_at_caret(source: &str) -> Option<(Option<String>, String, String)> {
 		let offset = source.find('^').expect("the cursor is written as ^");
 		let source = format!("{}{}", &source[..offset], &source[offset + 1..]);
 		let mut parser = Parser::new();
@@ -490,60 +494,85 @@ mod tests {
 		Some((module, needle.to_string(), source[range].to_string()))
 	}
 
-	fn site(module: Option<&str>, needle: &str, replaced: &str) -> Option<(Option<String>, String, String)> {
+	fn expected_import_site(
+		module: Option<&str>,
+		needle: &str,
+		replaced: &str,
+	) -> Option<(Option<String>, String, String)> {
 		Some((module.map(str::to_string), needle.to_string(), replaced.to_string()))
 	}
 
 	#[test]
 	fn reads_the_module_being_imported() {
-		assert_eq!(site_of("import ^"), site(None, "", ""));
-		assert_eq!(site_of("import iter^"), site(None, "iter", "iter"));
-		assert_eq!(site_of("import os.^"), site(None, "os.", "os."));
-		assert_eq!(site_of("import os, sy^"), site(None, "sy", "sy"));
-		assert_eq!(site_of("from ^"), site(None, "", ""));
-		assert_eq!(site_of("from os.pa^"), site(None, "os.pa", "os.pa"));
-		assert_eq!(site_of("import os.pa^th"), site(None, "os.pa", "os.path"));
+		assert_eq!(import_site_at_caret("import ^"), expected_import_site(None, "", ""));
+		assert_eq!(
+			import_site_at_caret("import iter^"),
+			expected_import_site(None, "iter", "iter")
+		);
+		assert_eq!(
+			import_site_at_caret("import os.^"),
+			expected_import_site(None, "os.", "os.")
+		);
+		assert_eq!(
+			import_site_at_caret("import os, sy^"),
+			expected_import_site(None, "sy", "sy")
+		);
+		assert_eq!(import_site_at_caret("from ^"), expected_import_site(None, "", ""));
+		assert_eq!(
+			import_site_at_caret("from os.pa^"),
+			expected_import_site(None, "os.pa", "os.pa")
+		);
+		assert_eq!(
+			import_site_at_caret("import os.pa^th"),
+			expected_import_site(None, "os.pa", "os.path")
+		);
 	}
 
 	#[test]
 	fn reads_the_member_being_imported() {
-		assert_eq!(site_of("from itertools import ^"), site(Some("itertools"), "", ""));
 		assert_eq!(
-			site_of("from itertools import ch^"),
-			site(Some("itertools"), "ch", "ch")
+			import_site_at_caret("from itertools import ^"),
+			expected_import_site(Some("itertools"), "", "")
 		);
 		assert_eq!(
-			site_of("from itertools import chain, ^"),
-			site(Some("itertools"), "", "")
+			import_site_at_caret("from itertools import ch^"),
+			expected_import_site(Some("itertools"), "ch", "ch")
 		);
 		assert_eq!(
-			site_of("from itertools import (\n    chain,\n    ^\n)"),
-			site(Some("itertools"), "", "")
+			import_site_at_caret("from itertools import chain, ^"),
+			expected_import_site(Some("itertools"), "", "")
 		);
-		assert_eq!(site_of("from . import ^"), site(Some("."), "", ""));
+		assert_eq!(
+			import_site_at_caret("from itertools import (\n    chain,\n    ^\n)"),
+			expected_import_site(Some("itertools"), "", "")
+		);
+		assert_eq!(
+			import_site_at_caret("from . import ^"),
+			expected_import_site(Some("."), "", "")
+		);
 	}
 
 	#[test]
 	fn holds_its_peace_outside_an_import() {
-		assert_eq!(site_of("chain^"), None);
-		assert_eq!(site_of("x = \"from itertools import ^\""), None);
-		assert_eq!(site_of("# from itertools import ^"), None);
-		assert_eq!(site_of("import os\nch^"), None);
-		assert_eq!(site_of("from itertools import chain\nch^"), None);
-		assert_eq!(site_of("from itertools imp^"), None);
-		assert_eq!(site_of("from itertools import chain as ^"), None);
-		assert_eq!(site_of("import os as ^"), None);
+		assert_eq!(import_site_at_caret("chain^"), None);
+		assert_eq!(import_site_at_caret("x = \"from itertools import ^\""), None);
+		assert_eq!(import_site_at_caret("# from itertools import ^"), None);
+		assert_eq!(import_site_at_caret("import os\nch^"), None);
+		assert_eq!(import_site_at_caret("from itertools import chain\nch^"), None);
+		assert_eq!(import_site_at_caret("from itertools imp^"), None);
+		assert_eq!(import_site_at_caret("from itertools import chain as ^"), None);
+		assert_eq!(import_site_at_caret("import os as ^"), None);
 	}
 
 	#[test]
 	fn reads_an_import_followed_by_another_statement() {
 		assert_eq!(
-			site_of("import typing\nfrom itertools import ^\nx = 1\n"),
-			site(Some("itertools"), "", "")
+			import_site_at_caret("import typing\nfrom itertools import ^\nx = 1\n"),
+			expected_import_site(Some("itertools"), "", "")
 		);
 		assert_eq!(
-			site_of("def brew():\n    from itertools import ch^\n    pass\n"),
-			site(Some("itertools"), "ch", "ch")
+			import_site_at_caret("def brew():\n    from itertools import ch^\n    pass\n"),
+			expected_import_site(Some("itertools"), "ch", "ch")
 		);
 	}
 }

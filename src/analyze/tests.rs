@@ -4,13 +4,15 @@ use ropey::Rope;
 use tower_lsp_server::ls_types::Position;
 use tree_sitter::Parser;
 
-use python_stubs::{Guards, StubModule, Symbol as StubSymbol, typeshed};
+use python_stubs::{Guards, StubModule, Symbol as StubSymbol, embedded_typeshed};
 
 use std::path::Path;
 
 use tower_lsp_server::ls_types::Range;
 
-use crate::analyze::{DictKey, FieldArgument, Scope, Series, Type, TypeArguments, class, series_of_release, type_cache};
+use crate::analyze::{
+	DictKey, FieldArgument, Scope, Series, Type, TypeArguments, class, series_of_release, type_cache,
+};
 use crate::index::{_I, _R, PathSymbol};
 use crate::record::Record;
 use crate::test_utils::index::index_with_embedded_stubs;
@@ -212,7 +214,11 @@ fn test_field_sites() {
 	);
 	assert_eq!(role("read(['bar'"), Some((foo.clone(), name)), "read names one field");
 	assert_eq!(role("['total:sum(bar)'"), Some((foo.clone(), aggregate)));
-	assert_eq!(role("], ['bar'"), Some((foo.clone(), groupby)), "read_group takes groupby third");
+	assert_eq!(
+		role("], ['bar'"),
+		Some((foo.clone(), groupby)),
+		"read_group takes groupby third"
+	);
 	assert_eq!(role("groupby=['bar'"), Some((foo.clone(), groupby)));
 	assert_eq!(role("search([('bar'"), Some((foo.clone(), path)), "a domain leaf");
 	assert_eq!(
@@ -396,7 +402,7 @@ fn types_an_ambient_class_as_the_class_itself() {
 #[test]
 fn infers_every_name_builtins_declares() {
 	let index = index_with_embedded_stubs((3, 12));
-	let source = typeshed().stub("builtins", (3, 12)).unwrap();
+	let source = embedded_typeshed().available_stub_text("builtins", (3, 12)).unwrap();
 	let declared = StubModule::parse(&Guards {
 		source,
 		version: Some((3, 12)),
@@ -695,7 +701,7 @@ fn a_release_module_names_its_series() {
 fn the_odoo_checkout_dates_the_workspace() {
 	let index = index_with_embedded_stubs((3, 12));
 	let orm_stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("testing/orm_stub");
-	index.stubs.get().unwrap().add_source(&orm_stub);
+	index.stubs.get().unwrap().add_workspace_root(&orm_stub);
 	index.detect_odoo_series();
 
 	assert_eq!(index.odoo_series(), Some(Series(17, 0)));

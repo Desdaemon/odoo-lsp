@@ -15,7 +15,7 @@ use crate::{GITVER, NAME, VERSION, await_did_open_document, loc};
 
 use crate::backend::{Backend, Document, Language, Text};
 use crate::index::{_G, _R};
-use crate::utils::update_entry;
+use crate::utils::with_entry_mut;
 use crate::{backend, some};
 
 impl LanguageServer for Backend {
@@ -277,9 +277,9 @@ impl LanguageServer for Backend {
 
 		let path = params.text_document.uri.path().as_str();
 		await_did_open_document!(self, path);
-		let old_rope = update_entry(&self.documents, path, |document| {
+		let old_rope = with_entry_mut(&self.documents, path, |document| {
 			let old_rope = document.rope.clone();
-			document.apply(&params.content_changes);
+			document.apply_content_changes(&params.content_changes);
 			old_rope
 		})
 		.expect("Did not build a document");
@@ -715,7 +715,7 @@ impl LanguageServer for Backend {
 
 		let mut diagnostics = vec![];
 		if let Some((_, "py")) = path.rsplit_once('.')
-			&& let Some((damage_zone, rope, mut cache)) = update_entry(&self.documents, path, |document| {
+			&& let Some((damage_zone, rope, mut cache)) = with_entry_mut(&self.documents, path, |document| {
 				(
 					document.damage_zone.take(),
 					document.rope.clone(),
@@ -724,9 +724,15 @@ impl LanguageServer for Backend {
 			}) {
 			let file_path = params.text_document.uri.to_file_path().unwrap();
 			let strictness = self.editor_strictness(&file_path);
-			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), damage_zone, &mut cache, strictness);
+			self.diagnose_python(
+				file_path.to_str().unwrap(),
+				rope.slice(..),
+				damage_zone,
+				&mut cache,
+				strictness,
+			);
 			diagnostics.clone_from(&cache);
-			update_entry(&self.documents, path, |document| document.diagnostics_cache = cache);
+			with_entry_mut(&self.documents, path, |document| document.diagnostics_cache = cache);
 		} else if let Some((_, "xml")) = path.rsplit_once('.')
 			&& let Some(document) = self.documents.get(path)
 			&& let Some(file_path) = params.text_document.uri.to_file_path()

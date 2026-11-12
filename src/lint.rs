@@ -39,9 +39,22 @@ pub struct Strictness {
 
 pub enum Rule<'a> {
 	MissingXmlId(&'a str),
-	MissingDependency { owner: &'a str, module: &'a str },
+	MissingDependency {
+		owner: &'a str,
+		module: &'a str,
+	},
 	UnknownModel(&'a str),
-	UnknownMember { model: &'a str, kind: PropertyKind, member: &'a str },
+	UnknownMember {
+		model: &'a str,
+		kind: PropertyKind,
+		member: &'a str,
+	},
+	MixinMember {
+		model: &'a str,
+		mixin: &'a str,
+		method: &'a str,
+		member: &'a str,
+	},
 	UnresolvedImport(&'a str),
 	DottedAccess,
 	NonRelational(&'a str),
@@ -56,6 +69,7 @@ impl Rule<'_> {
 			Rule::MissingDependency { .. } => "missing-dependency",
 			Rule::UnknownModel(_) => "unknown-model",
 			Rule::UnknownMember { .. } => "unknown-member",
+			Rule::MixinMember { .. } => "mixin-member",
 			Rule::UnresolvedImport(_) => "unresolved-import",
 			Rule::DottedAccess => "dotted-access",
 			Rule::NonRelational(_) => "non-relational",
@@ -68,6 +82,7 @@ impl Rule<'_> {
 		match self {
 			Rule::UnknownModel(_)
 			| Rule::UnknownMember { .. }
+			| Rule::MixinMember { .. }
 			| Rule::UnresolvedImport(_)
 			| Rule::DottedAccess
 			| Rule::NonRelational(_)
@@ -90,6 +105,12 @@ impl Rule<'_> {
 				};
 				format!("Model `{model}` has no {noun} `{member}`")
 			}
+			Rule::MixinMember {
+				model,
+				mixin,
+				method,
+				member,
+			} => format!("`{mixin}.{method}` uses `{member}`, which model `{model}` lacks"),
 			Rule::UnresolvedImport(name) => format!("Cannot resolve import '{name}'"),
 			Rule::DottedAccess => "Dotted access is not supported in this context".to_string(),
 			Rule::NonRelational(field) => format!("`{field}` is not a relational field"),
@@ -98,7 +119,7 @@ impl Rule<'_> {
 		}
 	}
 
-	pub fn diagnostic(&self, range: Range) -> Diagnostic {
+	pub fn diagnostic_at(&self, range: Range) -> Diagnostic {
 		Diagnostic {
 			range,
 			severity: Some(self.level().severity()),
@@ -118,7 +139,7 @@ impl Level {
 		}
 	}
 
-	pub fn of_severity(severity: DiagnosticSeverity) -> Option<Self> {
+	pub fn from_severity(severity: DiagnosticSeverity) -> Option<Self> {
 		match severity {
 			DiagnosticSeverity::ERROR => Some(Level::Error),
 			DiagnosticSeverity::WARNING => Some(Level::Warning),
@@ -139,7 +160,7 @@ impl fmt::Display for Level {
 }
 
 impl Ruleset {
-	fn includes(self, level: Level) -> bool {
+	fn includes_level(self, level: Level) -> bool {
 		match self {
 			Ruleset::Default => match level {
 				Level::Error | Level::Warning => true,
@@ -149,16 +170,16 @@ impl Ruleset {
 		}
 	}
 
-	pub fn widest(self, other: Ruleset) -> Ruleset {
+	pub fn merge(self, incoming: Ruleset) -> Ruleset {
 		match self {
-			Ruleset::Default => other,
+			Ruleset::Default => incoming,
 			Ruleset::Pedantic => Ruleset::Pedantic,
 		}
 	}
 }
 
 impl Deny {
-	pub fn fails(self, level: Level) -> bool {
+	pub fn denies_level(self, level: Level) -> bool {
 		match self {
 			Deny::Errors => match level {
 				Level::Error => true,
@@ -174,19 +195,19 @@ impl Deny {
 }
 
 impl Strictness {
-	pub fn retain_reported(self, diagnostics: &mut Vec<Diagnostic>, rope: RopeSlice<'_>) {
-		diagnostics.retain(|diagnostic| self.reports(diagnostic, rope));
+	pub fn retain_reported_diagnostics(self, diagnostics: &mut Vec<Diagnostic>, rope: RopeSlice<'_>) {
+		diagnostics.retain(|diagnostic| self.reports_diagnostic(diagnostic, rope));
 	}
 
-	fn reports(self, diagnostic: &Diagnostic, rope: RopeSlice<'_>) -> bool {
-		let Some(level) = diagnostic.severity.and_then(Level::of_severity) else {
+	fn reports_diagnostic(self, diagnostic: &Diagnostic, rope: RopeSlice<'_>) -> bool {
+		let Some(level) = diagnostic.severity.and_then(Level::from_severity) else {
 			return true;
 		};
-		self.ruleset.includes(level) && (self.deny.fails(level) || !suppressed(diagnostic, rope))
+		self.ruleset.includes_level(level) && (self.deny.denies_level(level) || !suppressed_by_noqa(diagnostic, rope))
 	}
 }
 
-fn suppressed(diagnostic: &Diagnostic, rope: RopeSlice<'_>) -> bool {
+fn suppressed_by_noqa(diagnostic: &Diagnostic, rope: RopeSlice<'_>) -> bool {
 	let code = match &diagnostic.code {
 		Some(NumberOrString::String(code)) => code,
 		Some(NumberOrString::Number(_)) | None => return false,

@@ -8,7 +8,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::Guards;
 use crate::exports::ExportKind;
-use crate::guards::operand;
+use crate::guards::{python_nth_named_child, string_literal};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
@@ -20,6 +20,12 @@ pub enum TypeExpr {
 	Literal(Arc<str>),
 	NoneType,
 	Ellipsis,
+}
+
+impl TypeExpr {
+	pub fn is_none_type(&self) -> bool {
+		matches!(self, TypeExpr::NoneType)
+	}
 }
 
 impl Display for TypeExpr {
@@ -60,13 +66,31 @@ pub enum ParameterKind {
 }
 
 impl ParameterKind {
-	pub fn nameable(self) -> bool {
-		matches!(self, Self::Required | Self::Defaulted)
+	pub fn accepts_keyword(self) -> bool {
+		match self {
+			Self::Required | Self::Defaulted => true,
+			Self::Positional | Self::PositionalDefaulted | Self::Star | Self::DoubleStar => false,
+		}
 	}
-	fn defaulted(self) -> bool {
-		matches!(self, Self::Defaulted | Self::PositionalDefaulted)
+	fn has_default(self) -> bool {
+		match self {
+			Self::Defaulted | Self::PositionalDefaulted => true,
+			Self::Required | Self::Positional | Self::Star | Self::DoubleStar => false,
+		}
 	}
-	fn positional(self) -> Self {
+	pub fn is_variadic(self) -> bool {
+		match self {
+			Self::Star | Self::DoubleStar => true,
+			Self::Required | Self::Defaulted | Self::Positional | Self::PositionalDefaulted => false,
+		}
+	}
+	pub fn requires_argument(self) -> bool {
+		match self {
+			Self::Required | Self::Positional => true,
+			Self::Defaulted | Self::PositionalDefaulted | Self::Star | Self::DoubleStar => false,
+		}
+	}
+	fn as_positional_only(self) -> Self {
 		match self {
 			Self::Required | Self::Positional => Self::Positional,
 			Self::Defaulted | Self::PositionalDefaulted => Self::PositionalDefaulted,
@@ -94,7 +118,7 @@ impl Display for Parameter {
 		if let Some(annotation) = &self.annotation {
 			write!(f, ": {annotation}")?;
 		}
-		if self.kind.defaulted() {
+		if self.kind.has_default() {
 			f.write_str(" = ...")?;
 		}
 		Ok(())
@@ -140,6 +164,21 @@ impl Function {
 }
 
 impl Symbol {
+	pub fn class(&self) -> Option<&Class> {
+		match self {
+			Symbol::Class(class) => Some(class),
+			Symbol::Functions(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+		}
+	}
+	pub fn overloads(&self) -> Option<&[Function]> {
+		match self {
+			Symbol::Functions(overloads) => Some(overloads),
+			Symbol::Class(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
+		}
+	}
+	pub fn is_type_variable(&self) -> bool {
+		matches!(self, Symbol::TypeVar(_))
+	}
 	pub fn range(&self) -> Range<usize> {
 		match self {
 			Symbol::Class(class) => class.range.clone(),
@@ -152,11 +191,15 @@ impl Symbol {
 			}
 		}
 	}
-	pub fn export_kind(&self) -> ExportKind {
+	pub fn export_kind(&self) -> Option<ExportKind> {
 		match self {
-			Symbol::Class(_) => ExportKind::Class,
-			Symbol::Functions(_) => ExportKind::Function,
-			Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => ExportKind::Variable,
+			Symbol::Class(_) => Some(ExportKind::Class),
+			Symbol::Functions(overloads) if overloads.iter().any(|function| function.is_property()) => {
+				Some(ExportKind::Variable)
+			}
+			Symbol::Functions(_) => Some(ExportKind::Function),
+			Symbol::Variable(_) | Symbol::Alias(_) => Some(ExportKind::Variable),
+			Symbol::TypeVar(_) => None,
 		}
 	}
 	pub fn declared_type(&self) -> Option<&TypeExpr> {
@@ -223,8 +266,8 @@ impl StubModule {
 		.read_statement(declaration, &mut read);
 		read.symbols.into_iter().next()
 	}
-	fn absorb(&mut self, other: Self) {
-		for (name, symbol) in other.symbols {
+	fn merge_branch(&mut self, branch: Self) {
+		for (name, symbol) in branch.symbols {
 			match (self.symbols.get_mut(&name), symbol) {
 				(Some(Symbol::Functions(overloads)), Symbol::Functions(incoming)) => overloads.extend(incoming),
 				(_, symbol) => {
@@ -232,10 +275,10 @@ impl StubModule {
 				}
 			}
 		}
-		self.imports.extend(other.imports);
-		self.star_imports.extend(other.star_imports);
-		if other.all.is_some() {
-			self.all = other.all;
+		self.imports.extend(branch.imports);
+		self.star_imports.extend(branch.star_imports);
+		if branch.all.is_some() {
+			self.all = branch.all;
 		}
 	}
 }
@@ -247,10 +290,10 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-	fn pooled_text(&self, node: Node) -> Arc<str> {
-		self.shared_text(self.guards.text(node))
+	fn intern_node_text(&self, node: Node) -> Arc<str> {
+		self.intern_text(self.guards.node_text(node))
 	}
-	fn shared_text(&self, text: &'a str) -> Arc<str> {
+	fn intern_text(&self, text: &'a str) -> Arc<str> {
 		self.pool
 			.borrow_mut()
 			.entry(text)
@@ -279,10 +322,16 @@ impl<'a> Reader<'a> {
 	}
 	fn read_conditional(&self, statement: Node, module: &mut StubModule) {
 		let mut cursor = statement.walk();
-		let mut branches = vec![(self.decide(statement), statement.child_by_field_name("consequence"))];
+		let mut branches = vec![(
+			self.evaluate_branch_condition(statement),
+			statement.child_by_field_name("consequence"),
+		)];
 		for alternative in statement.children_by_field_name("alternative", &mut cursor) {
 			branches.push(match alternative.kind() {
-				"elif_clause" => (self.decide(alternative), alternative.child_by_field_name("consequence")),
+				"elif_clause" => (
+					self.evaluate_branch_condition(alternative),
+					alternative.child_by_field_name("consequence"),
+				),
 				_ => (Some(true), alternative.child_by_field_name("body")),
 			});
 		}
@@ -290,23 +339,23 @@ impl<'a> Reader<'a> {
 			let Some(body) = body else { continue };
 			match decided {
 				Some(true) => {
-					module.absorb(self.read_block(body));
+					module.merge_branch(self.read_block(body));
 					break;
 				}
 				Some(false) => continue,
-				None => module.absorb(self.read_block(body)),
+				None => module.merge_branch(self.read_block(body)),
 			}
 		}
 	}
-	fn decide(&self, branch: Node) -> Option<bool> {
-		self.guards.evaluate(branch.child_by_field_name("condition")?)
+	fn evaluate_branch_condition(&self, branch: Node) -> Option<bool> {
+		self.guards.evaluate_guard(branch.child_by_field_name("condition")?)
 	}
 	fn read_decorated_definition(&self, decorated: Node, module: &mut StubModule) {
 		let mut cursor = decorated.walk();
 		let decorators = decorated
 			.named_children(&mut cursor)
 			.filter(|child| child.kind() == "decorator")
-			.filter_map(|decorator| Some(self.pooled_text(operand(decorator, 0)?)))
+			.filter_map(|decorator| Some(self.intern_node_text(python_nth_named_child(decorator, 0)?)))
 			.collect::<Vec<_>>();
 		let Some(definition) = decorated.child_by_field_name("definition") else {
 			return;
@@ -337,7 +386,7 @@ impl<'a> Reader<'a> {
 			.map(|body| self.read_block(body).symbols)
 			.unwrap_or_default();
 		module.symbols.insert(
-			self.pooled_text(name),
+			self.intern_node_text(name),
 			Symbol::Class(Class {
 				bases,
 				members,
@@ -359,13 +408,13 @@ impl<'a> Reader<'a> {
 			docstring: self.read_docstring(function),
 			range: function.byte_range(),
 		};
-		let name = self.guards.text(name);
+		let name = self.guards.node_text(name);
 		match module.symbols.get_mut(name) {
 			Some(Symbol::Functions(overloads)) => overloads.push(overload),
 			_ => {
 				module
 					.symbols
-					.insert(self.shared_text(name), Symbol::Functions(vec![overload]));
+					.insert(self.intern_text(name), Symbol::Functions(vec![overload]));
 			}
 		}
 	}
@@ -375,7 +424,7 @@ impl<'a> Reader<'a> {
 		if statement.kind() != "expression_statement" {
 			return None;
 		}
-		self.string_content(operand(statement, 0).filter(|node| node.kind() == "string")?)
+		self.string_literal(python_nth_named_child(statement, 0)?)
 	}
 	fn read_parameters(&self, function: Node) -> Box<[Parameter]> {
 		let Some(parameters) = function.child_by_field_name("parameters") else {
@@ -387,7 +436,7 @@ impl<'a> Reader<'a> {
 			if parameter.kind() == "positional_separator" {
 				for earlier in &mut read {
 					let earlier: &mut Parameter = earlier;
-					earlier.kind = earlier.kind.positional();
+					earlier.kind = earlier.kind.as_positional_only();
 				}
 				continue;
 			}
@@ -404,27 +453,31 @@ impl<'a> Reader<'a> {
 				parameter.child_by_field_name("type"),
 				ParameterKind::Defaulted,
 			),
-			"list_splat_pattern" => (operand(parameter, 0)?, None, ParameterKind::Star),
-			"dictionary_splat_pattern" => (operand(parameter, 0)?, None, ParameterKind::DoubleStar),
+			"list_splat_pattern" => (python_nth_named_child(parameter, 0)?, None, ParameterKind::Star),
+			"dictionary_splat_pattern" => (python_nth_named_child(parameter, 0)?, None, ParameterKind::DoubleStar),
 			"typed_parameter" => {
-				let target = operand(parameter, 0)?;
+				let target = python_nth_named_child(parameter, 0)?;
 				let annotation = parameter.child_by_field_name("type");
 				match target.kind() {
-					"list_splat_pattern" => (operand(target, 0)?, annotation, ParameterKind::Star),
-					"dictionary_splat_pattern" => (operand(target, 0)?, annotation, ParameterKind::DoubleStar),
+					"list_splat_pattern" => (python_nth_named_child(target, 0)?, annotation, ParameterKind::Star),
+					"dictionary_splat_pattern" => (
+						python_nth_named_child(target, 0)?,
+						annotation,
+						ParameterKind::DoubleStar,
+					),
 					_ => (target, annotation, ParameterKind::Required),
 				}
 			}
 			_ => return None,
 		};
 		Some(Parameter {
-			name: self.pooled_text(target),
+			name: self.intern_node_text(target),
 			annotation: annotation.and_then(|node| self.read_type(node)),
 			kind,
 		})
 	}
 	fn read_assignment(&self, statement: Node, module: &mut StubModule) {
-		let Some(assignment) = operand(statement, 0) else {
+		let Some(assignment) = python_nth_named_child(statement, 0) else {
 			return;
 		};
 		let extending = match assignment.kind() {
@@ -438,7 +491,7 @@ impl<'a> Reader<'a> {
 		if target.kind() != "identifier" {
 			return;
 		}
-		let name = self.guards.text(target);
+		let name = self.guards.node_text(target);
 		if name == "__all__" {
 			self.read_exported_names(assignment, extending, module);
 			return;
@@ -481,16 +534,19 @@ impl<'a> Reader<'a> {
 	}
 	fn is_type_variable(&self, value: Node) -> bool {
 		value.kind() == "call"
-			&& value
-				.child_by_field_name("function")
-				.is_some_and(|function| matches!(self.guards.text(function), "TypeVar" | "ParamSpec" | "TypeVarTuple"))
+			&& value.child_by_field_name("function").is_some_and(|function| {
+				matches!(
+					self.guards.node_text(function),
+					"TypeVar" | "ParamSpec" | "TypeVarTuple"
+				)
+			})
 	}
 	fn read_import(&self, statement: Node, module: &mut StubModule) {
 		let mut cursor = statement.walk();
 		for imported in statement.children_by_field_name("name", &mut cursor) {
 			let (target, alias) = self.split_alias(imported);
 			module.imports.push(Import {
-				module: self.pooled_text(target),
+				module: self.intern_node_text(target),
 				name: None,
 				alias,
 				range: statement.byte_range(),
@@ -501,7 +557,7 @@ impl<'a> Reader<'a> {
 		let Some(origin) = statement.child_by_field_name("module_name") else {
 			return;
 		};
-		let Some(origin) = self.absolute_origin(self.guards.text(origin)) else {
+		let Some(origin) = self.absolute_import_module(self.guards.node_text(origin)) else {
 			return;
 		};
 		let mut cursor = statement.walk();
@@ -517,16 +573,16 @@ impl<'a> Reader<'a> {
 			let (target, alias) = self.split_alias(imported);
 			module.imports.push(Import {
 				module: origin.clone(),
-				name: Some(self.pooled_text(target)),
+				name: Some(self.intern_node_text(target)),
 				alias,
 				range: statement.byte_range(),
 			});
 		}
 	}
-	fn absolute_origin(&self, origin: &'a str) -> Option<Arc<str>> {
+	fn absolute_import_module(&self, origin: &'a str) -> Option<Arc<str>> {
 		let levels = origin.bytes().take_while(|byte| *byte == b'.').count();
 		if levels == 0 {
-			return Some(self.shared_text(origin));
+			return Some(self.intern_text(origin));
 		}
 		let mut ancestor = self.package?;
 		for _ in 1..levels {
@@ -544,26 +600,29 @@ impl<'a> Reader<'a> {
 		let target = imported.child_by_field_name("name").unwrap_or(imported);
 		let alias = imported
 			.child_by_field_name("alias")
-			.map(|alias| self.pooled_text(alias));
+			.map(|alias| self.intern_node_text(alias));
 		(target, alias)
 	}
 	fn read_type(&self, node: Node) -> Option<TypeExpr> {
 		match node.kind() {
-			"type" | "constrained_type" | "splat_type" => self.read_type(operand(node, 0)?),
-			"identifier" | "attribute" | "dotted_name" => Some(TypeExpr::Name(self.pooled_text(node))),
+			"type" | "constrained_type" | "splat_type" => self.read_type(python_nth_named_child(node, 0)?),
+			"identifier" | "attribute" | "dotted_name" => Some(TypeExpr::Name(self.intern_node_text(node))),
 			"none" => Some(TypeExpr::NoneType),
 			"ellipsis" => Some(TypeExpr::Ellipsis),
-			"string" => Some(TypeExpr::Forward(self.string_content(node).unwrap_or_default())),
+			"string" => Some(TypeExpr::Forward(self.string_literal(node).unwrap_or_default())),
 			"integer" | "float" | "true" | "false" | "unary_operator" => {
-				Some(TypeExpr::Literal(self.pooled_text(node)))
+				Some(TypeExpr::Literal(self.intern_node_text(node)))
 			}
-			"parenthesized_expression" => self.read_type(operand(node, 0)?),
+			"parenthesized_expression" => self.read_type(python_nth_named_child(node, 0)?),
 			"generic_type" => {
-				let head = self.pooled_text(operand(node, 0)?);
-				Some(TypeExpr::Generic(head, self.read_arguments(operand(node, 1)?)))
+				let head = self.intern_node_text(python_nth_named_child(node, 0)?);
+				Some(TypeExpr::Generic(
+					head,
+					self.read_type_arguments(python_nth_named_child(node, 1)?),
+				))
 			}
 			"subscript" => {
-				let head = self.pooled_text(node.child_by_field_name("value")?);
+				let head = self.intern_node_text(node.child_by_field_name("value")?);
 				let mut cursor = node.walk();
 				let arguments = node
 					.children_by_field_name("subscript", &mut cursor)
@@ -571,17 +630,17 @@ impl<'a> Reader<'a> {
 					.collect();
 				Some(TypeExpr::Generic(head, arguments))
 			}
-			"union_type" => Some(TypeExpr::Union(self.read_arguments(node))),
+			"union_type" => Some(TypeExpr::Union(self.read_type_arguments(node))),
 			"binary_operator" if node.child(1).is_some_and(|operator| operator.kind() == "|") => {
 				let left = self.read_type(node.child_by_field_name("left")?)?;
 				let right = self.read_type(node.child_by_field_name("right")?)?;
 				Some(flatten_union(left, right))
 			}
-			"list" | "tuple" | "type_parameter" => Some(TypeExpr::Group(self.read_arguments(node))),
+			"list" | "tuple" | "type_parameter" => Some(TypeExpr::Group(self.read_type_arguments(node))),
 			_ => None,
 		}
 	}
-	fn read_arguments(&self, node: Node) -> Box<[TypeExpr]> {
+	fn read_type_arguments(&self, node: Node) -> Box<[TypeExpr]> {
 		let mut cursor = node.walk();
 		node.named_children(&mut cursor)
 			.filter(|child| !child.is_extra())
@@ -596,20 +655,14 @@ impl<'a> Reader<'a> {
 			return;
 		}
 		let mut cursor = value.walk();
-		let listed = (value.named_children(&mut cursor))
-			.filter(|node| node.kind() == "string")
-			.filter_map(|node| self.string_content(node));
+		let listed = (value.named_children(&mut cursor)).filter_map(|node| self.string_literal(node));
 		match &mut module.all {
 			Some(all) if extending => all.extend(listed),
 			all => *all = Some(listed.collect()),
 		}
 	}
-	fn string_content(&self, node: Node) -> Option<Arc<str>> {
-		let mut cursor = node.walk();
-		let content = node
-			.named_children(&mut cursor)
-			.find(|child| child.kind() == "string_content")?;
-		Some(self.pooled_text(content))
+	fn string_literal(&self, node: Node) -> Option<Arc<str>> {
+		Some(self.intern_text(string_literal(node, self.guards.source)?))
 	}
 }
 
@@ -628,10 +681,10 @@ fn flatten_union(left: TypeExpr, right: TypeExpr) -> TypeExpr {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::typeshed;
+	use crate::embedded_typeshed;
 
 	fn parse(module: &str, version: crate::Version, platform: &str) -> StubModule {
-		let source = typeshed().source(module).unwrap();
+		let source = embedded_typeshed().stub_text(module).unwrap();
 		StubModule::parse(&Guards {
 			source,
 			version: Some(version),
@@ -644,7 +697,7 @@ mod tests {
 	fn parses_every_embedded_stub() {
 		let mut classes = 0;
 		let mut functions = 0;
-		for (module, source) in typeshed().all_sources() {
+		for (module, source) in embedded_typeshed().all_stub_texts() {
 			let guards = Guards {
 				source,
 				version: Some((3, 12)),

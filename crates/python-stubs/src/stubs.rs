@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use dashmap::{DashMap, DashSet};
 
-use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names, is_public, kind_of};
+use crate::exports::{ExportedName, ExportedNames, Provenance, exposed_names, is_public};
 use crate::stub::{Class, Symbol, TypeExpr};
-use crate::{Guards, Interpreter, ModuleMounts, StubModule, module_file, typeshed};
+use crate::{Guards, Interpreter, ModuleMounts, StubModule, embedded_typeshed, module_file};
 
 const RETAINED_MODULES: usize = 256;
 
@@ -15,7 +15,7 @@ pub struct Stubs {
 	interpreter: Interpreter,
 	mounts: Arc<ModuleMounts>,
 	mounted: AtomicU64,
-	sources: RwLock<Vec<PathBuf>>,
+	workspace_roots: RwLock<Vec<PathBuf>>,
 	modules: DashMap<Box<str>, ReadModule>,
 	resolved: DashMap<Box<str>, Arc<[ExportedName]>>,
 	retained: Mutex<VecDeque<Box<str>>>,
@@ -45,7 +45,7 @@ enum TraceTarget<'a> {
 }
 
 impl TraceTarget<'_> {
-	fn matches(&self, ancestor: &Ancestor, declared: &Class) -> bool {
+	fn reached_by(&self, ancestor: &Ancestor, declared: &Class) -> bool {
 		match self {
 			TraceTarget::Member(name) => declared.members.contains_key(*name),
 			TraceTarget::Class(module, class) => &*ancestor.module == *module && &*ancestor.class == *class,
@@ -59,13 +59,22 @@ pub enum Declared {
 	Module(Arc<str>),
 }
 
+impl Declared {
+	pub fn symbol(self) -> Option<(Arc<str>, Arc<str>)> {
+		match self {
+			Declared::Symbol { module, name } => Some((module, name)),
+			Declared::Module(_) => None,
+		}
+	}
+}
+
 impl Stubs {
 	pub fn new(interpreter: Interpreter, mounts: Arc<ModuleMounts>) -> Self {
 		Self {
 			mounted: AtomicU64::new(mounts.generation()),
 			interpreter,
 			mounts,
-			sources: RwLock::default(),
+			workspace_roots: RwLock::default(),
 			modules: DashMap::new(),
 			resolved: DashMap::new(),
 			retained: Mutex::default(),
@@ -74,16 +83,16 @@ impl Stubs {
 			exported_names: RwLock::default(),
 		}
 	}
-	pub fn add_source(&self, directory: &Path) {
-		let mut sources = self.sources.write().unwrap();
-		if sources.iter().any(|source| source == directory) {
+	pub fn add_workspace_root(&self, directory: &Path) {
+		let mut workspace_roots = self.workspace_roots.write().unwrap();
+		if workspace_roots.iter().any(|root| root == directory) {
 			return;
 		}
-		sources.push(directory.to_path_buf());
-		drop(sources);
-		self.forget_what_resolved_to_nothing();
+		workspace_roots.push(directory.to_path_buf());
+		drop(workspace_roots);
+		self.clear_resolution_caches();
 	}
-	fn forget_what_resolved_to_nothing(&self) {
+	fn clear_resolution_caches(&self) {
 		self.unresolved.clear();
 		self.resolved.clear();
 		self.members.retain(|_, found| found.is_some());
@@ -95,7 +104,7 @@ impl Stubs {
 		self.exported_names.read().unwrap().clone()
 	}
 	pub fn index_stdlib_names(&self) -> Arc<ExportedNames> {
-		self.publish(ExportedNames::of(
+		self.publish_exported_names(ExportedNames::build_index(
 			self.interpreter.version,
 			&self.interpreter.platform,
 			&[],
@@ -104,8 +113,8 @@ impl Stubs {
 		))
 	}
 	pub fn index_installed_names(&self) -> Arc<ExportedNames> {
-		let workspaces = self.sources.read().unwrap().clone();
-		self.publish(ExportedNames::of(
+		let workspaces = self.workspace_roots.read().unwrap().clone();
+		self.publish_exported_names(ExportedNames::build_index(
 			self.interpreter.version,
 			&self.interpreter.platform,
 			&self.interpreter.site,
@@ -113,7 +122,7 @@ impl Stubs {
 			&self.mounts,
 		))
 	}
-	fn publish(&self, indexed: ExportedNames) -> Arc<ExportedNames> {
+	fn publish_exported_names(&self, indexed: ExportedNames) -> Arc<ExportedNames> {
 		let indexed = Arc::new(indexed);
 		*self.exported_names.write().unwrap() = Some(indexed.clone());
 		indexed
@@ -137,7 +146,7 @@ impl Stubs {
 			|| (self.exported_names()).is_some_and(|exports| exports.has_module(dotted_path))
 	}
 	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
-		Some(self.read_from_source(dotted_path)?.parsed)
+		Some(self.cached_module(dotted_path)?.parsed)
 	}
 	pub fn members_of_module(&self, dotted_path: &str, prefix: &str) -> Vec<ExportedName> {
 		if let Some(exports) = self.exported_names()
@@ -158,17 +167,17 @@ impl Stubs {
 			return cached.clone();
 		}
 		let read = |module: &str| {
-			let read = self.read_from_source(module)?;
+			let read = self.cached_module(module)?;
 			Some((read.parsed, read.provenance, read.package))
 		};
 		let resolved: Arc<[ExportedName]> = exposed_names(dotted_path, &read).into();
 		self.resolved.insert(dotted_path.into(), resolved.clone());
 		resolved
 	}
-	fn read_from_source(&self, dotted_path: &str) -> Option<ReadModule> {
+	fn cached_module(&self, dotted_path: &str) -> Option<ReadModule> {
 		let mounted = self.mounts.generation();
 		if self.mounted.swap(mounted, Ordering::AcqRel) != mounted {
-			self.forget_what_resolved_to_nothing();
+			self.clear_resolution_caches();
 		}
 		if let Some(cached) = self.modules.get(dotted_path) {
 			return Some(cached.clone());
@@ -180,11 +189,11 @@ impl Stubs {
 			self.unresolved.insert(dotted_path.into());
 			return None;
 		};
-		self.retain(dotted_path.into(), read.clone());
+		self.retain_module(dotted_path.into(), read.clone());
 		Some(read)
 	}
-	fn retain(&self, dotted_path: Box<str>, parsed: ReadModule) {
-		self.modules.insert(dotted_path.clone(), parsed);
+	fn retain_module(&self, dotted_path: Box<str>, module: ReadModule) {
+		self.modules.insert(dotted_path.clone(), module);
 		let mut retained = self.retained.lock().unwrap();
 		retained.push_back(dotted_path);
 		while retained.len() > RETAINED_MODULES
@@ -196,15 +205,19 @@ impl Stubs {
 	fn read_module(&self, dotted_path: &str) -> Option<ReadModule> {
 		let version = self.interpreter.version;
 		let from_disk;
-		let (source, package, provenance) = match typeshed().stub(dotted_path, version) {
-			Some(source) => (source, typeshed().is_package(dotted_path), Provenance::Typeshed),
+		let (source, package, provenance) = match embedded_typeshed().available_stub_text(dotted_path, version) {
+			Some(source) => (
+				source,
+				embedded_typeshed().is_package(dotted_path),
+				Provenance::Typeshed,
+			),
 			None => {
 				let path = self.resolve_module(dotted_path)?;
 				from_disk = std::fs::read_to_string(&path).ok()?;
 				(
 					&*from_disk,
 					path.file_stem().is_some_and(|stem| stem == "__init__"),
-					Provenance::of_file(&path),
+					Provenance::from_file_extension(&path),
 				)
 			}
 		};
@@ -225,12 +238,50 @@ impl Stubs {
 	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		(self.mounts.resolve_module(dotted_path))
 			.or_else(|| self.interpreter.resolve_module(dotted_path))
-			.or_else(|| module_file(self.sources.read().unwrap().iter(), dotted_path))
+			.or_else(|| module_file(self.workspace_roots.read().unwrap().iter(), dotted_path))
 	}
 	pub fn declaration_of(&self, dotted_path: &str, name: &str) -> Option<Declared> {
-		let mut visited = HashSet::new();
-		self.trace_declaration(dotted_path, name, &mut visited)
-			.or_else(|| self.trace_declaration("builtins", name, &mut HashSet::new()))
+		fn trace_declaration(
+			stubs: &Stubs,
+			dotted_path: &str,
+			name: &str,
+			visited: &mut HashSet<Arc<str>>,
+		) -> Option<Declared> {
+			if !visited.insert(dotted_path.into()) {
+				return None;
+			}
+			let module = stubs.module(dotted_path)?;
+			if module.symbols.contains_key(name) {
+				return Some(Declared::Symbol {
+					module: dotted_path.into(),
+					name: name.into(),
+				});
+			}
+			for import in &module.imports {
+				match (&import.name, &import.alias) {
+					(Some(imported), alias) if alias.as_deref().unwrap_or(imported) == name => {
+						return trace_declaration(stubs, &import.module, imported, visited).or_else(|| {
+							stubs
+								.module(&qualified_name(&import.module, imported))
+								.map(|_| Declared::Module(qualified_name(&import.module, imported)))
+						});
+					}
+					(None, Some(alias)) if &**alias == name => return Some(Declared::Module(import.module.clone())),
+					(None, None) if import.module.split('.').next() == Some(name) => {
+						return Some(Declared::Module(name.into()));
+					}
+					_ => {}
+				}
+			}
+			for origin in &module.star_imports {
+				if let Some(declared) = trace_declaration(stubs, origin, name, visited) {
+					return Some(declared);
+				}
+			}
+			None
+		}
+		trace_declaration(self, dotted_path, name, &mut HashSet::new())
+			.or_else(|| trace_declaration(self, "builtins", name, &mut HashSet::new()))
 	}
 	pub fn member_of(&self, dotted_path: &str, class: &str, name: &str) -> Option<Box<[Ancestor]>> {
 		self.traced_ancestry(
@@ -241,8 +292,50 @@ impl Stubs {
 		)
 	}
 	pub fn members_of_class(&self, dotted_path: &str, class: &str, prefix: &str) -> Vec<ExportedName> {
+		fn collect_members(
+			stubs: &Stubs,
+			dotted_path: &str,
+			class: &str,
+			prefix: &str,
+			members: &mut Vec<ExportedName>,
+			visited: &mut HashSet<Arc<str>>,
+			bound: &mut HashSet<Arc<str>>,
+		) {
+			let Some((module, name)) = stubs.declaration_of(dotted_path, class).and_then(Declared::symbol) else {
+				return;
+			};
+			if !visited.insert(qualified_name(&module, &name)) {
+				return;
+			}
+			let Some(stub) = stubs.module(&module) else {
+				return;
+			};
+			let Some(declared) = stub.symbols.get(&name).and_then(Symbol::class) else {
+				// TODO: an alias used as a base names a class of its own
+				return;
+			};
+			for (member, symbol) in &declared.members {
+				let Some(kind) = symbol.export_kind() else { continue };
+				if !is_public(member) || !member.starts_with(prefix) || !bound.insert(member.clone()) {
+					continue;
+				}
+				members.push(ExportedName {
+					name: member.clone(),
+					module: module.clone(),
+					kind,
+				});
+			}
+			for base in &declared.bases {
+				let base = match base {
+					TypeExpr::Name(base) | TypeExpr::Generic(base, _) => base,
+					_ => continue,
+				};
+				collect_members(stubs, &module, base, prefix, members, visited, bound);
+			}
+		}
 		let mut members = vec![];
-		self.collect_members(
+		collect_members(
+			self,
 			dotted_path,
 			class,
 			prefix,
@@ -252,47 +345,6 @@ impl Stubs {
 		);
 		members.sort_by(|left, right| left.name.cmp(&right.name));
 		members
-	}
-	fn collect_members(
-		&self,
-		dotted_path: &str,
-		class: &str,
-		prefix: &str,
-		members: &mut Vec<ExportedName>,
-		visited: &mut HashSet<Arc<str>>,
-		bound: &mut HashSet<Arc<str>>,
-	) {
-		let Some(Declared::Symbol { module, name }) = self.declaration_of(dotted_path, class) else {
-			return;
-		};
-		if !visited.insert(qualified_name(&module, &name)) {
-			return;
-		}
-		let Some(stub) = self.module(&module) else {
-			return;
-		};
-		let Some(Symbol::Class(declared)) = stub.symbols.get(&name) else {
-			// TODO: an alias used as a base names a class of its own
-			return;
-		};
-		for (member, symbol) in &declared.members {
-			let Some(kind) = kind_of(symbol) else { continue };
-			if !is_public(member) || !member.starts_with(prefix) || !bound.insert(member.clone()) {
-				continue;
-			}
-			members.push(ExportedName {
-				name: member.clone(),
-				module: module.clone(),
-				kind,
-			});
-		}
-		for base in &declared.bases {
-			let base = match base {
-				TypeExpr::Name(base) | TypeExpr::Generic(base, _) => base,
-				_ => continue,
-			};
-			self.collect_members(&module, base, prefix, members, visited, bound);
-		}
 	}
 	pub fn ancestry(&self, dotted_path: &str, class: &str, ancestor: (&str, &str)) -> Option<Box<[Ancestor]>> {
 		let (module, name) = ancestor;
@@ -304,27 +356,71 @@ impl Stubs {
 		dotted_path: &str,
 		class: &str,
 		key: String,
-		stop: TraceTarget,
+		target: TraceTarget,
 	) -> Option<Box<[Ancestor]>> {
+		fn search_ancestry(
+			stubs: &Stubs,
+			dotted_path: &str,
+			class: &str,
+			target: TraceTarget,
+			mro: &mut Vec<Ancestor>,
+			seen: &mut HashSet<Arc<str>>,
+		) -> bool {
+			let Some((module, class)) = stubs.declaration_of(dotted_path, class).and_then(Declared::symbol) else {
+				return false;
+			};
+			if !seen.insert(qualified_name(&module, &class)) {
+				return false;
+			}
+			let Some(stub) = stubs.module(&module) else {
+				return false;
+			};
+			let Some(declared) = stub.symbols.get(&class).and_then(Symbol::class) else {
+				// TODO: an alias used as a base names a class of its own
+				return false;
+			};
+			let depth = mro.len();
+			mro.push(Ancestor {
+				module: module.clone(),
+				class,
+				base_arguments: Box::default(),
+			});
+			if target.reached_by(&mro[depth], declared) {
+				return true;
+			}
+			for base in &declared.bases {
+				let (base, arguments) = match base {
+					TypeExpr::Name(base) => (base, [].as_slice()),
+					TypeExpr::Generic(base, arguments) => (base, &arguments[..]),
+					_ => continue,
+				};
+				mro[depth].base_arguments = arguments.into();
+				if search_ancestry(stubs, &module, base, target, mro, seen) {
+					return true;
+				}
+				mro.truncate(depth + 1);
+			}
+			mro.truncate(depth);
+			false
+		}
 		let key: Box<str> = key.into();
 		if let Some(cached) = self.members.get(&key) {
 			return cached.clone();
 		}
 		let mut mro = vec![];
-		let found = self
-			.trace(dotted_path, class, stop, &mut mro, &mut HashSet::new())
+		let found = search_ancestry(self, dotted_path, class, target, &mut mro, &mut HashSet::new())
 			.then(|| mro.into_boxed_slice());
 		self.members.insert(key, found.clone());
 		found
 	}
 	pub fn type_parameters(&self, dotted_path: &str, class: &str) -> Box<[Arc<str>]> {
-		let Some(Declared::Symbol { module, name }) = self.declaration_of(dotted_path, class) else {
+		let Some((module, name)) = self.declaration_of(dotted_path, class).and_then(Declared::symbol) else {
 			return Box::default();
 		};
 		let Some(stub) = self.module(&module) else {
 			return Box::default();
 		};
-		let Some(Symbol::Class(declared)) = stub.symbols.get(&name) else {
+		let Some(declared) = stub.symbols.get(&name).and_then(Symbol::class) else {
 			return Box::default();
 		};
 		let parameterized = declared.bases.iter().find_map(|base| match base {
@@ -354,97 +450,12 @@ impl Stubs {
 			}
 		}
 	}
-	pub fn declares_class(&self, module: &str, name: &str) -> bool {
-		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
-			return false;
-		};
-		self.module(&module)
-			.is_some_and(|stub| matches!(stub.symbols.get(&name), Some(Symbol::Class(_))))
-	}
 	pub fn declares_type_var(&self, module: &str, name: &str) -> bool {
-		let Some(Declared::Symbol { module, name }) = self.declaration_of(module, name) else {
+		let Some((module, name)) = self.declaration_of(module, name).and_then(Declared::symbol) else {
 			return false;
 		};
 		self.module(&module)
-			.is_some_and(|stub| matches!(stub.symbols.get(&name), Some(Symbol::TypeVar(_))))
-	}
-	fn trace(
-		&self,
-		dotted_path: &str,
-		class: &str,
-		stop: TraceTarget,
-		mro: &mut Vec<Ancestor>,
-		seen: &mut HashSet<Arc<str>>,
-	) -> bool {
-		let Some(Declared::Symbol { module, name: class }) = self.declaration_of(dotted_path, class) else {
-			return false;
-		};
-		if !seen.insert(qualified_name(&module, &class)) {
-			return false;
-		}
-		let Some(stub) = self.module(&module) else {
-			return false;
-		};
-		let Some(Symbol::Class(declared)) = stub.symbols.get(&class) else {
-			// TODO: an alias used as a base names a class of its own
-			return false;
-		};
-		let depth = mro.len();
-		mro.push(Ancestor {
-			module: module.clone(),
-			class,
-			base_arguments: Box::default(),
-		});
-		if stop.matches(&mro[depth], declared) {
-			return true;
-		}
-		for base in &declared.bases {
-			let (base, arguments) = match base {
-				TypeExpr::Name(base) => (base, [].as_slice()),
-				TypeExpr::Generic(base, arguments) => (base, &arguments[..]),
-				_ => continue,
-			};
-			mro[depth].base_arguments = arguments.into();
-			if self.trace(&module, base, stop, mro, seen) {
-				return true;
-			}
-			mro.truncate(depth + 1);
-		}
-		mro.truncate(depth);
-		false
-	}
-	fn trace_declaration(&self, dotted_path: &str, name: &str, visited: &mut HashSet<Arc<str>>) -> Option<Declared> {
-		if !visited.insert(dotted_path.into()) {
-			return None;
-		}
-		let module = self.module(dotted_path)?;
-		if module.symbols.contains_key(name) {
-			return Some(Declared::Symbol {
-				module: dotted_path.into(),
-				name: name.into(),
-			});
-		}
-		for import in &module.imports {
-			match (&import.name, &import.alias) {
-				(Some(imported), alias) if alias.as_deref().unwrap_or(imported) == name => {
-					return self.trace_declaration(&import.module, imported, visited).or_else(|| {
-						self.module(&qualified_name(&import.module, imported))
-							.map(|_| Declared::Module(qualified_name(&import.module, imported)))
-					});
-				}
-				(None, Some(alias)) if &**alias == name => return Some(Declared::Module(import.module.clone())),
-				(None, None) if import.module.split('.').next() == Some(name) => {
-					return Some(Declared::Module(name.into()));
-				}
-				_ => {}
-			}
-		}
-		for origin in &module.star_imports {
-			if let Some(declared) = self.trace_declaration(origin, name, visited) {
-				return Some(declared);
-			}
-		}
-		None
+			.is_some_and(|stub| stub.symbols.get(&name).is_some_and(Symbol::is_type_variable))
 	}
 }
 
@@ -479,8 +490,8 @@ mod tests {
 	use super::*;
 	use crate::Discovery;
 
-	fn stubs() -> Stubs {
-		let executable = Interpreter::discover(Discovery {
+	fn local_python_stubs() -> Stubs {
+		let executable = Interpreter::discover_executable(Discovery {
 			root: Some(Path::new(".")),
 			..Default::default()
 		})
@@ -492,7 +503,7 @@ mod tests {
 			Some(std::path::PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim()))
 		})
 		.expect("no interpreter to probe");
-		Stubs::new(Interpreter::probe(&executable).unwrap(), Arc::default())
+		Stubs::new(Interpreter::probe_executable(&executable).unwrap(), Arc::default())
 	}
 
 	fn symbol(stubs: &Stubs, module: &str, name: &str) -> Option<Arc<str>> {
@@ -504,7 +515,7 @@ mod tests {
 
 	#[test]
 	fn follows_an_import_to_the_declaring_module() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(symbol(&stubs, "datetime", "ClassVar").as_deref(), Some("typing"));
 		assert_eq!(symbol(&stubs, "datetime", "struct_time").as_deref(), Some("time"));
 		assert_eq!(symbol(&stubs, "datetime", "datetime").as_deref(), Some("datetime"));
@@ -513,7 +524,7 @@ mod tests {
 
 	#[test]
 	fn follows_a_star_import() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(symbol(&stubs, "os.path", "sep").as_deref(), Some("posixpath"));
 		assert_eq!(
 			symbol(&stubs, "collections.abc", "Sequence").as_deref(),
@@ -524,7 +535,7 @@ mod tests {
 
 	#[test]
 	fn follows_a_relative_star_import() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(
 			symbol(&stubs, "asyncio", "AbstractEventLoop").as_deref(),
 			Some("asyncio.events"),
@@ -540,14 +551,14 @@ mod tests {
 
 	#[test]
 	fn falls_back_to_builtins() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(symbol(&stubs, "datetime", "int").as_deref(), Some("builtins"));
 		assert_eq!(symbol(&stubs, "posixpath", "str").as_deref(), Some("builtins"));
 	}
 
 	#[test]
 	fn resolves_a_bound_module_as_a_module() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(
 			stubs.declaration_of("datetime", "sys"),
 			Some(Declared::Module("sys".into()))
@@ -556,12 +567,12 @@ mod tests {
 
 	#[test]
 	fn gives_up_on_an_unknown_name_without_looping() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(stubs.declaration_of("os.path", "definitely_not_declared"), None);
 		assert_eq!(stubs.declaration_of("not_a_module", "anything"), None);
 	}
 
-	fn member(stubs: &Stubs, module: &str, class: &str, name: &str) -> Option<TypeExpr> {
+	fn member_declared_type(stubs: &Stubs, module: &str, class: &str, name: &str) -> Option<TypeExpr> {
 		let mro = stubs.member_of(module, class, name)?;
 		let ancestor = mro.last().unwrap();
 		let stub = stubs.module(&ancestor.module).unwrap();
@@ -573,7 +584,7 @@ mod tests {
 
 	#[test]
 	fn lists_the_members_a_class_inherits() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		let names = |module, class, prefix: &str| {
 			(stubs.members_of_class(module, class, prefix).into_iter())
 				.map(|member| member.name.to_string())
@@ -604,13 +615,13 @@ mod tests {
 
 	#[test]
 	fn reads_a_member_of_a_class() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(
-			member(&stubs, "datetime", "date", "year"),
+			member_declared_type(&stubs, "datetime", "date", "year"),
 			Some(TypeExpr::Name("int".into()))
 		);
 		assert_eq!(
-			member(&stubs, "datetime", "date", "min"),
+			member_declared_type(&stubs, "datetime", "date", "min"),
 			Some(TypeExpr::Generic(
 				"ClassVar".into(),
 				Box::new([TypeExpr::Name("date".into())])
@@ -621,14 +632,14 @@ mod tests {
 
 	#[test]
 	fn inherits_a_member_from_a_base() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(
 			ancestors(&stubs, "datetime", "datetime", "year"),
 			["datetime.datetime", "datetime.date"],
 			"datetime declares no year; it comes from date"
 		);
 		assert_eq!(
-			member(&stubs, "builtins", "bool", "numerator"),
+			member_declared_type(&stubs, "builtins", "bool", "numerator"),
 			Some(TypeExpr::Name("int".into())),
 			"bool inherits int's numerator property"
 		);
@@ -641,7 +652,7 @@ mod tests {
 
 	#[test]
 	fn carries_each_hop_base_arguments() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		let mro = stubs.member_of("collections", "Counter", "get").unwrap();
 		assert_eq!(
 			mro.iter().map(|ancestor| &*ancestor.class).collect::<Vec<_>>(),
@@ -657,7 +668,7 @@ mod tests {
 
 	#[test]
 	fn walks_to_a_named_ancestor() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		let hops = |class, target| {
 			stubs
 				.ancestry("builtins", class, ("typing", target))
@@ -686,7 +697,7 @@ mod tests {
 
 	#[test]
 	fn reads_the_type_parameters_of_a_class() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert_eq!(&*stubs.type_parameters("builtins", "list"), ["_T".into()]);
 		assert_eq!(
 			&*stubs.type_parameters("builtins", "dict"),
@@ -703,9 +714,9 @@ mod tests {
 
 	#[test]
 	fn forgets_the_modules_it_read_first() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		let mut read = vec![];
-		for module in typeshed().modules().map(String::from) {
+		for module in embedded_typeshed().modules().map(String::from) {
 			if read.len() > RETAINED_MODULES && stubs.modules.len() == RETAINED_MODULES {
 				break;
 			}
@@ -780,7 +791,7 @@ mod tests {
 
 	#[test]
 	fn resolves_the_members_of_a_module_the_index_skipped() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		let names = |module, prefix| {
 			(stubs.members_of_module(module, prefix).into_iter())
 				.map(|entry| entry.name.to_string())
@@ -798,7 +809,7 @@ mod tests {
 
 	#[test]
 	fn caches_each_module_once() {
-		let stubs = stubs();
+		let stubs = local_python_stubs();
 		assert!(stubs.module("datetime").is_some());
 		assert!(stubs.module("datetime").is_some());
 		assert!(stubs.module("not_a_module").is_none());

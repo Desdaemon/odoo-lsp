@@ -33,8 +33,28 @@ pub struct Model {
 
 #[derive(Clone, Debug)]
 pub enum ModelType {
-	Base { name: ImStr, ancestors: Vec<ImStr> },
+	Base {
+		name: ImStr,
+		ancestors: Vec<ImStr>,
+		storage: Storage,
+	},
 	Inherit(Vec<ImStr>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Storage {
+	#[default]
+	Table,
+	Abstract,
+}
+
+impl Storage {
+	pub fn relies_on_inheritors(self) -> bool {
+		match self {
+			Storage::Table => false,
+			Storage::Abstract => true,
+		}
+	}
 }
 
 impl ModelType {
@@ -43,7 +63,7 @@ impl ModelType {
 	#[cfg(test)]
 	pub fn splay(&self) -> (Option<&str>, &[&str]) {
 		match self {
-			Self::Base { name, ancestors } => (
+			Self::Base { name, ancestors, .. } => (
 				Some(name.as_str()),
 				Box::leak(ancestors.iter().map(|a| a.as_str()).collect::<Box<[_]>>()),
 			),
@@ -69,6 +89,7 @@ pub struct ModelEntry {
 	pub base: Option<ModelLocation>,
 	pub descendants: Vec<ModelLocation>,
 	pub ancestors: Vec<ModelName>,
+	pub storage: Storage,
 	pub fields: Option<HashMap<Symbol<Field>, Arc<Field>>>,
 	pub methods: Option<HashMap<Symbol<Method>, Arc<Method>>>,
 	pub properties_by_prefix: qp_trie::Trie<&'static [u8], PropertyKind>,
@@ -107,10 +128,10 @@ pub enum MethodKind {
 }
 
 impl MethodKind {
-	fn merged(self, other: Self) -> Self {
-		match (self, other) {
+	fn merge(self, incoming: Self) -> Self {
+		match (self, incoming) {
 			(MethodKind::Method, MethodKind::Method) => MethodKind::Method,
-			_ => MethodKind::Property,
+			(MethodKind::Property, _) | (_, MethodKind::Property) => MethodKind::Property,
 		}
 	}
 }
@@ -256,7 +277,7 @@ impl Method {
 	}
 	pub fn merge(self: &mut Arc<Self>, other: &Self) {
 		let self_ = Arc::make_mut(self);
-		self_.kind = self_.kind.merged(other.kind);
+		self_.kind = self_.kind.merge(other.kind);
 		if other.docstring.is_some() {
 			self_.docstring = other.docstring.clone();
 		}
@@ -438,12 +459,17 @@ impl ModelIndex {
 			.expect(format_loc!("unable to acquire write lock now"));
 		for item in items {
 			match &item.type_ {
-				ModelType::Base { name: base, ancestors } => {
+				ModelType::Base {
+					name: base,
+					ancestors,
+					storage,
+				} => {
 					let name = _I(base).into();
 					by_prefix.insert(base.clone(), name);
 					let mut entry = self.entry(name).or_default();
 					entry.properties_outdated = true;
 					if entry.base.is_none() || replace {
+						entry.storage = *storage;
 						entry.base = Some(ModelLocation(
 							MinLoc {
 								path,
@@ -476,7 +502,7 @@ impl ModelIndex {
 					if replace {
 						for inherit in inherits {
 							let Some(inherit) = _G(inherit) else { continue };
-							update_entry(self, &inherit, |entry| {
+							with_entry_mut(self, &inherit, |entry| {
 								entry.properties_outdated = true;
 								entry.descendants.retain(|loc| loc.0.path != path)
 							});
@@ -507,7 +533,7 @@ impl ModelIndex {
 			return self.get(&model);
 		};
 		match docstring_at(&location) {
-			Ok(docstring) => _ = update_entry(self, &model, |entry| entry.docstring = Some(docstring)),
+			Ok(docstring) => _ = with_entry_mut(self, &model, |entry| entry.docstring = Some(docstring)),
 			Err(err) => error!("resolving details: {err}"),
 		}
 		self.get(&model)
@@ -786,7 +812,7 @@ impl ModelIndex {
 					let method = old_method.get_mut();
 					method.add_override(location, top_level_scope, !calls_super);
 					let method = Arc::make_mut(method);
-					method.kind = method.kind.merged(kind);
+					method.kind = method.kind.merge(kind);
 					if parameters.is_some() && (!calls_super || method.arguments.is_none()) {
 						method.arguments = parameters;
 					}

@@ -1285,7 +1285,8 @@ impl Index {
 				}
 				Ok(Token::Attribute { local, value, .. })
 					if matches!(tag, Some(Tag::Record | Tag::Template | Tag::Menuitem))
-						&& local == "id" && value.range().contains_end(offset_at_cursor) =>
+						&& local == "id"
+						&& value.range().contains_end(offset_at_cursor) =>
 				{
 					ref_at_cursor = Some((value.as_str(), value.range()));
 					ref_kind = Some(RefKind::Id);

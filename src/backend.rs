@@ -152,7 +152,7 @@ impl Document {
 			setup: Default::default(),
 		}
 	}
-	pub fn apply(&mut self, changes: &[TextDocumentContentChangeEvent]) {
+	pub fn apply_content_changes(&mut self, changes: &[TextDocumentContentChangeEvent]) {
 		for change in changes {
 			let Some(range) = change.range else {
 				self.rope = Rope::from_str(&change.text);
@@ -228,7 +228,7 @@ impl Backend {
 	#[instrument(skip_all, ret)]
 	pub async fn on_change(&self, params: TextDocumentItem) -> anyhow::Result<()> {
 		let split_uri = params.uri.path().as_str().rsplit_once('.');
-		let rope = update_entry(&self.documents, params.uri.path().as_str(), |document| {
+		let rope = with_entry_mut(&self.documents, params.uri.path().as_str(), |document| {
 			match &params.text {
 				Text::Full(full) => {
 					document.rope = ropey::Rope::from_str(full);
@@ -265,11 +265,11 @@ impl Backend {
 						&mut diagnostics,
 						self.editor_strictness(&file_path),
 					);
-					update_entry(&self.documents, document_path, |document| {
+					with_entry_mut(&self.documents, document_path, |document| {
 						document.diagnostics_cache = diagnostics
 					});
 				} else {
-					update_entry(&self.documents, document_path, |document| {
+					with_entry_mut(&self.documents, document_path, |document| {
 						document.damage_zone = params.text.damage_zone(old_rope.as_ref(), document.damage_zone.take())
 					});
 				}
@@ -281,7 +281,7 @@ impl Backend {
 					let file_path = params.uri.to_file_path().unwrap();
 					let mut diagnostics = vec![];
 					self.diagnose_xml(&file_path, slice, &mut diagnostics);
-					update_entry(&self.documents, params.uri.path().as_str(), |document| {
+					with_entry_mut(&self.documents, params.uri.path().as_str(), |document| {
 						document.diagnostics_cache = diagnostics
 					});
 				}
@@ -597,7 +597,7 @@ impl BackendInner {
 			venv: python.venv.as_deref().map(Path::new),
 			root,
 		};
-		let Some(executable) = Interpreter::discover(discovery) else {
+		let Some(executable) = Interpreter::discover_executable(discovery) else {
 			if self.index.stubs.get().is_none() {
 				warn!("No Python interpreter found; set python.venv to enable stub analysis");
 			}
@@ -616,7 +616,7 @@ impl BackendInner {
 			}
 			return;
 		}
-		match Interpreter::probe(executable) {
+		match Interpreter::probe_executable(executable) {
 			Ok(interpreter) => {
 				info!(
 					"Python {}.{} on {} at {}",
@@ -660,7 +660,6 @@ impl BackendInner {
 			self.workspaces.remove(Path::new(root));
 		}
 	}
-
 }
 
 // Helpers that can be scoped to Index and independently testable.
@@ -1384,13 +1383,10 @@ impl Index {
 			}),
 		}))
 	}
-	pub fn jump_def_declaration(&self, module: &str, name: Option<&str>) -> Option<Location> {
-		let Some(name) = name else {
-			return self.jump_def_module(module);
-		};
+	pub fn jump_def_declaration(&self, module: &str, name: &str) -> Option<Location> {
 		(self.jump_def_symbol(module, name)).or_else(|| self.jump_def_module(&format!("{module}.{name}")))
 	}
-	fn jump_def_module(&self, module: &str) -> Option<Location> {
+	pub fn jump_def_module(&self, module: &str) -> Option<Location> {
 		let path = self.resolve_py_module(module)?;
 		Some(Location {
 			uri: Uri::from_file_path(&path)?,
@@ -1598,8 +1594,8 @@ fn input_edits(old_rope: Rope, deltas: &[TextDocumentContentChangeEvent]) -> any
 		let chars: CharRange = rope_conv(range, replayed.slice(..));
 		let start = replayed.char_to_byte_idx(chars.start.0);
 		let old_end = replayed.char_to_byte_idx(chars.end.0);
-		let start_position = point_of(replayed.slice(..), start);
-		let old_end_position = point_of(replayed.slice(..), old_end);
+		let start_position = point_at_byte(replayed.slice(..), start);
+		let old_end_position = point_at_byte(replayed.slice(..), old_end);
 		replayed.remove(chars.erase());
 		replayed.insert(chars.start.0, &change.text);
 		let new_end = start + change.text.len();
@@ -1609,13 +1605,13 @@ fn input_edits(old_rope: Rope, deltas: &[TextDocumentContentChangeEvent]) -> any
 			new_end_byte: new_end,
 			start_position,
 			old_end_position,
-			new_end_position: point_of(replayed.slice(..), new_end),
+			new_end_position: point_at_byte(replayed.slice(..), new_end),
 		});
 	}
 	Ok(edits)
 }
 
-fn point_of(rope: RopeSlice<'_>, byte: usize) -> Point {
+fn point_at_byte(rope: RopeSlice<'_>, byte: usize) -> Point {
 	let row = rope.byte_to_line_idx(byte, LINE_TYPE);
 	Point {
 		row,

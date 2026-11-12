@@ -19,8 +19,8 @@ use crate::prelude::*;
 
 use crate::analyze::{
 	Access, Binding, DOTTED_GROUPBY, Declaration, FieldArgument, FieldSite, ReifiedClass, SourceNames, StubSignature,
-	Type, TypeId, aggregate_spec, declaration_at, declaration_named, declaration_of, member_declaration,
-	method_signatures, resolved_declaration, type_cache,
+	Type, TypeId, declaration_at, declaration_named, declaration_of, member_declaration, method_signatures,
+	parse_aggregate_spec, resolved_declaration, type_cache,
 };
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind};
@@ -34,7 +34,7 @@ mod inlay_hints;
 mod site;
 
 use imports::ImportSite;
-use site::{CursorContext, context_at};
+use site::{CursorSite, cursor_site_at_offset};
 
 #[cfg(test)]
 mod tests;
@@ -209,8 +209,8 @@ impl BackendInner {
 		names: &'a SourceNames,
 	) -> Option<DeclaredName<'a, 'a>> {
 		let offset = referenced_identifier(needle)?.end_byte().checked_sub(1)?;
-		match context_at(offset, root, contents)? {
-			CursorContext::Import {
+		match cursor_site_at_offset(offset, root, contents)? {
+			CursorSite::Import {
 				site,
 				replaced,
 				alias: None,
@@ -218,10 +218,8 @@ impl BackendInner {
 			} => Some(DeclaredName::Qualified(Cow::Owned(imported_qualified_name(
 				&site, replaced, offset, contents,
 			)?))),
-			CursorContext::Import {
-				alias: Some(alias), ..
-			} => self.identifier_declaration(alias, contents, names),
-			CursorContext::Attribute { receiver, member, .. } => {
+			CursorSite::Import { alias: Some(alias), .. } => self.identifier_declaration(alias, contents, names),
+			CursorSite::Attribute { receiver, member, .. } => {
 				let path = dotted_name(receiver, contents);
 				match self.receiver_of(receiver, path, root, contents, names)? {
 					Receiver::Module { module, import: None } => {
@@ -233,9 +231,9 @@ impl BackendInner {
 					Receiver::Module { import: Some(_), .. } | Receiver::Model(_) => None,
 				}
 			}
-			CursorContext::Name { name, .. } => self.identifier_declaration(name, contents, names),
+			CursorSite::Name { name, .. } => self.identifier_declaration(name, contents, names),
 			// TODO: a keyword argument names the parameter it binds
-			CursorContext::Call { .. } => None,
+			CursorSite::Call { .. } => None,
 		}
 	}
 	fn identifier_declaration<'a>(
@@ -298,8 +296,8 @@ impl BackendInner {
 		contents: &'out str,
 		names: &'out SourceNames,
 	) -> Option<ResolvedSite<'out>> {
-		match context_at(offset, file, contents)? {
-			CursorContext::Import {
+		match cursor_site_at_offset(offset, file, contents)? {
+			CursorSite::Import {
 				site,
 				needle,
 				replaced,
@@ -310,7 +308,7 @@ impl BackendInner {
 				replaced,
 				alias,
 			}),
-			CursorContext::Call {
+			CursorSite::Call {
 				callee,
 				needle,
 				replaced,
@@ -319,38 +317,40 @@ impl BackendInner {
 				needle,
 				replaced,
 			}),
-			CursorContext::Name { name, needle } => Some(ResolvedSite::Identifier {
+			CursorSite::Name { name, needle } => Some(ResolvedSite::Identifier {
 				needle: needle?,
 				replaced: name.byte_range(),
 			}),
-			CursorContext::Attribute {
+			CursorSite::Attribute {
 				receiver,
 				member,
 				replaced,
-			} => Some(match self.receiver_of(receiver, dotted_name(receiver, contents), root, contents, names) {
-				Some(Receiver::Model(model)) => ResolvedSite::ModelMember {
-					model,
-					member,
-					replaced,
+			} => Some(
+				match self.receiver_of(receiver, dotted_name(receiver, contents), root, contents, names) {
+					Some(Receiver::Model(model)) => ResolvedSite::ModelMember {
+						model,
+						member,
+						replaced,
+					},
+					Some(Receiver::Module { module, import }) => ResolvedSite::ModuleMember {
+						module,
+						import,
+						member,
+						replaced,
+					},
+					Some(Receiver::Value(value)) => ResolvedSite::ValueMember {
+						value,
+						member,
+						replaced,
+					},
+					None => return None,
 				},
-				Some(Receiver::Module { module, import }) => ResolvedSite::ModuleMember {
-					module,
-					import,
-					member,
-					replaced,
-				},
-				Some(Receiver::Value(value)) => ResolvedSite::ValueMember {
-					value,
-					member,
-					replaced,
-				},
-				None => return None,
-			}),
+			),
 		}
 	}
 }
 
-/// Derived from [CursorContext], these are general cases that used to
+/// Derived from [CursorSite], these are general cases that used to
 /// belong to [PyCompletions] but now expanded to general statements,
 /// and are of interest to the user.
 enum ResolvedSite<'out> {
@@ -400,7 +400,8 @@ fn markdown_hover(value: String, range: Range) -> Hover {
 fn receiver_before<'node>(root: Node<'node>, dot: usize) -> Option<Node<'node>> {
 	let before_dot = dot.checked_sub(1)?;
 	let mut receiver = root.named_descendant_for_byte_range(before_dot, before_dot)?;
-	while let Some(outer) = (receiver.parent()).filter(|outer| outer.end_byte() <= dot && is_receiver_expression(outer)) {
+	while let Some(outer) = (receiver.parent()).filter(|outer| outer.end_byte() <= dot && is_receiver_expression(outer))
+	{
 		receiver = outer;
 	}
 	// tree-sitter reads a dotted name across lines, which Python does not allow
@@ -412,11 +413,14 @@ fn is_receiver_expression(node: &Node) -> bool {
 		node.kind(),
 		"attribute"
 			| "subscript"
-			| "call" | "string"
+			| "call"
+			| "string"
 			| "concatenated_string"
-			| "list" | "set"
+			| "list"
+			| "set"
 			| "dictionary"
-			| "tuple" | "parenthesized_expression"
+			| "tuple"
+			| "parenthesized_expression"
 	)
 }
 
@@ -476,7 +480,7 @@ pub enum MappedSite {
 }
 
 impl MappedSite {
-	pub(crate) fn expects(&self) -> PropertyKind {
+	pub(crate) fn expected_property_kind(&self) -> PropertyKind {
 		match self {
 			MappedSite::MethodName => PropertyKind::Method,
 			MappedSite::Argument | MappedSite::FieldPath | MappedSite::FieldName => PropertyKind::Field,
@@ -495,7 +499,7 @@ struct Mapped<'text> {
 impl Backend {
 	pub async fn did_save_python(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
 		let path = uri.to_file_path().unwrap();
-		let (zone, rope) = update_entry(&self.documents, uri.path().as_str(), |document| {
+		let (zone, rope) = with_entry_mut(&self.documents, uri.path().as_str(), |document| {
 			(document.damage_zone.take(), document.rope.clone())
 		})
 		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
@@ -513,8 +517,14 @@ impl Backend {
 				.diagnostics_cache
 				.clone();
 			let strictness = self.editor_strictness(&file_path);
-			self.diagnose_python(file_path.to_str().unwrap(), rope.slice(..), zone, &mut diags, strictness);
-			update_entry(&self.documents, uri.path().as_str(), |document| {
+			self.diagnose_python(
+				file_path.to_str().unwrap(),
+				rope.slice(..),
+				zone,
+				&mut diags,
+				strictness,
+			);
+			with_entry_mut(&self.documents, uri.path().as_str(), |document| {
 				document.diagnostics_cache = diags.clone();
 			});
 			self.client.publish_diagnostics(uri, diags, None).await;
@@ -550,6 +560,8 @@ impl BackendInner {
 		let (models, config_parameters) = index_models_with_config_parameters(&text)?;
 		let path = PathSymbol::strip_root(root, path);
 		self.index.models.append(path, true, &models);
+		self.index.mixin_gaps_cache.clear();
+		self.index.mixin_definitions_cache.clear();
 		self.index.remove_config_parameters_of_path(path);
 		self.index.insert_config_parameters(
 			config_parameters
@@ -558,9 +570,9 @@ impl BackendInner {
 		);
 		for model in models {
 			match model.type_ {
-				ModelType::Base { name, ancestors } => {
+				ModelType::Base { name, ancestors, .. } => {
 					let model_key = _G(&name).unwrap();
-					update_entry(&self.index.models, &model_key, |entry| {
+					with_entry_mut(&self.index.models, &model_key, |entry| {
 						entry
 							.ancestors
 							.extend(ancestors.into_iter().map(|sym| ModelName::from(_I(&sym))));
@@ -658,14 +670,15 @@ impl BackendInner {
 					range.end = range.start + granularity;
 				}
 				let spec = root.descendant_for_byte_range(range.start, range.start)?;
-				single_field = !DOTTED_GROUPBY.allows(self.index.series_enclosing(spec, contents));
+				single_field = !(self.index.series_enclosing(spec, contents))
+					.is_none_or(|series| DOTTED_GROUPBY.available_in_series(series));
 			}
 			FieldArgument::Aggregate => {
 				single_field = true;
 				if needle == "__count" {
 					return None;
 				}
-				let (_, field, _) = aggregate_spec(needle);
+				let (_, field, _) = parse_aggregate_spec(needle);
 				let at = needle.rfind(field)?;
 				range = range.start + at..range.start + at + field.len();
 				needle = field;
@@ -900,7 +913,7 @@ impl BackendInner {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		let names = SourceNames::of(&contents);
+		let names = SourceNames::parse(&contents);
 		match self.resolved_site_at(offset, root_node, root, &contents, &names) {
 			Some(ResolvedSite::ModelMember { model, member, .. }) => {
 				return self.index.jump_def_property_name(member, model);
@@ -1126,7 +1139,7 @@ impl BackendInner {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		let names = SourceNames::of(&contents);
+		let names = SourceNames::parse(&contents);
 		match some!(self.resolved_site_at(offset, root_node, root, &contents, &names)) {
 			ResolvedSite::ModelMember { model, member, .. } => self.index.method_references(member, model),
 			ResolvedSite::ImportedName { .. }
@@ -1330,7 +1343,7 @@ impl BackendInner {
 				}
 			}
 		}
-		let names = SourceNames::of(&contents);
+		let names = SourceNames::parse(&contents);
 		match self.resolved_site_at(offset, ast.root_node(), root, &contents, &names) {
 			Some(ResolvedSite::ModelMember {
 				model,
@@ -1365,10 +1378,10 @@ impl BackendInner {
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());
-		if matches!(
-			referenced_identifier(needle).and_then(|name| context_at(name.end_byte() - 1, root, &contents)),
-			Some(CursorContext::Import { alias: None, .. })
-		) {
+		if referenced_identifier(needle)
+			.and_then(|name| cursor_site_at_offset(name.end_byte() - 1, root, &contents))
+			.is_some_and(|site| site.is_unaliased_import())
+		{
 			return Ok(self.declared_hover(needle, root, &contents, lsp_range));
 		}
 		let Some((type_, scope)) =
@@ -1450,12 +1463,12 @@ impl BackendInner {
 				if let Some(signed) = self.stub_signature_help(tid, arity, active_parameter) {
 					return Ok(Some(signed));
 				}
-				if !matches!(type_cache().resolve(tid), Type::Callable(_)) {
+				if !type_cache().resolve(tid).is_callable() {
 					return Ok(None);
 				}
 			}
-			let overloads = some!(self.declared_at(callee, ast.root_node(), &contents));
-			return Ok(Some(help_of(overloads, arity, active_parameter)));
+			let overloads = some!(self.declared_signatures_at(callee, ast.root_node(), &contents));
+			return Ok(Some(signature_help_of(overloads, arity, active_parameter)));
 		};
 		let method_key = some!(_G(&method));
 		let rtype = (self.index).eval_method_rtype(method_key.into(), model_key.into(), None);
@@ -1509,7 +1522,11 @@ impl BackendInner {
 		arity: usize,
 		active_parameter: Option<u32>,
 	) -> Option<SignatureHelp> {
-		Some(help_of(self.callee_overloads(callee)?, arity, active_parameter))
+		Some(signature_help_of(
+			self.callee_overloads(callee)?,
+			arity,
+			active_parameter,
+		))
 	}
 	fn callee_overloads(&self, callee: TypeId) -> Option<Vec<StubSignature>> {
 		let stubs = self.index.stubs.get()?;
@@ -1538,8 +1555,8 @@ impl BackendInner {
 			| Type::Value => None,
 		}
 	}
-	fn declared_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
-		let names = SourceNames::of(contents);
+	fn declared_signatures_at(&self, needle: Node, root: Node, contents: &str) -> Option<Vec<StubSignature>> {
+		let names = SourceNames::parse(contents);
 		let declaration = match self.declared_name(needle, root, contents, &names)? {
 			DeclaredName::Qualified(qualified_name) => declaration_of(self.index.stubs.get()?, &qualified_name)?,
 			DeclaredName::Declared(declared) => declaration_at(contents, declared)?,
@@ -1577,16 +1594,16 @@ impl BackendInner {
 	fn qualified_location(&self, qualified_name: &str) -> Option<Location> {
 		let stubs = self.index.stubs.get()?;
 		match resolved_declaration(stubs, qualified_name) {
-			Some(Declared::Module(module)) => self.index.jump_def_declaration(&module, None),
-			Some(Declared::Symbol { module, name }) => self.index.jump_def_declaration(&module, Some(&name)),
+			Some(Declared::Module(module)) => self.index.jump_def_module(&module),
+			Some(Declared::Symbol { module, name }) => self.index.jump_def_declaration(&module, &name),
 			None => {
 				let (module, name) = qualified_name.rsplit_once('.')?;
-				self.index.jump_def_declaration(module, Some(name))
+				self.index.jump_def_declaration(module, name)
 			}
 		}
 	}
 	fn declared_hover(&self, needle: Node, root: Node, contents: &str, range: Range) -> Option<Hover> {
-		let names = SourceNames::of(contents);
+		let names = SourceNames::parse(contents);
 		let value = match self.declared_name(needle, root, contents, &names)? {
 			DeclaredName::Qualified(qualified_name) => self.index.declared_docstring(&qualified_name)?,
 			DeclaredName::Declared(declared) => rendered_declaration(declaration_at(contents, declared)?)?,
@@ -1936,7 +1953,7 @@ fn extract_comodel_name<'tree>(captures: &[QueryCapture<'tree>], contents: &str)
 	None
 }
 
-fn help_of(overloads: Vec<StubSignature>, arity: usize, active_parameter: Option<u32>) -> SignatureHelp {
+fn signature_help_of(overloads: Vec<StubSignature>, arity: usize, active_parameter: Option<u32>) -> SignatureHelp {
 	let active_signature = overloads
 		.iter()
 		.position(|overload| overload.parameters.len() == arity)
@@ -1944,14 +1961,14 @@ fn help_of(overloads: Vec<StubSignature>, arity: usize, active_parameter: Option
 	SignatureHelp {
 		signatures: overloads
 			.into_iter()
-			.map(|overload| signature_of(overload, active_parameter))
+			.map(|overload| signature_information_of(overload, active_parameter))
 			.collect(),
 		active_signature: Some(active_signature as _),
 		active_parameter: None,
 	}
 }
 
-fn signature_of(overload: StubSignature, active_parameter: Option<u32>) -> SignatureInformation {
+fn signature_information_of(overload: StubSignature, active_parameter: Option<u32>) -> SignatureInformation {
 	SignatureInformation {
 		parameters: Some(
 			overload

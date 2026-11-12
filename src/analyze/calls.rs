@@ -3,8 +3,6 @@ use std::borrow::Cow;
 use scopeguard::defer;
 use tree_sitter::Node;
 
-use python_stubs::Declared;
-
 use super::{
 	Access, Binding, DictKey, EVALUATING_FUNCTIONS, FunctionParam, Index, PrepareCallScopeError, Properties, Scope,
 	Type, TypeId, class, function_parameters, recordset_call, stub_types,
@@ -32,7 +30,7 @@ pub(super) fn call_argument<'out>(call: Node<'out>, position: usize, name: &str,
 	None
 }
 
-pub(super) fn string_items<'out>(node: Node<'_>, contents: &'out str) -> Vec<&'out str> {
+pub(super) fn string_literal_contents<'out>(node: Node<'_>, contents: &'out str) -> Vec<&'out str> {
 	if let Some(single) = dig!(node, string_content[1]) {
 		return vec![&contents[single.byte_range()]];
 	}
@@ -52,7 +50,7 @@ pub enum Aggregate {
 	Recordset,
 }
 
-pub fn aggregate_spec(spec: &str) -> (&str, &str, Option<Aggregate>) {
+pub fn parse_aggregate_spec(spec: &str) -> (&str, &str, Option<Aggregate>) {
 	let Some((alias, applied)) = spec.split_once(':') else {
 		return (spec, spec, Some(Aggregate::Unchanged));
 	};
@@ -138,7 +136,7 @@ impl Index {
 		if let Some(returns) = stub_types::eval_declared_rtype(self.stubs.get()?, &qualified_name, &arguments) {
 			return Some(_T!(returns));
 		}
-		self.eval_sourced_call(&qualified_name, call, scope, contents)
+		self.eval_imported_function_call(&qualified_name, call, scope, contents)
 	}
 	fn eval_local_call(&self, call: Node<'_>, name: &str, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let mut module = call;
@@ -146,20 +144,24 @@ impl Index {
 			module = parent;
 		}
 		let function = module_function(module, name, contents)?;
-		self.eval_function_body(function, call, scope, contents, contents)
+		self.eval_called_function_rtype(function, call, scope, contents, contents)
 	}
-	fn eval_sourced_call(&self, qualified_name: &str, call: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
+	fn eval_imported_function_call(
+		&self,
+		qualified_name: &str,
+		call: Node<'_>,
+		scope: &Scope,
+		contents: &str,
+	) -> Option<TypeId> {
 		let stubs = self.stubs.get()?;
 		let (module, name) = qualified_name.rsplit_once('.')?;
-		let Declared::Symbol { module, name } = stubs.declaration_of(module, name)? else {
-			return None;
-		};
-		let parsed = self.parsed_source(stubs.resolve_module(&module)?)?;
+		let (module, name) = stubs.declaration_of(module, name)?.symbol()?;
+		let parsed = self.cached_ast(stubs.resolve_module(&module)?)?;
 		let source = String::from(parsed.rope.clone());
 		let function = module_function(parsed.tree.root_node(), &name, &source)?;
-		self.eval_function_body(function, call, scope, contents, &source)
+		self.eval_called_function_rtype(function, call, scope, contents, &source)
 	}
-	fn eval_function_body(
+	fn eval_called_function_rtype(
 		&self,
 		function: Node<'_>,
 		call: Node<'_>,
@@ -174,7 +176,7 @@ impl Index {
 			EVALUATING_FUNCTIONS.with_borrow_mut(|evaluating| evaluating.remove(&function.id()));
 		}
 		let bound = self.bind_call_scope(function, call, scope, contents, source)?;
-		Some(_T!(self.eval_body_rtype(function, bound, source)?))
+		Some(_T!(self.eval_returned_rtype(function, bound, source)?))
 	}
 	fn bind_call_scope(
 		&self,
@@ -192,7 +194,7 @@ impl Index {
 			.filter(|argument| !argument.is_extra());
 
 		let mut bound = Scope::new(None);
-		bound.read_names_of(source);
+		bound.parse_source_names_once(source);
 		let mut positional = 0;
 		for (argument, type_) in arguments.zip(self.argument_types(call, scope, contents)) {
 			let parameter = match argument.as_keyword_argument() {
@@ -304,7 +306,7 @@ impl Index {
 				"get" => return Some(*value),
 				"setdefault" => {
 					let default = dig!(call, [1].[1]).and_then(|node| self.type_of(node, scope, contents));
-					return Some(default.map_or(*value, |default| super::filled(*value, default)));
+					return Some(default.map_or(*value, |default| super::known_type_or(*value, default)));
 				}
 				_ => {}
 			}
@@ -400,13 +402,13 @@ impl Index {
 				let model = Type::Model(_R(model).into());
 				let mut columns = vec![];
 				if let Some(groupby) = call_argument(call, 1, "groupby", contents) {
-					for spec in string_items(groupby, contents) {
-						columns.push(self.grouped_by(&model, spec, scope));
+					for spec in string_literal_contents(groupby, contents) {
+						columns.push(self.read_group_groupby_type(&model, spec, scope));
 					}
 				}
 				if let Some(aggregates) = call_argument(call, 2, "aggregates", contents) {
-					for spec in string_items(aggregates, contents) {
-						columns.push(self.aggregated(&model, spec, scope));
+					for spec in string_literal_contents(aggregates, contents) {
+						columns.push(self.read_group_aggregate_type(&model, spec, scope));
 					}
 				}
 				Some(_T!(_C!(class::LIST, _T!(Type::Tuple(columns)))))
@@ -420,14 +422,14 @@ impl Index {
 				if let Some(groupby) = call_argument(call, 2, "groupby", contents) {
 					// TODO: under the default `lazy=True` only the first groupby is a row key, and it holds a
 					// label for a date granularity or an (id, name) pair for a relation
-					for key in string_items(groupby, contents) {
+					for key in string_literal_contents(groupby, contents) {
 						rows.set_key(key.into(), _T!(Type::Value));
 					}
 				}
 				if let Some(fields) = call_argument(call, 1, "fields", contents) {
-					for spec in string_items(fields, contents) {
-						let (alias, ..) = aggregate_spec(spec);
-						rows.set_key(alias.into(), self.aggregated(&model, spec, scope));
+					for spec in string_literal_contents(fields, contents) {
+						let (alias, ..) = parse_aggregate_spec(spec);
+						rows.set_key(alias.into(), self.read_group_aggregate_type(&model, spec, scope));
 					}
 				}
 				Some(_T!(_C!(class::LIST, _T!(Type::DictBag(rows)))))
@@ -437,7 +439,7 @@ impl Index {
 				.or_else(|| Some(_T!(recordset_call(model, method, self.series_at(scope))?))),
 		}
 	}
-	fn grouped_by(&self, model: &Type, spec: &str, scope: &Scope) -> TypeId {
+	fn read_group_groupby_type(&self, model: &Type, spec: &str, scope: &Scope) -> TypeId {
 		let field = spec.split_once(':').map_or(spec, |(field, _)| field);
 		if field == "id" {
 			return _T!(model.clone());
@@ -447,11 +449,11 @@ impl Index {
 			None => _T!(Type::Value),
 		}
 	}
-	fn aggregated(&self, model: &Type, spec: &str, scope: &Scope) -> TypeId {
+	fn read_group_aggregate_type(&self, model: &Type, spec: &str, scope: &Scope) -> TypeId {
 		if spec == "__count" {
 			return _T!(_C!(class::INT));
 		}
-		let (_, field, aggregate) = aggregate_spec(spec);
+		let (_, field, aggregate) = parse_aggregate_spec(spec);
 		let aggregated = self.type_of_attribute(model, field, scope);
 		match aggregate {
 			Some(Aggregate::Unchanged) => aggregated.map_or_else(|| _T!(Type::Value), |it| _T!(it)),
@@ -480,7 +482,7 @@ impl Index {
 			Some(fields) => {
 				let model = Type::Model(_R(model).into());
 				let mut rows = Properties::default();
-				for key in string_items(fields, contents) {
+				for key in string_literal_contents(fields, contents) {
 					if let Some(field_type) = self.type_of_attribute(&model, key, scope) {
 						rows.set_key(key.into(), _T!(field_type));
 					}
@@ -573,13 +575,12 @@ impl Index {
 }
 
 fn module_function<'node>(module: Node<'node>, name: &str, contents: &str) -> Option<Node<'node>> {
-	module.named_children(&mut module.walk()).find_map(|child| {
-		let function = match child.kind() {
-			"function_definition" => child,
-			"decorated_definition" => child.child_by_field_name("definition")?,
-			_ => return None,
-		};
-		let declared = function.child_by_field_name("name")?;
-		(&contents[declared.byte_range()] == name).then_some(function)
-	})
+	(module.named_children(&mut module.walk()))
+		.map(super::unwrap_decorated)
+		.filter(|statement| statement.kind() == "function_definition")
+		.find(|function| {
+			function
+				.child_by_field_name("name")
+				.is_some_and(|declared| &contents[declared.byte_range()] == name)
+		})
 }

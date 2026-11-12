@@ -10,28 +10,32 @@ static ENCODED: &[u8] = include_bytes!("../../typeshed.exports.zst");
 const TABULATED_VERSIONS: [Version; 7] = [(3, 9), (3, 10), (3, 11), (3, 12), (3, 13), (3, 14), (3, 15)];
 const TABULATED_PLATFORMS: [&str; 3] = ["linux", "darwin", "win32"];
 
-pub fn tabulates(version: Version, platform: &str) -> bool {
+pub fn has_tabulated_exports(version: Version, platform: &str) -> bool {
 	TABULATED_VERSIONS.contains(&version) && TABULATED_PLATFORMS.contains(&platform)
 }
 
-pub(super) fn declarations(version: Version, platform: &str) -> Option<Vec<(Arc<str>, Declaration)>> {
-	tabulates(version, platform).then_some(())?;
-	let mut reader = Reader(decoded());
-	let pool = (0..reader.u32()).map(|_| Arc::<str>::from(reader.text())).collect::<Vec<_>>();
-	let rows = (0..reader.u32()).map(|_| read_row(&mut reader, &pool)).collect::<Vec<_>>();
-	for _ in 0..reader.u32() {
-		let tabulated = (reader.u8(), reader.u8());
-		let platform_id = reader.u32() as usize;
-		let entries = reader.u32();
+pub(super) fn tabulated_declarations(version: Version, platform: &str) -> Option<Vec<(Arc<str>, Declaration)>> {
+	has_tabulated_exports(version, platform).then_some(())?;
+	let mut reader = Reader(decompress_export_table());
+	let pool = (0..reader.read_u32())
+		.map(|_| Arc::<str>::from(reader.read_text()))
+		.collect::<Vec<_>>();
+	let rows = (0..reader.read_u32())
+		.map(|_| read_declaration_row(&mut reader, &pool))
+		.collect::<Vec<_>>();
+	for _ in 0..reader.read_u32() {
+		let tabulated = (reader.read_u8(), reader.read_u8());
+		let platform_id = reader.read_u32() as usize;
+		let entries = reader.read_u32();
 		if tabulated != version || &*pool[platform_id] != platform {
-			reader.skip(entries as usize * 8);
+			reader.skip_bytes(entries as usize * 8);
 			continue;
 		}
 		return Some(
 			(0..entries)
 				.map(|_| {
-					let module = reader.u32() as usize;
-					let row = reader.u32() as usize;
+					let module = reader.read_u32() as usize;
+					let row = reader.read_u32() as usize;
 					(pool[module].clone(), rows[row].clone())
 				})
 				.collect(),
@@ -40,7 +44,7 @@ pub(super) fn declarations(version: Version, platform: &str) -> Option<Vec<(Arc<
 	None
 }
 
-pub fn encode() -> Vec<u8> {
+pub fn serialize_export_table() -> Vec<u8> {
 	let mut pool = Pool::default();
 	let mut rows = Vec::new();
 	let mut known_rows = HashMap::new();
@@ -51,15 +55,15 @@ pub fn encode() -> Vec<u8> {
 			let parsed = parse_typeshed(version, platform);
 			let entries = (parsed.iter())
 				.map(|(module, declaration)| {
-					let encoded = write_row(declaration, &mut pool);
+					let encoded = write_declaration_row(declaration, &mut pool);
 					let row = *known_rows.entry(encoded).or_insert_with_key(|encoded: &Vec<u8>| {
 						rows.push(encoded.clone());
 						rows.len() as u32 - 1
 					});
-					(pool.id(module), row)
+					(pool.intern(module), row)
 				})
 				.collect::<Vec<_>>();
-			tables.push((version, pool.id(platform), entries));
+			tables.push((version, pool.intern(platform), entries));
 		}
 	}
 
@@ -87,7 +91,7 @@ pub fn encode() -> Vec<u8> {
 	bytes
 }
 
-fn decoded() -> &'static [u8] {
+fn decompress_export_table() -> &'static [u8] {
 	static DECODED: OnceLock<Vec<u8>> = OnceLock::new();
 	DECODED.get_or_init(|| {
 		let mut decoder =
@@ -107,7 +111,7 @@ struct Pool {
 }
 
 impl Pool {
-	fn id(&mut self, text: &str) -> u32 {
+	fn intern(&mut self, text: &str) -> u32 {
 		if let Some(&known) = self.ids.get(text) {
 			return known;
 		}
@@ -122,23 +126,27 @@ impl Pool {
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-	fn take(&mut self, count: usize) -> &'a [u8] {
+	fn take_bytes(&mut self, count: usize) -> &'a [u8] {
 		let (head, rest) = self.0.split_at(count);
 		self.0 = rest;
 		head
 	}
-	fn skip(&mut self, count: usize) {
-		self.take(count);
+	fn skip_bytes(&mut self, count: usize) {
+		self.take_bytes(count);
 	}
-	fn u8(&mut self) -> u8 {
-		self.take(1)[0]
+	fn read_u8(&mut self) -> u8 {
+		self.take_bytes(1)[0]
 	}
-	fn u32(&mut self) -> u32 {
-		u32::from_le_bytes(self.take(4).try_into().expect("the embedded export table is corrupt"))
+	fn read_u32(&mut self) -> u32 {
+		u32::from_le_bytes(
+			self.take_bytes(4)
+				.try_into()
+				.expect("the embedded export table is corrupt"),
+		)
 	}
-	fn text(&mut self) -> &'a str {
-		let length = self.u32() as usize;
-		str::from_utf8(self.take(length)).expect("the embedded export table is corrupt")
+	fn read_text(&mut self) -> &'a str {
+		let length = self.read_u32() as usize;
+		str::from_utf8(self.take_bytes(length)).expect("the embedded export table is corrupt")
 	}
 }
 
@@ -146,7 +154,7 @@ fn write_u32(bytes: &mut Vec<u8>, value: usize) {
 	bytes.extend_from_slice(&(value as u32).to_le_bytes());
 }
 
-fn write_row(declaration: &Declaration, pool: &mut Pool) -> Vec<u8> {
+fn write_declaration_row(declaration: &Declaration, pool: &mut Pool) -> Vec<u8> {
 	debug_assert!(declaration.all.is_none(), "typeshed declarations withhold __all__");
 	let mut names = declaration.names.iter().collect::<Vec<_>>();
 	names.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -154,35 +162,37 @@ fn write_row(declaration: &Declaration, pool: &mut Pool) -> Vec<u8> {
 	let mut bytes = Vec::new();
 	write_u32(&mut bytes, names.len());
 	for (name, kind) in names {
-		write_u32(&mut bytes, pool.id(name) as usize);
+		write_u32(&mut bytes, pool.intern(name) as usize);
 		bytes.push(kind_byte(*kind));
 	}
 	write_u32(&mut bytes, declaration.reexports.len());
 	for (name, origin) in &declaration.reexports {
-		write_u32(&mut bytes, pool.id(name) as usize);
-		write_u32(&mut bytes, pool.id(origin) as usize);
+		write_u32(&mut bytes, pool.intern(name) as usize);
+		write_u32(&mut bytes, pool.intern(origin) as usize);
 	}
 	write_u32(&mut bytes, declaration.star_imports.len());
 	for origin in &declaration.star_imports {
-		write_u32(&mut bytes, pool.id(origin) as usize);
+		write_u32(&mut bytes, pool.intern(origin) as usize);
 	}
 	bytes
 }
 
-fn read_row(reader: &mut Reader, pool: &[Arc<str>]) -> Declaration {
-	let names = (0..reader.u32())
+fn read_declaration_row(reader: &mut Reader, pool: &[Arc<str>]) -> Declaration {
+	let names = (0..reader.read_u32())
 		.map(|_| {
-			let name = pool[reader.u32() as usize].clone();
-			(name, read_kind(reader.u8()))
+			let name = pool[reader.read_u32() as usize].clone();
+			(name, export_kind_from_byte(reader.read_u8()))
 		})
 		.collect();
-	let reexports = (0..reader.u32())
+	let reexports = (0..reader.read_u32())
 		.map(|_| {
-			let name = pool[reader.u32() as usize].clone();
-			(name, pool[reader.u32() as usize].clone())
+			let name = pool[reader.read_u32() as usize].clone();
+			(name, pool[reader.read_u32() as usize].clone())
 		})
 		.collect();
-	let star_imports = (0..reader.u32()).map(|_| pool[reader.u32() as usize].clone()).collect();
+	let star_imports = (0..reader.read_u32())
+		.map(|_| pool[reader.read_u32() as usize].clone())
+		.collect();
 	Declaration {
 		names,
 		reexports,
@@ -200,7 +210,7 @@ fn kind_byte(kind: ExportKind) -> u8 {
 	}
 }
 
-fn read_kind(byte: u8) -> ExportKind {
+fn export_kind_from_byte(byte: u8) -> ExportKind {
 	match byte {
 		0 => ExportKind::Class,
 		1 => ExportKind::Function,
@@ -216,14 +226,14 @@ mod tests {
 	#[test]
 	fn the_committed_table_matches_the_parser() {
 		assert!(
-			encode() == decoded(),
+			serialize_export_table() == decompress_export_table(),
 			"typeshed.exports.zst is stale; regenerate it with `just typeshed $(cat crates/python-stubs/typeshed.revision)`"
 		);
 	}
 
 	#[test]
 	fn a_tabulated_combination_matches_a_fresh_parse() {
-		let tabulated = declarations((3, 12), "linux").unwrap();
+		let tabulated = tabulated_declarations((3, 12), "linux").unwrap();
 		let parsed = parse_typeshed((3, 12), "linux");
 		assert_eq!(tabulated.len(), parsed.len());
 		for ((left, tabulated), (right, parsed)) in tabulated.iter().zip(&parsed) {
@@ -236,8 +246,8 @@ mod tests {
 
 	#[test]
 	fn an_untabulated_interpreter_falls_back() {
-		assert!(!tabulates((3, 12), "sunos5"));
-		assert!(!tabulates((3, 20), "linux"));
-		assert!(declarations((3, 12), "sunos5").is_none());
+		assert!(!has_tabulated_exports((3, 12), "sunos5"));
+		assert!(!has_tabulated_exports((3, 20), "linux"));
+		assert!(tabulated_declarations((3, 12), "sunos5").is_none());
 	}
 }

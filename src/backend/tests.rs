@@ -170,7 +170,7 @@ class Foo(models.Model):
 	assert!(!refs.is_empty());
 }
 
-fn marked_source(source: &str) -> (&'static str, Position) {
+fn declaration_marker_position(source: &str) -> (&'static str, Position) {
 	let target = source.find('^').expect("the declaration is marked with ^");
 	let source: &'static str = format!("{}{}", &source[..target], &source[target + 1..]).leak();
 	(source, rope_conv(ByteOffset(target), Rope::from_str(source).slice(..)))
@@ -178,8 +178,9 @@ fn marked_source(source: &str) -> (&'static str, Position) {
 
 #[test]
 fn jumps_to_the_field_a_model_declares() {
-	let (py, declaration) =
-		marked_source("class Foo(models.Model):\n    _name = 'foo.model'\n    ^foo_field = fields.Char()\n");
+	let (py, declaration) = declaration_marker_position(
+		"class Foo(models.Model):\n    _name = 'foo.model'\n    ^foo_field = fields.Char()\n",
+	);
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
 	let located = index.jump_def_property_name("foo_field", "foo.model").unwrap();
@@ -189,8 +190,9 @@ fn jumps_to_the_field_a_model_declares() {
 
 #[test]
 fn jumps_to_the_method_a_model_declares() {
-	let (py, declaration) =
-		marked_source("class Foo(models.Model):\n    _name = 'foo.model'\n\n    ^def heat(self):\n        pass\n");
+	let (py, declaration) = declaration_marker_position(
+		"class Foo(models.Model):\n    _name = 'foo.model'\n\n    ^def heat(self):\n        pass\n",
+	);
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
 	let located = index.jump_def_property_name("heat", "foo.model").unwrap();
@@ -220,8 +222,9 @@ class Foo(models.Model):
 
 #[test]
 fn jumps_to_the_class_that_declares_a_model() {
-	let (py, declaration) =
-		marked_source("^class Foo(models.Model):\n    _name = 'foo.model'\n    foo_field = fields.Char()\n");
+	let (py, declaration) = declaration_marker_position(
+		"^class Foo(models.Model):\n    _name = 'foo.model'\n    foo_field = fields.Char()\n",
+	);
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
 	let located = index.jump_def_model("foo.model").unwrap();
@@ -231,7 +234,7 @@ fn jumps_to_the_class_that_declares_a_model() {
 
 #[test]
 fn jumps_to_a_declaration_of_an_indexed_module() {
-	let (oven, declaration) = marked_source("import abc\n\n\n^class Oven:\n\tdef heat(self): ...\n");
+	let (oven, declaration) = declaration_marker_position("import abc\n\n\n^class Oven:\n\tdef heat(self): ...\n");
 	let root = std::env::temp_dir().join("odoo_lsp_indexed_declaration");
 	let module = root.join("bakery_oven.py");
 	std::fs::create_dir_all(&root).unwrap();
@@ -249,17 +252,22 @@ fn jumps_to_a_declaration_of_an_indexed_module() {
 		version: (3, 12),
 		platform: "linux".into(),
 	});
-	index.stubs.get().unwrap().add_source(&root);
-	let jump = |module, name| index.jump_def_declaration(module, name).map(|located| located.range);
+	index.stubs.get().unwrap().add_workspace_root(&root);
+	let jump_to_module = |module| index.jump_def_module(module).map(|located| located.range);
+	let jump_to_symbol = |module, name| index.jump_def_declaration(module, name).map(|located| located.range);
 
-	assert_eq!(jump("bakery_oven", None), Some(Range::default()), "the module itself");
 	assert_eq!(
-		jump("bakery_oven", Some("Oven")).map(|range| range.start),
+		jump_to_module("bakery_oven"),
+		Some(Range::default()),
+		"the module itself"
+	);
+	assert_eq!(
+		jump_to_symbol("bakery_oven", "Oven").map(|range| range.start),
 		Some(declaration),
 		"the class it declares"
 	);
-	assert_eq!(jump("bakery_oven", Some("Pantry")), None);
-	assert_eq!(jump("bakery_pantry", None), None);
+	assert_eq!(jump_to_symbol("bakery_oven", "Pantry"), None);
+	assert_eq!(jump_to_module("bakery_pantry"), None);
 }
 
 #[test]
@@ -612,14 +620,14 @@ fn applies_each_change_against_the_text_before_it() {
 	];
 
 	let mut document = Document::new(Rope::from_str(before));
-	document.apply(&changes);
+	document.apply_content_changes(&changes);
 	assert_eq!(document.rope.to_string(), after);
 }
 
 #[test]
 fn applies_a_change_without_a_range_as_the_whole_text() {
 	let mut document = Document::new(Rope::from_str("stale"));
-	document.apply(&[TextDocumentContentChangeEvent {
+	document.apply_content_changes(&[TextDocumentContentChangeEvent {
 		range: None,
 		range_length: Some(5),
 		text: "fresh".to_string(),

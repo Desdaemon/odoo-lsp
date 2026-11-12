@@ -40,4 +40,4 @@ reason = "holding a std Mutex guard across await can block a worker thread"
 [[disallowed-methods]]
 path = "dashmap::DashMap::get_mut"
 reason = "Would deadlock if same/another thread wants to acquire a reference"
-replacement = "update_entry"
+replacement = "with_entry_mut"

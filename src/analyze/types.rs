@@ -49,7 +49,7 @@ pub enum Type {
 pub struct ReifiedClass(pub ClassId, pub TypeArguments);
 
 impl ReifiedClass {
-	pub fn of(qualified_name: &str) -> Self {
+	pub fn unparameterized(qualified_name: &str) -> Self {
 		Self(ClassId::new(qualified_name), TypeArguments::default())
 	}
 }
@@ -163,22 +163,58 @@ impl Debug for Type {
 impl Type {
 	#[inline]
 	pub(super) fn is_dictlike(&self) -> bool {
-		matches!(self, Type::DictBag(..)) || self.arguments_of(class::DICT).is_some()
+		match self {
+			Type::DictBag(..) => true,
+			Type::Class(_) => self.arguments_of(class::DICT).is_some(),
+			Type::Env
+			| Type::ModelFn(_)
+			| Type::Model(_)
+			| Type::Super
+			| Type::Method(..)
+			| Type::Callable(_)
+			| Type::HttpRequest
+			| Type::ClassObject(_)
+			| Type::Module(_)
+			| Type::Tuple(_)
+			| Type::Value => false,
+		}
 	}
 	#[inline]
 	pub(super) fn arguments_of(&self, qualified_name: &str) -> Option<&[TypeId]> {
+		let ReifiedClass(class, arguments) = self.instance_class()?;
+		class.has_qualified_name(qualified_name).then_some(&arguments[..])
+	}
+	pub fn instance_class(&self) -> Option<&ReifiedClass> {
 		match self {
-			Type::Class(ReifiedClass(class, arguments)) if class.is(qualified_name) => Some(arguments),
-			_ => None,
+			Type::Class(class) => Some(class),
+			Type::Env
+			| Type::ModelFn(_)
+			| Type::Model(_)
+			| Type::Super
+			| Type::Method(..)
+			| Type::Callable(_)
+			| Type::HttpRequest
+			| Type::ClassObject(_)
+			| Type::Module(_)
+			| Type::DictBag(_)
+			| Type::Tuple(_)
+			| Type::Value => None,
 		}
+	}
+	pub fn is_unknown(&self) -> bool {
+		matches!(self, Type::Value)
+	}
+	pub fn is_callable(&self) -> bool {
+		matches!(self, Type::Callable(_))
 	}
 }
 
 impl Type {
 	/// The class a member is read from, and which side it is read from.
 	pub fn accessed_class(&self) -> Option<(&ReifiedClass, Access)> {
-		static ENVIRONMENT: LazyLock<ReifiedClass> = LazyLock::new(|| ReifiedClass::of(class::ENVIRONMENT));
-		static REQUEST: LazyLock<ReifiedClass> = LazyLock::new(|| ReifiedClass::of(class::REQUEST));
+		static ENVIRONMENT: LazyLock<ReifiedClass> =
+			LazyLock::new(|| ReifiedClass::unparameterized(class::ENVIRONMENT));
+		static REQUEST: LazyLock<ReifiedClass> = LazyLock::new(|| ReifiedClass::unparameterized(class::REQUEST));
 		match self {
 			Type::Class(class) => Some((class, Access::OnInstance)),
 			Type::ClassObject(class) => Some((class, Access::OnClass)),
@@ -254,7 +290,7 @@ pub mod class {
 	pub const NONE: &str = "types.NoneType";
 
 	/// The classes an annotation may name without importing them.
-	pub fn qualify(name: &str) -> Option<&'static str> {
+	pub fn qualified_builtin(name: &str) -> Option<&'static str> {
 		Some(match name {
 			"str" => STR,
 			"int" => INT,
@@ -270,7 +306,7 @@ pub mod class {
 	}
 }
 
-pub(super) fn hooked_attribute(type_: &Type, attr: &str) -> Option<Type> {
+pub(super) fn builtin_attribute_type(type_: &Type, attr: &str) -> Option<Type> {
 	match (type_, attr) {
 		(Type::Model(..) | Type::HttpRequest, "env") => Some(Type::Env),
 		(Type::Env, "ref") => Some(Type::Method(_T!(Type::Env), "ref".into())),
@@ -307,7 +343,7 @@ impl ClassId {
 		qualified_name.rsplit('.').next().unwrap_or(qualified_name)
 	}
 	#[inline]
-	pub fn is(self, qualified_name: &str) -> bool {
+	pub fn has_qualified_name(self, qualified_name: &str) -> bool {
 		self.qualified_name() == qualified_name
 	}
 }
@@ -322,6 +358,12 @@ impl Debug for ClassId {
 pub enum DictKey {
 	String(ImStr),
 	Type(TypeId),
+}
+
+impl DictKey {
+	pub fn is_string_literal(&self) -> bool {
+		matches!(self, DictKey::String(_))
+	}
 }
 
 impl Debug for DictKey {
@@ -348,7 +390,13 @@ pub enum FunctionParam {
 }
 
 impl FunctionParam {
-	pub fn nameable(parameters: &[Self]) -> Vec<&ImStr> {
+	pub fn ends_positional_arguments(&self) -> bool {
+		match self {
+			FunctionParam::EitherEnd(_) | FunctionParam::Kwargs(_) => true,
+			FunctionParam::Param(_) | FunctionParam::PosEnd | FunctionParam::Named(_) => false,
+		}
+	}
+	pub fn keyword_names(parameters: &[Self]) -> Vec<&ImStr> {
 		let mut nameable = vec![];
 		for parameter in parameters {
 			match parameter {
@@ -407,7 +455,7 @@ impl TypeCache {
 	}
 	#[inline]
 	pub fn resolve<T: Borrow<TypeId>>(&self, id: T) -> &Type {
-		let slot = id.borrow().slot();
+		let slot = id.borrow().cache_slot();
 		debug_assert!(slot < self.types.count(), "{slot} was never interned");
 		unsafe { self.types.get_unchecked(slot) }
 	}
@@ -419,7 +467,7 @@ pub struct TypeId(NonZero<u32>);
 
 impl TypeId {
 	#[inline]
-	fn slot(self) -> usize {
+	fn cache_slot(self) -> usize {
 		self.0.get() as usize - 1
 	}
 	#[inline]

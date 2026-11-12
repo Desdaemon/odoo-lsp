@@ -103,9 +103,10 @@ impl Index {
 		if decorates_a_method(callee) {
 			let role = DECORATOR_ARGUMENTS.get(callee_name)?;
 			let dotted = &contents[callee.byte_range()];
-			let names = SourceNames::of(contents);
-			let Binding::Imported(path) = names.binding_of_head(dotted) else {
-				return None;
+			let names = SourceNames::parse(contents);
+			let path = match names.binding_of_head(dotted) {
+				Binding::Imported(path) => path,
+				Binding::Declared | Binding::Free => return None,
 			};
 			return path.starts_with("odoo.api.").then_some(FieldSite::OnSelf(role));
 		}

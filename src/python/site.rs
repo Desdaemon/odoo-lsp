@@ -6,7 +6,7 @@ use super::imports::{ImportSite, import_site_at_offset, importable_name_at_offse
 use crate::backend::BackendInner;
 
 /// What the cursor asks for, decided from the tree and the text alone.
-pub(crate) enum CursorContext<'out> {
+pub(crate) enum CursorSite<'out> {
 	/// `import os.pa^`, `from itertools import ch^`
 	Import {
 		site: ImportSite<'out>,
@@ -33,9 +33,19 @@ pub(crate) enum CursorContext<'out> {
 	},
 }
 
-pub(crate) fn context_at<'out>(offset: usize, root: Node<'out>, contents: &'out str) -> Option<CursorContext<'out>> {
+impl CursorSite<'_> {
+	pub(crate) fn is_unaliased_import(&self) -> bool {
+		matches!(self, CursorSite::Import { alias: None, .. })
+	}
+}
+
+pub(crate) fn cursor_site_at_offset<'out>(
+	offset: usize,
+	root: Node<'out>,
+	contents: &'out str,
+) -> Option<CursorSite<'out>> {
 	if let Some((site, needle, replaced, alias)) = import_site_at_offset(offset, root, contents) {
-		return Some(CursorContext::Import {
+		return Some(CursorSite::Import {
 			site,
 			needle,
 			replaced,
@@ -43,19 +53,25 @@ pub(crate) fn context_at<'out>(offset: usize, root: Node<'out>, contents: &'out 
 		});
 	}
 	if let Some((callee, needle, replaced)) = call_site_at_offset(offset, root, contents) {
-		return Some(CursorContext::Call {
+		return Some(CursorSite::Call {
 			callee,
 			needle,
 			replaced,
 		});
 	}
 	if let Some((receiver, member, replaced)) = BackendInner::attribute_node_at_offset(offset, root, contents) {
-		return Some(CursorContext::Attribute { receiver, member, replaced });
+		return Some(CursorSite::Attribute {
+			receiver,
+			member,
+			replaced,
+		});
 	}
 	let name = importable_name_at_offset(offset, root)?;
-	Some(CursorContext::Name {
+	Some(CursorSite::Name {
 		name,
-		needle: contents.get(name.start_byte()..offset).filter(|typed| !typed.is_empty()),
+		needle: contents
+			.get(name.start_byte()..offset)
+			.filter(|typed| !typed.is_empty()),
 	})
 }
 
@@ -103,15 +119,15 @@ mod tests {
 
 	type Shape = (&'static str, String, String, String);
 
-	fn site_of(source: &str) -> Option<Shape> {
+	fn site_at_caret(source: &str) -> Option<Shape> {
 		let offset = source.find('^').expect("the cursor is written as ^");
 		let source = format!("{}{}", &source[..offset], &source[offset + 1..]);
 		let mut parser = Parser::new();
 		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 		let ast = parser.parse(source.as_bytes(), None).unwrap();
 		let replaced = |range: Range<usize>| source[range].to_string();
-		Some(match context_at(offset, ast.root_node(), &source)? {
-			CursorContext::Import {
+		Some(match cursor_site_at_offset(offset, ast.root_node(), &source)? {
+			CursorSite::Import {
 				site,
 				needle,
 				replaced: at,
@@ -124,7 +140,7 @@ mod tests {
 				let kind = if alias.is_some() { "alias" } else { "import" };
 				(kind, module, needle.to_string(), replaced(at))
 			}
-			CursorContext::Attribute {
+			CursorSite::Attribute {
 				receiver,
 				member,
 				replaced: at,
@@ -134,7 +150,7 @@ mod tests {
 				member.to_string(),
 				replaced(at),
 			),
-			CursorContext::Call {
+			CursorSite::Call {
 				callee,
 				needle,
 				replaced: at,
@@ -144,7 +160,7 @@ mod tests {
 				needle.to_string(),
 				replaced(at),
 			),
-			CursorContext::Name { name, needle } => (
+			CursorSite::Name { name, needle } => (
 				if needle.is_some() { "name" } else { "before" },
 				String::new(),
 				needle.unwrap_or_default().to_string(),
@@ -159,126 +175,174 @@ mod tests {
 		let mut parser = Parser::new();
 		parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 		let ast = parser.parse(source.as_bytes(), None).unwrap();
-		match context_at(offset, ast.root_node(), &source)? {
-			CursorContext::Attribute { receiver, .. } => Some(source[receiver.byte_range()].to_string()),
-			CursorContext::Call { .. } | CursorContext::Import { .. } | CursorContext::Name { .. } => None,
+		match cursor_site_at_offset(offset, ast.root_node(), &source)? {
+			CursorSite::Attribute { receiver, .. } => Some(source[receiver.byte_range()].to_string()),
+			CursorSite::Call { .. } | CursorSite::Import { .. } | CursorSite::Name { .. } => None,
 		}
 	}
 
-	fn import(module: &str, needle: &str, replaced: &str) -> Option<Shape> {
+	fn expected_import_site(module: &str, needle: &str, replaced: &str) -> Option<Shape> {
 		Some(("import", module.to_string(), needle.to_string(), replaced.to_string()))
 	}
 
-	fn alias(module: &str, needle: &str, replaced: &str) -> Option<Shape> {
+	fn expected_alias_site(module: &str, needle: &str, replaced: &str) -> Option<Shape> {
 		Some(("alias", module.to_string(), needle.to_string(), replaced.to_string()))
 	}
 
-	fn attribute(path: &str, member: &str, replaced: &str) -> Option<Shape> {
+	fn expected_attribute_site(path: &str, member: &str, replaced: &str) -> Option<Shape> {
 		Some(("attribute", path.to_string(), member.to_string(), replaced.to_string()))
 	}
 
-	fn call(callee: &str, needle: &str, replaced: &str) -> Option<Shape> {
+	fn expected_call_site(callee: &str, needle: &str, replaced: &str) -> Option<Shape> {
 		Some(("call", callee.to_string(), needle.to_string(), replaced.to_string()))
 	}
 
-	fn name(needle: &str, replaced: &str) -> Option<Shape> {
+	fn expected_name_site(needle: &str, replaced: &str) -> Option<Shape> {
 		Some(("name", String::new(), needle.to_string(), replaced.to_string()))
 	}
 
-	fn before_name(replaced: &str) -> Option<Shape> {
+	fn expected_before_name_site(replaced: &str) -> Option<Shape> {
 		Some(("before", String::new(), String::new(), replaced.to_string()))
 	}
 
 	#[test]
 	fn reads_an_import_statement() {
-		assert_eq!(site_of("import ^"), import("", "", ""));
-		assert_eq!(site_of("import os.pa^"), import("", "os.pa", "os.pa"));
-		assert_eq!(site_of("import os.pa^th"), import("", "os.pa", "os.path"));
-		assert_eq!(site_of("from itertools import ch^"), import("itertools", "ch", "ch"));
-		assert_eq!(site_of("from . import ^"), import(".", "", ""));
-		assert_eq!(site_of("from itertools imp^"), name("imp", "imp"));
+		assert_eq!(site_at_caret("import ^"), expected_import_site("", "", ""));
+		assert_eq!(
+			site_at_caret("import os.pa^"),
+			expected_import_site("", "os.pa", "os.pa")
+		);
+		assert_eq!(
+			site_at_caret("import os.pa^th"),
+			expected_import_site("", "os.pa", "os.path")
+		);
+		assert_eq!(
+			site_at_caret("from itertools import ch^"),
+			expected_import_site("itertools", "ch", "ch")
+		);
+		assert_eq!(site_at_caret("from . import ^"), expected_import_site(".", "", ""));
+		assert_eq!(site_at_caret("from itertools imp^"), expected_name_site("imp", "imp"));
 	}
 
 	#[test]
 	fn reads_the_name_an_import_binds() {
-		assert_eq!(site_of("import datetime as clo^ck"), alias("", "clo", "clock"));
-		assert_eq!(site_of("import datetime as clock^"), alias("", "clock", "clock"));
 		assert_eq!(
-			site_of("from os.path import join as her^e"),
-			alias("os.path", "her", "here")
+			site_at_caret("import datetime as clo^ck"),
+			expected_alias_site("", "clo", "clock")
 		);
-		assert_eq!(site_of("import datetime as ^"), None);
-		assert_eq!(site_of("import datetime^ as clock"), import("", "datetime", "datetime"));
+		assert_eq!(
+			site_at_caret("import datetime as clock^"),
+			expected_alias_site("", "clock", "clock")
+		);
+		assert_eq!(
+			site_at_caret("from os.path import join as her^e"),
+			expected_alias_site("os.path", "her", "here")
+		);
+		assert_eq!(site_at_caret("import datetime as ^"), None);
+		assert_eq!(
+			site_at_caret("import datetime^ as clock"),
+			expected_import_site("", "datetime", "datetime")
+		);
 	}
 
 	#[test]
 	fn reads_a_member_after_a_trailing_comma() {
-		assert_eq!(site_of("from os.path import sep, ^"), import("os.path", "", ""));
-		assert_eq!(site_of("from os.path import sep, j^"), import("os.path", "j", "j"));
 		assert_eq!(
-			site_of("from os.path import sep, ^\nimport abc\n"),
-			import("os.path", "", "")
+			site_at_caret("from os.path import sep, ^"),
+			expected_import_site("os.path", "", "")
 		);
 		assert_eq!(
-			site_of("from os.path import sep, join as here, ^\nfrom os import sep\n"),
-			import("os.path", "", "")
+			site_at_caret("from os.path import sep, j^"),
+			expected_import_site("os.path", "j", "j")
+		);
+		assert_eq!(
+			site_at_caret("from os.path import sep, ^\nimport abc\n"),
+			expected_import_site("os.path", "", "")
+		);
+		assert_eq!(
+			site_at_caret("from os.path import sep, join as here, ^\nfrom os import sep\n"),
+			expected_import_site("os.path", "", "")
 		);
 	}
 
 	#[test]
 	fn reads_a_bare_name() {
-		assert_eq!(site_of("x = \"import cha^\""), None);
-		assert_eq!(site_of("# import cha^"), None);
-		assert_eq!(site_of("cha^"), name("cha", "cha"));
-		assert_eq!(site_of("cha^in"), name("cha", "chain"));
-		assert_eq!(site_of("^chain"), before_name("chain"));
+		assert_eq!(site_at_caret("x = \"import cha^\""), None);
+		assert_eq!(site_at_caret("# import cha^"), None);
+		assert_eq!(site_at_caret("cha^"), expected_name_site("cha", "cha"));
+		assert_eq!(site_at_caret("cha^in"), expected_name_site("cha", "chain"));
+		assert_eq!(site_at_caret("^chain"), expected_before_name_site("chain"));
 	}
 
 	#[test]
 	fn reads_a_dotted_receiver() {
-		assert_eq!(site_of("os.path.jo^"), attribute("os.path", "jo", "jo"));
 		assert_eq!(
-			site_of("collections.abc.Iter^"),
-			attribute("collections.abc", "Iter", "Iter")
+			site_at_caret("os.path.jo^"),
+			expected_attribute_site("os.path", "jo", "jo")
 		);
-		assert_eq!(site_of("a.b.c.d.e^"), attribute("a.b.c.d", "e", "e"));
+		assert_eq!(
+			site_at_caret("collections.abc.Iter^"),
+			expected_attribute_site("collections.abc", "Iter", "Iter")
+		);
+		assert_eq!(
+			site_at_caret("a.b.c.d.e^"),
+			expected_attribute_site("a.b.c.d", "e", "e")
+		);
 	}
 
 	#[test]
 	fn reads_a_trailing_dot() {
-		assert_eq!(site_of("os.^"), attribute("os", "", ""));
-		assert_eq!(site_of("collections.abc.^"), attribute("collections.abc", "", ""));
-		assert_eq!(site_of("self.env.^"), attribute("self.env", "", ""));
-		assert_eq!(site_of("os.^\nx = 1\n"), attribute("os", "", ""));
+		assert_eq!(site_at_caret("os.^"), expected_attribute_site("os", "", ""));
+		assert_eq!(
+			site_at_caret("collections.abc.^"),
+			expected_attribute_site("collections.abc", "", "")
+		);
+		assert_eq!(site_at_caret("self.env.^"), expected_attribute_site("self.env", "", ""));
+		assert_eq!(site_at_caret("os.^\nx = 1\n"), expected_attribute_site("os", "", ""));
 	}
 
 	#[test]
 	fn reads_a_member_the_cursor_sits_inside() {
-		assert_eq!(site_of("os.pa^th"), attribute("os", "path", "path"));
-		assert_eq!(site_of("os.path^"), attribute("os", "path", "path"));
-		assert_eq!(site_of("o^s.path"), name("o", "os"));
+		assert_eq!(site_at_caret("os.pa^th"), expected_attribute_site("os", "path", "path"));
+		assert_eq!(site_at_caret("os.path^"), expected_attribute_site("os", "path", "path"));
+		assert_eq!(site_at_caret("o^s.path"), expected_name_site("o", "os"));
 	}
 
 	#[test]
 	fn holds_its_peace_when_the_receiver_is_not_a_name() {
-		assert_eq!(site_of("super().powerful^"), attribute("", "powerful", "powerful"));
-		assert_eq!(site_of("foo.mapped(lambda f: f.b^ar)"), attribute("f", "bar", "bar"));
-		assert_eq!(site_of("f(x).y^"), attribute("", "y", "y"));
+		assert_eq!(
+			site_at_caret("super().powerful^"),
+			expected_attribute_site("", "powerful", "powerful")
+		);
+		assert_eq!(
+			site_at_caret("foo.mapped(lambda f: f.b^ar)"),
+			expected_attribute_site("f", "bar", "bar")
+		);
+		assert_eq!(site_at_caret("f(x).y^"), expected_attribute_site("", "y", "y"));
 	}
 
 	#[test]
 	fn reads_a_receiver_the_file_shadows_or_never_imported() {
-		assert_eq!(site_of("import numpy as np\nnp.arr^\n"), attribute("np", "arr", "arr"));
-		assert_eq!(site_of("os = 1\nos.pa^\n"), attribute("os", "pa", "pa"));
-		assert_eq!(site_of("itertools.ch^"), attribute("itertools", "ch", "ch"));
+		assert_eq!(
+			site_at_caret("import numpy as np\nnp.arr^\n"),
+			expected_attribute_site("np", "arr", "arr")
+		);
+		assert_eq!(
+			site_at_caret("os = 1\nos.pa^\n"),
+			expected_attribute_site("os", "pa", "pa")
+		);
+		assert_eq!(
+			site_at_caret("itertools.ch^"),
+			expected_attribute_site("itertools", "ch", "ch")
+		);
 	}
 
 	#[test]
 	fn reads_a_name_inside_a_broken_statement() {
-		assert_eq!(site_of("x = (os^"), name("os", "os"));
-		assert_eq!(site_of("class Oven(^"), None);
-		assert_eq!(site_of("def heat(self, ^"), None);
-		assert_eq!(site_of("x = (os.^"), attribute("os", "", ""));
+		assert_eq!(site_at_caret("x = (os^"), expected_name_site("os", "os"));
+		assert_eq!(site_at_caret("class Oven(^"), None);
+		assert_eq!(site_at_caret("def heat(self, ^"), None);
+		assert_eq!(site_at_caret("x = (os.^"), expected_attribute_site("os", "", ""));
 	}
 
 	#[test]
@@ -308,25 +372,37 @@ mod tests {
 
 	#[test]
 	fn reads_the_same_site_from_any_ancestor() {
-		assert_eq!(site_of("def brew():\n    os.pa^\n"), attribute("os", "pa", "pa"));
 		assert_eq!(
-			site_of("class Oven:\n    def heat(self):\n        return os.pa^\n"),
-			attribute("os", "pa", "pa")
+			site_at_caret("def brew():\n    os.pa^\n"),
+			expected_attribute_site("os", "pa", "pa")
+		);
+		assert_eq!(
+			site_at_caret("class Oven:\n    def heat(self):\n        return os.pa^\n"),
+			expected_attribute_site("os", "pa", "pa")
 		);
 	}
 
 	#[test]
 	fn reads_a_named_argument() {
-		assert_eq!(site_of("sorted(^)"), call("sorted", "", ""));
+		assert_eq!(site_at_caret("sorted(^)"), expected_call_site("sorted", "", ""));
 		assert_eq!(
-			site_of("class A:\n    def f(self):\n        ordered = sorted(^)\n"),
-			call("sorted", "", "")
+			site_at_caret("class A:\n    def f(self):\n        ordered = sorted(^)\n"),
+			expected_call_site("sorted", "", "")
 		);
-		assert_eq!(site_of("sorted(items, ^)"), call("sorted", "", ""));
-		assert_eq!(site_of("sorted(rev^)"), call("sorted", "rev", "rev"));
-		assert_eq!(site_of("sorted(rev^erse)"), call("sorted", "rev", "reverse"));
-		assert_eq!(site_of("sorted(items[^])"), None);
-		assert_eq!(site_of("class Foo(^): pass"), None);
-		assert_eq!(site_of("class Foo(Ba^se): pass"), name("Ba", "Base"));
+		assert_eq!(site_at_caret("sorted(items, ^)"), expected_call_site("sorted", "", ""));
+		assert_eq!(
+			site_at_caret("sorted(rev^)"),
+			expected_call_site("sorted", "rev", "rev")
+		);
+		assert_eq!(
+			site_at_caret("sorted(rev^erse)"),
+			expected_call_site("sorted", "rev", "reverse")
+		);
+		assert_eq!(site_at_caret("sorted(items[^])"), None);
+		assert_eq!(site_at_caret("class Foo(^): pass"), None);
+		assert_eq!(
+			site_at_caret("class Foo(Ba^se): pass"),
+			expected_name_site("Ba", "Base")
+		);
 	}
 }

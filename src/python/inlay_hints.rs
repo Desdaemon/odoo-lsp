@@ -45,7 +45,7 @@ impl Index {
 			if !range.intersects(statement.byte_range()) {
 				continue;
 			}
-			for body in scope_bodies(statement) {
+			for body in statements_to_hint(statement) {
 				if range.intersects(body.byte_range()) {
 					self.collect_inlay_hints(body, contents, &range, &mut hints);
 				}
@@ -143,7 +143,7 @@ impl Index {
 			.arguments
 			.as_deref()?
 			.iter()
-			.take_while(|param| !matches!(param, FunctionParam::EitherEnd(_) | FunctionParam::Kwargs(_)))
+			.take_while(|param| !param.ends_positional_arguments())
 			.filter_map(|param| match param {
 				FunctionParam::Param(name) | FunctionParam::Named(name) => Some(name),
 				FunctionParam::PosEnd | FunctionParam::EitherEnd(_) | FunctionParam::Kwargs(_) => None,
@@ -171,7 +171,7 @@ impl Index {
 	}
 }
 
-fn scope_bodies<'node>(statement: Node<'node>) -> Vec<Node<'node>> {
+fn statements_to_hint<'node>(statement: Node<'node>) -> Vec<Node<'node>> {
 	if statement.kind() != "class_definition" {
 		return vec![statement];
 	}

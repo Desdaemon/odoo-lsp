@@ -13,7 +13,7 @@ pub enum MemberType {
 }
 
 impl MemberType {
-	fn answered(&self, model: ModelName) -> Type {
+	fn type_on_model(&self, model: ModelName) -> Type {
 		match self {
 			MemberType::SameModel => Type::Model(_R(model).into()),
 			MemberType::Class(qualified_name) => _C!(*qualified_name),
@@ -42,10 +42,7 @@ pub enum Availability {
 }
 
 impl Availability {
-	pub fn allows(&self, series: Option<Series>) -> bool {
-		let Some(series) = series else {
-			return true;
-		};
+	pub fn available_in_series(&self, series: Series) -> bool {
 		match self {
 			Availability::Always => true,
 			Availability::Added(first) => series >= *first,
@@ -109,14 +106,16 @@ pub static RECORDSET_MEMBERS: phf::Map<&str, (Availability, RecordsetMember)> = 
 	"_fields" => (Availability::Always, RecordsetMember::Property(MemberType::ClassesByName(class::FIELD))),
 };
 
-pub(super) fn member_at(name: &str, series: Option<Series>) -> Option<&'static RecordsetMember> {
+pub(super) fn recordset_member_in_series(name: &str, series: Option<Series>) -> Option<&'static RecordsetMember> {
 	let (availability, member) = RECORDSET_MEMBERS.get(name)?;
-	availability.allows(series).then_some(member)
+	series
+		.is_none_or(|series| availability.available_in_series(series))
+		.then_some(member)
 }
 
 pub(super) fn recordset_member(model: ModelName, member: &str, series: Option<Series>) -> Option<Type> {
-	match member_at(member, series)? {
-		RecordsetMember::Property(member_type) => Some(member_type.answered(model)),
+	match recordset_member_in_series(member, series)? {
+		RecordsetMember::Property(member_type) => Some(member_type.type_on_model(model)),
 		RecordsetMember::Method(_) | RecordsetMember::FromArguments => {
 			Some(Type::Method(_T!(Type::Model(_R(model).into())), member.into()))
 		}
@@ -124,8 +123,8 @@ pub(super) fn recordset_member(model: ModelName, member: &str, series: Option<Se
 }
 
 pub(super) fn recordset_call(model: ModelName, method: &str, series: Option<Series>) -> Option<Type> {
-	match member_at(method, series)? {
-		RecordsetMember::Method(member_type) => Some(member_type.answered(model)),
+	match recordset_member_in_series(method, series)? {
+		RecordsetMember::Method(member_type) => Some(member_type.type_on_model(model)),
 		RecordsetMember::Property(_) | RecordsetMember::FromArguments => None,
 	}
 }

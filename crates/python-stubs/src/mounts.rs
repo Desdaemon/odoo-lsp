@@ -35,7 +35,7 @@ impl ModuleMounts {
 	pub fn generation(&self) -> u64 {
 		self.generation.load(Ordering::Acquire)
 	}
-	pub fn directories(&self) -> Vec<PathBuf> {
+	pub fn mounted_directories(&self) -> Vec<PathBuf> {
 		(self.directories.iter()).map(|entry| entry.value().clone()).collect()
 	}
 	pub fn has_module(&self, dotted_path: &str) -> bool {
@@ -55,12 +55,12 @@ impl ModuleMounts {
 			.chain(self.directories.iter().map(|entry| entry.key().clone()))
 			.filter(|module| module.starts_with(prefix) && !module[prefix.len()..].contains('.'));
 		let mut found = named.collect::<Vec<_>>();
-		found.extend(self.listed_below(prefix));
+		found.extend(self.mounted_modules_starting_with(prefix));
 		found.sort_unstable();
 		found.dedup();
 		found
 	}
-	fn listed_below(&self, prefix: &str) -> Vec<Arc<str>> {
+	fn mounted_modules_starting_with(&self, prefix: &str) -> Vec<Arc<str>> {
 		let Some((mounted, below)) = self.mount_of(prefix) else {
 			return vec![];
 		};
@@ -102,13 +102,13 @@ fn package_root<'a>(dotted_path: &str, directory: &'a Path) -> Option<&'a Path> 
 
 fn importable_name<'a>(path: &Path, file_name: &'a str) -> Option<&'a str> {
 	if path.is_dir() {
-		return holds_a_source(path).then_some(file_name);
+		return contains_python_file(path).then_some(file_name);
 	}
 	let stem = (file_name.strip_suffix(".pyi")).or_else(|| file_name.strip_suffix(".py"))?;
 	(stem != "__init__").then_some(stem)
 }
 
-fn holds_a_source(directory: &Path) -> bool {
+fn contains_python_file(directory: &Path) -> bool {
 	let Ok(entries) = std::fs::read_dir(directory) else {
 		return false;
 	};
@@ -120,18 +120,18 @@ fn holds_a_source(directory: &Path) -> bool {
 mod tests {
 	use super::*;
 
-	fn fixture() -> PathBuf {
+	fn site_packages_fixture() -> PathBuf {
 		Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-packages")
 	}
 
-	fn mounts() -> ModuleMounts {
+	fn fixture_mounts() -> ModuleMounts {
 		let mounts = ModuleMounts::default();
-		mounts.mount("odoo.addons.fizz", fixture().join("fizz"));
-		mounts.mount("odoo.addons.gadget", fixture().join("namespaced"));
+		mounts.mount("odoo.addons.fizz", site_packages_fixture().join("fizz"));
+		mounts.mount("odoo.addons.gadget", site_packages_fixture().join("namespaced"));
 		mounts
 	}
 
-	fn starting_with(mounts: &ModuleMounts, prefix: &str) -> Vec<String> {
+	fn modules_starting_with(mounts: &ModuleMounts, prefix: &str) -> Vec<String> {
 		(mounts.modules_starting_with(prefix).into_iter())
 			.map(|module| module.to_string())
 			.collect()
@@ -139,18 +139,18 @@ mod tests {
 
 	#[test]
 	fn resolves_a_grafted_package_and_what_it_holds() {
-		let mounts = mounts();
+		let mounts = fixture_mounts();
 		assert_eq!(
 			mounts.resolve_module("odoo.addons.fizz"),
-			Some(fixture().join("fizz/__init__.py"))
+			Some(site_packages_fixture().join("fizz/__init__.py"))
 		);
 		assert_eq!(
 			mounts.resolve_module("odoo.addons.fizz.api"),
-			Some(fixture().join("fizz/api.py"))
+			Some(site_packages_fixture().join("fizz/api.py"))
 		);
 		assert_eq!(
 			mounts.resolve_module("odoo.addons.fizz.deep"),
-			Some(fixture().join("fizz/deep/__init__.py"))
+			Some(site_packages_fixture().join("fizz/deep/__init__.py"))
 		);
 		assert_eq!(mounts.resolve_module("odoo.addons.fizz.nowhere"), None);
 		assert_eq!(mounts.resolve_module("odoo.addons.buzz"), None);
@@ -159,37 +159,40 @@ mod tests {
 
 	#[test]
 	fn lists_one_dotted_level_at_a_time() {
-		let mounts = mounts();
-		assert_eq!(starting_with(&mounts, "odoo"), ["odoo"]);
-		assert_eq!(starting_with(&mounts, "odoo."), ["odoo.addons"]);
+		let mounts = fixture_mounts();
+		assert_eq!(modules_starting_with(&mounts, "odoo"), ["odoo"]);
+		assert_eq!(modules_starting_with(&mounts, "odoo."), ["odoo.addons"]);
 		assert_eq!(
-			starting_with(&mounts, "odoo.addons."),
+			modules_starting_with(&mounts, "odoo.addons."),
 			["odoo.addons.fizz", "odoo.addons.gadget"]
 		);
-		assert_eq!(starting_with(&mounts, "odoo.addons.fi"), ["odoo.addons.fizz"]);
+		assert_eq!(modules_starting_with(&mounts, "odoo.addons.fi"), ["odoo.addons.fizz"]);
 		assert_eq!(
-			starting_with(&mounts, "odoo.addons.fizz"),
+			modules_starting_with(&mounts, "odoo.addons.fizz"),
 			["odoo.addons.fizz"],
 			"a mount spelled out in full is one name, not the start of its children"
 		);
 		assert_eq!(
-			starting_with(&mounts, "odoo.addons.fizz.deep"),
+			modules_starting_with(&mounts, "odoo.addons.fizz.deep"),
 			["odoo.addons.fizz.deep"]
 		);
-		assert_eq!(starting_with(&mounts, "bakery"), Vec::<String>::new());
+		assert_eq!(modules_starting_with(&mounts, "bakery"), Vec::<String>::new());
 	}
 
 	#[test]
 	fn reads_what_a_mounted_directory_holds() {
-		let mounts = mounts();
+		let mounts = fixture_mounts();
 		assert_eq!(
-			starting_with(&mounts, "odoo.addons.fizz."),
+			modules_starting_with(&mounts, "odoo.addons.fizz."),
 			["odoo.addons.fizz.api", "odoo.addons.fizz.deep"],
 			"_inner is private, deep holds one and __init__ names the package itself"
 		);
-		assert_eq!(starting_with(&mounts, "odoo.addons.fizz.a"), ["odoo.addons.fizz.api"]);
 		assert_eq!(
-			starting_with(&mounts, "odoo.addons.gadget."),
+			modules_starting_with(&mounts, "odoo.addons.fizz.a"),
+			["odoo.addons.fizz.api"]
+		);
+		assert_eq!(
+			modules_starting_with(&mounts, "odoo.addons.gadget."),
 			["odoo.addons.gadget.thing"],
 			"a namespace package holds modules without an __init__"
 		);
@@ -197,7 +200,7 @@ mod tests {
 
 	#[test]
 	fn knows_the_packages_it_grafts_under() {
-		let mounts = mounts();
+		let mounts = fixture_mounts();
 		assert!(mounts.has_module("odoo"));
 		assert!(mounts.has_module("odoo.addons"));
 		assert!(mounts.has_module("odoo.addons.fizz.api"));
@@ -207,11 +210,11 @@ mod tests {
 
 	#[test]
 	fn moves_a_mount_once_and_says_so() {
-		let mounts = mounts();
+		let mounts = fixture_mounts();
 		let unchanged = mounts.generation();
-		mounts.mount("odoo.addons.fizz", fixture().join("fizz"));
+		mounts.mount("odoo.addons.fizz", site_packages_fixture().join("fizz"));
 		assert_eq!(mounts.generation(), unchanged);
-		mounts.mount("odoo.addons.fizz", fixture().join("buzz"));
+		mounts.mount("odoo.addons.fizz", site_packages_fixture().join("buzz"));
 		assert_ne!(mounts.generation(), unchanged);
 	}
 }

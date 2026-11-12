@@ -10,10 +10,10 @@ use odoo_lsp::config::{CompletionsConfig, Config, ModuleConfig, ReferencesConfig
 use odoo_lsp::index::{_I, _R, Index};
 use odoo_lsp::lint::{Deny, Level, Ruleset, Strictness};
 use odoo_lsp::utils::strict_canonicalize;
-use ropey::Rope;
-use tower_lsp_server::ls_types::{NumberOrString, Uri};
 use odoo_lsp::{GITVER, NAME, VERSION, errloc, format_loc, loc, ok};
+use ropey::Rope;
 use serde_json::Value;
+use tower_lsp_server::ls_types::{NumberOrString, Uri};
 use tracing::{debug, warn};
 
 mod tsconfig;
@@ -296,7 +296,8 @@ async fn browse_findings(addons_path: &[&str], targets: &[&str], strictness: Str
 	}
 	let (event_sender, event_receiver) = std::sync::mpsc::channel();
 	let (rescan_sender, rescan_receiver) = tokio::sync::mpsc::unbounded_channel();
-	let browser = tokio::task::spawn_blocking(move || tui::browse(event_receiver, rescan_sender, strictness.deny));
+	let browser =
+		tokio::task::spawn_blocking(move || tui::run_findings_browser(event_receiver, rescan_sender, strictness.deny));
 	let addons_path = addons_path.iter().map(ToString::to_string).collect::<Vec<_>>();
 	let targets = targets.iter().map(ToString::to_string).collect::<Vec<_>>();
 	tokio::spawn(async move {
@@ -376,7 +377,10 @@ impl std::fmt::Display for Finding {
 }
 
 fn denied_count(findings: &[Finding], deny: Deny) -> usize {
-	findings.iter().filter(|finding| deny.fails(finding.level)).count()
+	findings
+		.iter()
+		.filter(|finding| deny.denies_level(finding.level))
+		.count()
 }
 
 async fn lint_findings(
@@ -392,7 +396,11 @@ async fn lint_findings(
 		backend.workspaces.insert(root, Workspace::default());
 	}
 	backend.ensure_nonoverlapping_roots();
-	let roots = backend.workspaces.iter().map(|root| root.key().to_owned()).collect::<Vec<_>>();
+	let roots = backend
+		.workspaces
+		.iter()
+		.map(|root| root.key().to_owned())
+		.collect::<Vec<_>>();
 	if roots.is_empty() {
 		anyhow::bail!("no addons to index: pass --addons-path, or run where a .odoo_lsp lists module roots");
 	}
@@ -414,7 +422,8 @@ fn python_files(targets: &[&str]) -> anyhow::Result<Vec<PathBuf>> {
 	let targets = if targets.is_empty() { &["."][..] } else { targets };
 	let mut files = vec![];
 	for target in targets {
-		let target = strict_canonicalize(target).with_context(|| format_loc!("{} could not be canonicalized", target))?;
+		let target =
+			strict_canonicalize(target).with_context(|| format_loc!("{} could not be canonicalized", target))?;
 		if target.is_file() {
 			files.push(target);
 			continue;
@@ -429,7 +438,7 @@ fn python_files(targets: &[&str]) -> anyhow::Result<Vec<PathBuf>> {
 async fn lint_file(backend: &BackendInner, path: &Path, strictness: Strictness) -> anyhow::Result<Vec<Finding>> {
 	let configured = backend.editor_strictness(path).ruleset;
 	let strictness = Strictness {
-		ruleset: strictness.ruleset.widest(configured),
+		ruleset: strictness.ruleset.merge(configured),
 		..strictness
 	};
 	let contents = std::fs::read_to_string(path)?;
@@ -445,7 +454,7 @@ async fn lint_file(backend: &BackendInner, path: &Path, strictness: Strictness) 
 	let display_path = pathdiff::diff_paths(path, current_dir()?).unwrap_or_else(|| path.to_path_buf());
 	let module = backend.index.find_module_of(path).map(|module| _R(module).to_string());
 	let findings = diagnostics.into_iter().filter_map(|diagnostic| {
-		let level = diagnostic.severity.and_then(Level::of_severity)?;
+		let level = diagnostic.severity.and_then(Level::from_severity)?;
 		let code = match diagnostic.code {
 			Some(NumberOrString::String(code)) => code,
 			Some(NumberOrString::Number(code)) => code.to_string(),

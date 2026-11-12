@@ -26,7 +26,11 @@ pub enum ScanEvent {
 	Failed(anyhow::Error),
 }
 
-pub fn browse(events: Receiver<ScanEvent>, rescans: UnboundedSender<()>, deny: Deny) -> anyhow::Result<usize> {
+pub fn run_findings_browser(
+	events: Receiver<ScanEvent>,
+	rescans: UnboundedSender<()>,
+	deny: Deny,
+) -> anyhow::Result<usize> {
 	let mut terminal = ratatui::init();
 	let mut browser = Browser {
 		deny,
@@ -52,7 +56,7 @@ fn browse_until_quit(
 		terminal.draw(|frame| browser.render(frame))?;
 		loop {
 			match events.try_recv() {
-				Ok(event) => browser.show_event(event),
+				Ok(event) => browser.apply_scan_event(event),
 				Err(TryRecvError::Empty) => break,
 				Err(TryRecvError::Disconnected) => return Ok(()),
 			}
@@ -80,7 +84,7 @@ fn browse_until_quit(
 				}
 			}
 			Action::ToggleGrouping => browser.toggle_grouping(),
-			Action::SwitchPane => browser.focus = browser.focus.other(),
+			Action::SwitchPane => browser.focus = browser.focus.next_pane(),
 			Action::FocusGroups => browser.focus = Pane::Groups,
 			Action::FocusFindings => browser.focus = Pane::Findings,
 			Action::Open => match browser.focus {
@@ -147,7 +151,9 @@ fn action_of_key(key: KeyEvent) -> Option<Action> {
 enum Verdict {
 	#[default]
 	Pending,
-	Finished { denied: usize },
+	Finished {
+		denied: usize,
+	},
 	Failed(String),
 }
 
@@ -155,11 +161,13 @@ enum Verdict {
 enum Scan {
 	#[default]
 	Collecting,
-	Linting { linted: usize, files: usize },
+	Linting {
+		linted: usize,
+		files: usize,
+	},
 	Finished,
 	Failed(String),
 }
-
 
 #[derive(Clone, Copy, Default)]
 enum Grouping {
@@ -169,23 +177,26 @@ enum Grouping {
 }
 
 impl Grouping {
-	fn other(self) -> Self {
+	fn next_grouping(self) -> Self {
 		match self {
 			Grouping::Module => Grouping::Rule,
 			Grouping::Rule => Grouping::Module,
 		}
 	}
 
-	fn noun(self) -> &'static str {
+	fn grouping_noun(self) -> &'static str {
 		match self {
 			Grouping::Module => "module",
 			Grouping::Rule => "rule",
 		}
 	}
 
-	fn label_of(self, finding: &Finding) -> String {
+	fn group_label(self, finding: &Finding) -> String {
 		match self {
-			Grouping::Module => finding.module.clone().unwrap_or_else(|| "(outside any module)".to_string()),
+			Grouping::Module => finding
+				.module
+				.clone()
+				.unwrap_or_else(|| "(outside any module)".to_string()),
 			Grouping::Rule => finding.code.clone(),
 		}
 	}
@@ -199,7 +210,7 @@ enum Pane {
 }
 
 impl Pane {
-	fn other(self) -> Self {
+	fn next_pane(self) -> Self {
 		match self {
 			Pane::Groups => Pane::Findings,
 			Pane::Findings => Pane::Groups,
@@ -215,9 +226,12 @@ struct Group {
 fn group_findings(findings: &[Finding], grouping: Grouping) -> Vec<Group> {
 	let mut groups = BTreeMap::<String, Vec<usize>>::new();
 	for (index, finding) in findings.iter().enumerate() {
-		groups.entry(grouping.label_of(finding)).or_default().push(index);
+		groups.entry(grouping.group_label(finding)).or_default().push(index);
 	}
-	groups.into_iter().map(|(label, members)| Group { label, members }).collect()
+	groups
+		.into_iter()
+		.map(|(label, members)| Group { label, members })
+		.collect()
 }
 
 #[derive(Default)]
@@ -236,12 +250,12 @@ struct Browser {
 }
 
 impl Browser {
-	fn show_event(&mut self, event: ScanEvent) {
+	fn apply_scan_event(&mut self, event: ScanEvent) {
 		match event {
 			ScanEvent::Progress(Progress::Collected { files }) => {
 				self.findings.clear();
 				self.scan = Scan::Linting { linted: 0, files };
-				self.regroup();
+				self.regroup_findings();
 			}
 			ScanEvent::Progress(Progress::Linted(findings)) => {
 				if let Scan::Linting { linted, .. } = &mut self.scan {
@@ -251,7 +265,7 @@ impl Browser {
 					return;
 				}
 				self.findings.extend(findings);
-				self.regroup();
+				self.regroup_findings();
 			}
 			ScanEvent::Finished => {
 				self.scan = Scan::Finished;
@@ -271,29 +285,32 @@ impl Browser {
 	}
 
 	fn toggle_grouping(&mut self) {
-		self.grouping = self.grouping.other();
+		self.grouping = self.grouping.next_grouping();
 		self.pinned_label = None;
-		self.regroup();
+		self.regroup_findings();
 	}
 
-	fn regroup(&mut self) {
+	fn regroup_findings(&mut self) {
 		let previous_label = self.selected_group().map(|group| group.label.clone());
 		self.groups = group_findings(&self.findings, self.grouping);
-		let pinned = (self.pinned_label.as_ref())
-			.and_then(|label| self.groups.iter().position(|group| &group.label == label));
+		let pinned =
+			(self.pinned_label.as_ref()).and_then(|label| self.groups.iter().position(|group| &group.label == label));
 		let first = if self.groups.is_empty() { None } else { Some(0) };
 		self.group_cursor.select(pinned.or(first));
 		if self.pinned_label.is_none() {
 			self.pinned_label = self.selected_group().map(|group| group.label.clone());
 		}
-		let stayed = previous_label.is_some_and(|label| self.selected_group().is_some_and(|group| group.label == label));
+		let stayed =
+			previous_label.is_some_and(|label| self.selected_group().is_some_and(|group| group.label == label));
 		if !stayed {
 			self.reset_finding_cursor();
 		}
 	}
 
 	fn reset_finding_cursor(&mut self) {
-		let first = self.selected_group().and_then(|group| if group.members.is_empty() { None } else { Some(0) });
+		let first = self
+			.selected_group()
+			.and_then(|group| if group.members.is_empty() { None } else { Some(0) });
 		self.finding_cursor.select(first);
 	}
 
@@ -349,11 +366,13 @@ impl Browser {
 			Span::from(format!("{warnings} warnings")).fg(level_color(Level::Warning)),
 			Span::from(", "),
 			Span::from(format!("{pedantic} pedantic")).fg(level_color(Level::Pedantic)),
-			Span::from(format!(" · by {}", self.grouping.noun())),
+			Span::from(format!(" · by {}", self.grouping.grouping_noun())),
 		];
 		match &self.scan {
 			Scan::Collecting => spans.push(Span::from(" · indexing…").yellow()),
-			Scan::Linting { linted, files } => spans.push(Span::from(format!(" · scanning {linted}/{files} files")).yellow()),
+			Scan::Linting { linted, files } => {
+				spans.push(Span::from(format!(" · scanning {linted}/{files} files")).yellow())
+			}
 			Scan::Finished => {}
 			Scan::Failed(reason) => spans.push(Span::from(format!(" · scan failed: {reason}")).red()),
 		}
@@ -392,7 +411,7 @@ impl Browser {
 				Span::from(format!(" ({})", group.members.len())).dim(),
 			]))
 		});
-		let block = pane_block(format!("{}s", self.grouping.noun()), self.focus, Pane::Groups);
+		let block = pane_block(format!("{}s", self.grouping.grouping_noun()), self.focus, Pane::Groups);
 		let list = List::new(items).block(block).highlight_style(Style::new().reversed());
 		frame.render_stateful_widget(list, area, &mut self.group_cursor);
 	}
@@ -401,7 +420,7 @@ impl Browser {
 		let (title, items) = match self.selected_group() {
 			Some(group) => {
 				let items = (group.members.iter())
-					.map(|&index| finding_item(&self.findings[index]))
+					.map(|&index| finding_list_item(&self.findings[index]))
 					.collect::<Vec<_>>();
 				(group.label.clone(), items)
 			}
@@ -448,8 +467,11 @@ enum CursorSyntax {
 }
 
 impl CursorSyntax {
-	fn of_program(program: &str) -> Self {
-		let name = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
+	fn for_editor_program(program: &str) -> Self {
+		let name = Path::new(program)
+			.file_name()
+			.and_then(|name| name.to_str())
+			.unwrap_or(program);
 		match name {
 			"hx" | "helix" | "subl" | "zed" => CursorSyntax::PathLineColumn,
 			"emacs" | "emacsclient" | "micro" | "kak" => CursorSyntax::PlusLineColumn,
@@ -460,7 +482,7 @@ impl CursorSyntax {
 		}
 	}
 
-	fn arguments(&self, path: &str, line: u32, column: u32) -> Vec<String> {
+	fn editor_arguments(&self, path: &str, line: u32, column: u32) -> Vec<String> {
 		match self {
 			CursorSyntax::PathLineColumn => vec![format!("{path}:{line}:{column}")],
 			CursorSyntax::PlusLineColumn => vec![format!("+{line}:{column}"), path.to_string()],
@@ -477,7 +499,7 @@ fn editor_invocation(editor: &str, path: &Path, line: u32, column: u32) -> Optio
 	let program = words.next()?.to_string();
 	let mut arguments = words.map(ToString::to_string).collect::<Vec<_>>();
 	let path = path.to_string_lossy();
-	arguments.extend(CursorSyntax::of_program(&program).arguments(&path, line, column));
+	arguments.extend(CursorSyntax::for_editor_program(&program).editor_arguments(&path, line, column));
 	Some((program, arguments))
 }
 
@@ -499,13 +521,23 @@ fn pane_block(title: String, focus: Pane, pane: Pane) -> Block<'static> {
 		(Pane::Groups, Pane::Groups) | (Pane::Findings, Pane::Findings) => true,
 		(Pane::Groups, Pane::Findings) | (Pane::Findings, Pane::Groups) => false,
 	};
-	let border = if focused { Style::new().cyan() } else { Style::new().dark_gray() };
+	let border = if focused {
+		Style::new().cyan()
+	} else {
+		Style::new().dark_gray()
+	};
 	Block::bordered().title(format!(" {title} ")).border_style(border)
 }
 
-fn finding_item(finding: &Finding) -> ListItem<'static> {
+fn finding_list_item(finding: &Finding) -> ListItem<'static> {
 	ListItem::new(Line::from(vec![
-		Span::from(format!("{}:{}:{} ", finding.path.display(), finding.line, finding.column)).dim(),
+		Span::from(format!(
+			"{}:{}:{} ",
+			finding.path.display(),
+			finding.line,
+			finding.column
+		))
+		.dim(),
 		Span::from(finding.level.to_string()).fg(level_color(finding.level)),
 		Span::from(format!("[{}] ", finding.code)),
 		Span::from(finding.message.clone()),
@@ -527,7 +559,7 @@ mod tests {
 	use ratatui::backend::TestBackend;
 	use std::path::PathBuf;
 
-	fn finding(module: Option<&str>, code: &str, level: Level) -> Finding {
+	fn sample_finding(module: Option<&str>, code: &str, level: Level) -> Finding {
 		Finding {
 			path: PathBuf::from("gauge/models.py"),
 			module: module.map(ToString::to_string),
@@ -539,21 +571,21 @@ mod tests {
 		}
 	}
 
-	fn sample() -> Vec<Finding> {
+	fn sample_findings() -> Vec<Finding> {
 		vec![
-			finding(Some("gauge"), "unknown-model", Level::Error),
-			finding(Some("dial"), "missing-xml-id", Level::Warning),
-			finding(None, "unknown-model", Level::Error),
-			finding(Some("gauge"), "mapped-ids", Level::Pedantic),
+			sample_finding(Some("gauge"), "unknown-model", Level::Error),
+			sample_finding(Some("dial"), "missing-xml-id", Level::Warning),
+			sample_finding(None, "unknown-model", Level::Error),
+			sample_finding(Some("gauge"), "mapped-ids", Level::Pedantic),
 		]
 	}
 
-	fn scan_through(browser: &mut Browser, findings: Vec<Finding>) {
-		browser.show_event(ScanEvent::Progress(Progress::Collected { files: findings.len() }));
+	fn replay_scan(browser: &mut Browser, findings: Vec<Finding>) {
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Collected { files: findings.len() }));
 		for finding in findings {
-			browser.show_event(ScanEvent::Progress(Progress::Linted(vec![finding])));
+			browser.apply_scan_event(ScanEvent::Progress(Progress::Linted(vec![finding])));
 		}
-		browser.show_event(ScanEvent::Finished);
+		browser.apply_scan_event(ScanEvent::Finished);
 	}
 
 	fn selected_label(browser: &Browser) -> Option<&str> {
@@ -561,12 +593,15 @@ mod tests {
 	}
 
 	fn labels_and_sizes(groups: &[Group]) -> Vec<(&str, usize)> {
-		groups.iter().map(|group| (group.label.as_str(), group.members.len())).collect()
+		groups
+			.iter()
+			.map(|group| (group.label.as_str(), group.members.len()))
+			.collect()
 	}
 
 	#[test]
 	fn groups_by_module_with_a_bucket_for_strays() {
-		let groups = group_findings(&sample(), Grouping::Module);
+		let groups = group_findings(&sample_findings(), Grouping::Module);
 		assert_eq!(
 			labels_and_sizes(&groups),
 			[("(outside any module)", 1), ("dial", 1), ("gauge", 2)]
@@ -575,7 +610,7 @@ mod tests {
 
 	#[test]
 	fn groups_by_rule_code() {
-		let groups = group_findings(&sample(), Grouping::Rule);
+		let groups = group_findings(&sample_findings(), Grouping::Rule);
 		assert_eq!(
 			labels_and_sizes(&groups),
 			[("mapped-ids", 1), ("missing-xml-id", 1), ("unknown-model", 2)]
@@ -602,12 +637,12 @@ mod tests {
 	#[test]
 	fn rescan_keeps_the_selected_group() {
 		let mut browser = Browser::default();
-		scan_through(&mut browser, sample());
+		replay_scan(&mut browser, sample_findings());
 		browser.move_cursor(Step::Down);
 		browser.move_cursor(Step::Down);
 		assert_eq!(selected_label(&browser), Some("gauge"));
 		browser.restart_scan();
-		scan_through(&mut browser, sample().split_off(1));
+		replay_scan(&mut browser, sample_findings().split_off(1));
 		assert_eq!(selected_label(&browser), Some("gauge"));
 		assert_eq!(browser.selected_group().map(|group| group.members.len()), Some(1));
 		assert_eq!(browser.finding_cursor.selected(), Some(0));
@@ -616,18 +651,22 @@ mod tests {
 	#[test]
 	fn streamed_groups_do_not_move_the_selection() {
 		let mut browser = Browser::default();
-		let mut findings = sample();
+		let mut findings = sample_findings();
 		findings.rotate_left(1);
-		browser.show_event(ScanEvent::Progress(Progress::Collected { files: 4 }));
-		browser.show_event(ScanEvent::Progress(Progress::Linted(vec![findings.pop().unwrap()])));
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Collected { files: 4 }));
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Linted(vec![findings.pop().unwrap()])));
 		assert_eq!(selected_label(&browser), Some("gauge"));
 		browser.focus = Pane::Findings;
 		for finding in findings {
-			browser.show_event(ScanEvent::Progress(Progress::Linted(vec![finding])));
+			browser.apply_scan_event(ScanEvent::Progress(Progress::Linted(vec![finding])));
 		}
 		assert_eq!(selected_label(&browser), Some("gauge"));
 		browser.move_cursor(Step::Down);
-		browser.show_event(ScanEvent::Progress(Progress::Linted(vec![finding(Some("aaa"), "unknown-model", Level::Error)])));
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Linted(vec![sample_finding(
+			Some("aaa"),
+			"unknown-model",
+			Level::Error,
+		)])));
 		assert_eq!(selected_label(&browser), Some("gauge"));
 		assert_eq!(browser.finding_cursor.selected(), Some(1));
 	}
@@ -639,12 +678,12 @@ mod tests {
 			..Browser::default()
 		};
 		assert!(matches!(browser.verdict, Verdict::Pending));
-		scan_through(&mut browser, sample());
+		replay_scan(&mut browser, sample_findings());
 		assert!(matches!(browser.verdict, Verdict::Finished { denied: 3 }));
 		browser.restart_scan();
-		browser.show_event(ScanEvent::Progress(Progress::Collected { files: 4 }));
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Collected { files: 4 }));
 		assert!(matches!(browser.verdict, Verdict::Finished { denied: 3 }));
-		browser.show_event(ScanEvent::Failed(anyhow::anyhow!("gone")));
+		browser.apply_scan_event(ScanEvent::Failed(anyhow::anyhow!("gone")));
 		assert!(matches!(browser.verdict, Verdict::Failed(_)));
 	}
 
@@ -653,11 +692,20 @@ mod tests {
 		let path = Path::new("gauge/models.py");
 		let invocation = |editor| editor_invocation(editor, path, 12, 5).unwrap();
 		let owned = |program: &str, arguments: &[&str]| {
-			(program.to_string(), arguments.iter().map(ToString::to_string).collect::<Vec<_>>())
+			(
+				program.to_string(),
+				arguments.iter().map(ToString::to_string).collect::<Vec<_>>(),
+			)
 		};
 		assert_eq!(invocation("helix"), owned("helix", &["gauge/models.py:12:5"]));
-		assert_eq!(invocation("/usr/bin/hx"), owned("/usr/bin/hx", &["gauge/models.py:12:5"]));
-		assert_eq!(invocation("nvim"), owned("nvim", &["+call cursor(12, 5)", "gauge/models.py"]));
+		assert_eq!(
+			invocation("/usr/bin/hx"),
+			owned("/usr/bin/hx", &["gauge/models.py:12:5"])
+		);
+		assert_eq!(
+			invocation("nvim"),
+			owned("nvim", &["+call cursor(12, 5)", "gauge/models.py"])
+		);
 		assert_eq!(invocation("nano"), owned("nano", &["+12,5", "gauge/models.py"]));
 		assert_eq!(
 			invocation("emacsclient -t"),
@@ -678,23 +726,26 @@ mod tests {
 			Some(Action::Open)
 		);
 		let mut browser = Browser::default();
-		scan_through(&mut browser, sample());
-		assert_eq!(browser.selected_finding().map(|finding| finding.code.as_str()), Some("unknown-model"));
+		replay_scan(&mut browser, sample_findings());
+		assert_eq!(
+			browser.selected_finding().map(|finding| finding.code.as_str()),
+			Some("unknown-model")
+		);
 	}
 
 	#[test]
 	fn reports_progress_while_linting() {
 		let mut browser = Browser::default();
-		browser.show_event(ScanEvent::Progress(Progress::Collected { files: 3 }));
-		browser.show_event(ScanEvent::Progress(Progress::Linted(vec![])));
-		let screen = screen(&mut browser);
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Collected { files: 3 }));
+		browser.apply_scan_event(ScanEvent::Progress(Progress::Linted(vec![])));
+		let screen = render_screen(&mut browser);
 		assert!(screen.contains("· scanning 1/3 files"), "{screen}");
 	}
 
 	#[test]
 	fn cursor_stops_at_both_ends() {
 		let mut browser = Browser::default();
-		scan_through(&mut browser, sample());
+		replay_scan(&mut browser, sample_findings());
 		for _ in 0..5 {
 			browser.move_cursor(Step::Up);
 		}
@@ -708,18 +759,22 @@ mod tests {
 	#[test]
 	fn failed_rescan_keeps_the_last_findings() {
 		let mut browser = Browser::default();
-		scan_through(&mut browser, sample());
-		browser.show_event(ScanEvent::Failed(anyhow::anyhow!("no addons to index")));
+		replay_scan(&mut browser, sample_findings());
+		browser.apply_scan_event(ScanEvent::Failed(anyhow::anyhow!("no addons to index")));
 		assert_eq!(browser.findings.len(), 4);
 		assert!(matches!(browser.scan, Scan::Failed(_)));
 	}
 
-	fn screen(browser: &mut Browser) -> String {
+	fn render_screen(browser: &mut Browser) -> String {
 		let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
 		terminal.draw(|frame| browser.render(frame)).unwrap();
 		let buffer = terminal.backend().buffer();
 		(0..buffer.area.height)
-			.map(|row| (0..buffer.area.width).map(|column| buffer[(column, row)].symbol()).collect::<String>())
+			.map(|row| {
+				(0..buffer.area.width)
+					.map(|column| buffer[(column, row)].symbol())
+					.collect::<String>()
+			})
 			.collect::<Vec<_>>()
 			.join("\n")
 	}
@@ -727,11 +782,14 @@ mod tests {
 	#[test]
 	fn renders_groups_and_the_selected_findings() {
 		let mut browser = Browser::default();
-		scan_through(&mut browser, sample());
+		replay_scan(&mut browser, sample_findings());
 		browser.move_cursor(Step::Down);
 		browser.move_cursor(Step::Down);
-		let screen = screen(&mut browser);
-		assert!(screen.contains("2 errors, 1 warnings, 1 pedantic · by module"), "{screen}");
+		let screen = render_screen(&mut browser);
+		assert!(
+			screen.contains("2 errors, 1 warnings, 1 pedantic · by module"),
+			"{screen}"
+		);
 		assert!(screen.contains("gauge (2)"), "{screen}");
 		assert!(
 			screen.contains("gauge/models.py:3:9 pedantic[mapped-ids] mapped-ids here"),
@@ -742,7 +800,7 @@ mod tests {
 
 	#[test]
 	fn renders_the_scan_in_progress() {
-		let screen = screen(&mut Browser::default());
+		let screen = render_screen(&mut Browser::default());
 		assert!(screen.contains("· indexing…"), "{screen}");
 	}
 }

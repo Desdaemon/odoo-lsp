@@ -1,16 +1,15 @@
 use std::str::FromStr;
-use std::{borrow::Cow, cmp::Ordering, ops::ControlFlow, path::Path};
+use std::{borrow::Cow, cmp::Ordering, path::Path};
 
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location};
 use tracing::{debug, warn};
 use tree_sitter::{Node, QueryCursor};
 
-use crate::analyze::type_cache;
-use crate::index::{_R, Index};
+use crate::index::{_G, _R};
 use crate::prelude::*;
 
 use crate::{
-	analyze::{FORM_METHODS, Scope, ScopeAnchor, Type, determine_scope},
+	analyze::{MethodMembers, ModelCall, UnknownMember},
 	backend::BackendInner,
 	lint::{Rule, Strictness},
 	model::{ModelName, ResolveMappedError},
@@ -116,7 +115,7 @@ impl BackendInner {
 							} else {
 								continue;
 							};
-							diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)))
+							diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)))
 						}
 					}
 					Some(PyCompletions::Model) => {
@@ -129,7 +128,7 @@ impl BackendInner {
 								let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 								if !has_model.unwrap_or(false) {
 									let rule = Rule::UnknownModel(model);
-									diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
+									diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 								}
 								continue;
 							}
@@ -148,7 +147,7 @@ impl BackendInner {
 							let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 							if !has_model.unwrap_or(false) {
 								let rule = Rule::UnknownModel(model);
-								diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
+								diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 							} else if field_model.is_none() {
 								field_model = Some(&contents[range]);
 							}
@@ -185,7 +184,7 @@ impl BackendInner {
 					}
 					Some(PyCompletions::Mapped) => {
 						if let Some(span) = mapped_ids_span(capture.node, &contents) {
-							diagnostics.push(Rule::MappedIds.diagnostic(span_conv(span)));
+							diagnostics.push(Rule::MappedIds.diagnostic_at(span_conv(span)));
 						}
 						self.diagnose_mapped(
 							rope,
@@ -237,7 +236,7 @@ impl BackendInner {
 						let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 						if !has_model.unwrap_or(false) {
 							let rule = Rule::UnknownModel(model);
-							diagnostics.push(rule.diagnostic(rope_conv(range.map_unit(ByteOffset), rope)));
+							diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 						}
 					}
 					"domain" => {
@@ -288,7 +287,7 @@ impl BackendInner {
 				}
 			}
 		}
-		strictness.retain_reported(diagnostics, rope);
+		strictness.retain_reported_diagnostics(diagnostics, rope);
 	}
 	fn diagnose_python_scope(
 		&self,
@@ -298,66 +297,53 @@ impl BackendInner {
 		diagnostics: &mut Vec<Diagnostic>,
 		path: &str,
 	) {
-		// Most of these steps are similar to what is done inside model_of_range.
-		let offset = node.start_byte();
-		let (model, receiver, fn_scope) = match determine_scope(root, contents, offset) {
-			Some(ScopeAnchor::Method { model, receiver, body }) => (model, receiver, body),
-			Some(ScopeAnchor::Standalone(_)) | None => return,
+		let members = self.index.unknown_members(root, node, contents, None);
+		let Some(MethodMembers { owner, unknown, calls }) = members else {
+			return;
 		};
-		let model = match model {
-			Some(model) => &contents[model.byte_range().shrink(1)],
-			None => return,
-		};
-		let mut scope = Scope::default();
-		scope.super_ = Some(receiver.into());
-		scope.insert(
-			receiver.to_string(),
-			type_cache().get_or_intern(Type::Model(model.into())),
-		);
-		let scope_end = fn_scope.end_byte();
-		Index::walk_scope(fn_scope, Some(scope), |scope, node| {
-			let entered = (self.index).build_scope(scope, node, scope_end, contents)?;
-
-			let attribute = node.child_by_field_name("attribute");
-			if node.kind() != "attribute" || attribute.as_ref().unwrap().kind() != "identifier" {
-				return ControlFlow::Continue(entered);
+		let deferred = _G(owner)
+			.map(ModelName::from)
+			.filter(|owner| self.relies_on_inheritors(*owner));
+		for UnknownMember { model, member, range } in unknown {
+			if deferred == Some(model) {
+				continue;
 			}
-
-			let attribute = attribute.unwrap();
-			let prop = &contents[attribute.byte_range()];
-			if prop.starts_with('_') || FORM_METHODS.contains(prop) {
-				return ControlFlow::Continue(entered);
-			}
-
-			let Some(lhs_t) = (self.index).type_of(node.child_by_field_name("object").unwrap(), scope, contents) else {
-				return ControlFlow::Continue(entered);
-			};
-			let lhs_t = type_cache().resolve(lhs_t);
-
-			let Some(model_name) = (self.index).try_resolve_model(lhs_t, scope) else {
-				return ControlFlow::Continue(entered);
-			};
-
-			if (self.index).has_attribute(lhs_t, &contents[attribute.byte_range()], scope) {
-				return ControlFlow::Continue(entered);
-			}
-
-			let attr_name = &contents[attribute.byte_range()];
-			let related_information = (self.index.stranded_bridge_extending(_R(model_name)))
-				.and_then(|bridge| self.stranded_bridge_hints(bridge, model_name, attr_name, path));
-
+			let related_information = (self.index.stranded_bridge_extending(_R(model)))
+				.and_then(|bridge| self.stranded_bridge_hints(bridge, model, member, path));
 			let rule = Rule::UnknownMember {
-				model: _R(model_name),
+				model: _R(model),
 				kind: PropertyKind::Property,
-				member: attr_name,
+				member,
 			};
 			diagnostics.push(Diagnostic {
 				related_information,
-				..rule.diagnostic(span_conv(attribute.range()))
+				..rule.diagnostic_at(span_conv(range))
 			});
+		}
+		for ModelCall { model, method, range } in calls {
+			if self.relies_on_inheritors(model) {
+				continue;
+			}
+			for gap in self.index.mixin_gaps(model, method).iter() {
+				let rule = Rule::MixinMember {
+					model: _R(model),
+					mixin: _R(gap.mixin),
+					method: &gap.method,
+					member: &gap.member,
+				};
+				diagnostics.push(Diagnostic {
+					related_information: Some(vec![DiagnosticRelatedInformation {
+						location: gap.location.clone().into(),
+						message: format!("`{}` is used here", gap.member),
+					}]),
+					..rule.diagnostic_at(span_conv(range))
+				});
+			}
+		}
+	}
 
-			ControlFlow::Continue(entered)
-		});
+	fn relies_on_inheritors(&self, model: ModelName) -> bool {
+		(self.index.models.get(&model)).is_some_and(|entry| entry.storage.relies_on_inheritors())
 	}
 
 	fn diagnose_python_imports(&self, diagnostics: &mut Vec<Diagnostic>, contents: &str, root: Node) {
@@ -402,7 +388,7 @@ impl BackendInner {
 
 				// Try to resolve the module path
 				if self.index.resolve_py_module(&full_module_path).is_none() {
-					diagnostics.push(Rule::UnresolvedImport(&name).diagnostic(span_conv(node.range())));
+					diagnostics.push(Rule::UnresolvedImport(&name).diagnostic_at(span_conv(node.range())));
 				}
 			}
 		}
@@ -430,7 +416,7 @@ impl BackendInner {
 		if single_field {
 			if let Some(dot) = needle.find('.') {
 				let message_range = range.start.0 + dot..range.end.0;
-				diagnostics.push(Rule::DottedAccess.diagnostic(rope_conv(message_range.map_unit(ByteOffset), rope)));
+				diagnostics.push(Rule::DottedAccess.diagnostic_at(rope_conv(message_range.map_unit(ByteOffset), rope)));
 				needle = &needle[..dot];
 				range = (range.start.0..range.start.0 + dot).map_unit(ByteOffset);
 			}
@@ -438,7 +424,7 @@ impl BackendInner {
 			match (self.index.models).resolve_mapped(&mut model, &mut needle, Some(&mut range)) {
 				Ok(()) => {}
 				Err(ResolveMappedError::NonRelational) => {
-					diagnostics.push(Rule::NonRelational(needle).diagnostic(rope_conv(range, rope)));
+					diagnostics.push(Rule::NonRelational(needle).diagnostic_at(rope_conv(range, rope)));
 					return;
 				}
 			}
@@ -464,7 +450,7 @@ impl BackendInner {
 				return;
 			}
 			if let Some(key) = _G(needle) {
-				match site.expects() {
+				match site.expected_property_kind() {
 					PropertyKind::Field => {
 						let Some(fields) = entry.fields.as_ref() else { return };
 						has_property = fields.contains_key(&key)
@@ -479,10 +465,10 @@ impl BackendInner {
 		if !has_property {
 			let rule = Rule::UnknownMember {
 				model: _R(model),
-				kind: site.expects(),
+				kind: site.expected_property_kind(),
 				member: needle,
 			};
-			diagnostics.push(rule.diagnostic(rope_conv(range, rope)));
+			diagnostics.push(rule.diagnostic_at(rope_conv(range, rope)));
 		}
 	}
 
@@ -533,7 +519,7 @@ impl BackendInner {
 						range.start_point.column += 2; // Skip quote and following space
 						range.end_point.column -= 1;
 
-						diagnostics.push(Rule::UnavailableModule(dep_name).diagnostic(span_conv(range)));
+						diagnostics.push(Rule::UnavailableModule(dep_name).diagnostic_at(span_conv(range)));
 					}
 				}
 				None => {}
@@ -772,7 +758,9 @@ impl BackendInner {
 }
 
 fn mapped_ids_span(argument: Node, contents: &str) -> Option<tree_sitter::Range> {
-	let arguments = argument.parent().filter(|arguments| arguments.named_child_count() == 1)?;
+	let arguments = argument
+		.parent()
+		.filter(|arguments| arguments.named_child_count() == 1)?;
 	let method = (arguments.parent()?.child_by_field_name("function")?).child_by_field_name("attribute")?;
 	if &contents[method.byte_range()] != "mapped" || &contents[argument.byte_range().shrink(1)] != "id" {
 		return None;

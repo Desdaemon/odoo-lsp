@@ -16,12 +16,12 @@ fn main() {
 		root: Some(&root),
 		..Default::default()
 	};
-	let Some(executable) = Interpreter::discover(discovery) else {
+	let Some(executable) = Interpreter::discover_executable(discovery) else {
 		eprintln!("No VIRTUAL_ENV defined and no .venv found at the working directory!");
 		exit(1);
 	};
 
-	let interpreter = Interpreter::probe(&executable).unwrap();
+	let interpreter = Interpreter::probe_executable(&executable).unwrap();
 	eprintln!(
 		"# {} (Python {}.{} on {})",
 		executable.display(),

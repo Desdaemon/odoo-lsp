@@ -19,12 +19,10 @@ use crate::{ImStr, dig, format_loc};
 use ts_macros::query;
 
 mod scope;
-mod stub_types;
 pub use scope::Scope;
 pub(crate) use stub_types::{
 	Access, Binding, Declaration, ModuleBinding, SourceNames, StubSignature, declaration_at, declaration_of,
-	declared_type,
-	declaring_member, member_declaration, method_signatures, resolved_declaration,
+	declared_type, declaring_member, member_declaration, method_signatures, resolved_declaration,
 };
 
 macro_rules! _C {
@@ -59,17 +57,20 @@ macro_rules! _TR {
 
 mod calls;
 mod field_site;
+mod mixins;
 mod recordset;
+mod stub_types;
 mod types;
-pub use calls::{Aggregate, aggregate_spec};
+pub use calls::{Aggregate, parse_aggregate_spec};
 pub use field_site::{DOTTED_GROUPBY, FieldArgument, FieldSite};
+pub use mixins::{MethodMembers, MixinDefinition, MixinGap, ModelCall, UnknownMember};
 pub use recordset::{Availability, FORM_METHODS, MemberType, RECORDSET_MEMBERS, RecordsetMember, Series};
-use recordset::{member_at, recordset_call, recordset_member};
+use recordset::{recordset_call, recordset_member, recordset_member_in_series};
 pub use types::{
 	ClassId, DictKey, FunctionParam, Properties, ReifiedClass, Type, TypeArguments, TypeCache, TypeId, class,
 	type_cache,
 };
-use types::{PrepareCallScopeError, class_of, hooked_attribute};
+use types::{PrepareCallScopeError, builtin_attribute_type, class_of};
 
 fn overridden_series(call: Node<'_>, contents: &str) -> Option<Series> {
 	let callee = call.python_nth_named_child::<0>()?;
@@ -177,11 +178,11 @@ impl Index {
 	}
 	pub fn type_of_range(&self, root: Node<'_>, range: ByteRange, contents: &str) -> Option<(TypeId, Scope)> {
 		let anchor = determine_scope(root, contents, range.start.0)?;
-		let body = anchor.body();
-		let scope = anchored_scope(&anchor, contents);
+		let scope_node = anchor.scope_node();
+		let scope = scope_with_receiver(&anchor, contents);
 		// TODO: a field declaration names its own type
-		let node_at_cursor = body.descendant_for_byte_range(range.start.0, range.end.0)?;
-		if node_at_cursor.kind() == "identifier" && body.child_by_field_name("name") == Some(node_at_cursor) {
+		let node_at_cursor = scope_node.descendant_for_byte_range(range.start.0, range.end.0)?;
+		if node_at_cursor.kind() == "identifier" && scope_node.child_by_field_name("name") == Some(node_at_cursor) {
 			let (model, _) = anchor.model_receiver(contents)?;
 			return Some((
 				_T!(Type::Method(
@@ -191,13 +192,14 @@ impl Index {
 				scope,
 			));
 		}
-		self.type_of_node(Some(scope), body, range, contents)
+		self.type_of_node(Some(scope), scope_node, range, contents)
 	}
 	pub fn scope_at(&self, root: Node<'_>, offset: usize, contents: &str) -> Option<Scope> {
 		let anchor = determine_scope(root, contents, offset)?;
-		let body = anchor.body();
-		let mut scope = self.walked_scope(anchored_scope(&anchor, contents), body, offset, contents);
-		for name in bound_names(body, offset, contents) {
+		let scope_node = anchor.scope_node();
+		let mut scope =
+			self.build_scope_to_offset(scope_with_receiver(&anchor, contents), scope_node, offset, contents);
+		for name in bound_names(scope_node, offset, contents) {
 			if scope.get(name.as_str()).is_none() {
 				scope.insert(name, _T!(Type::Value));
 			}
@@ -211,14 +213,14 @@ impl Index {
 		range: ByteRange,
 		contents: &str,
 	) -> Option<(TypeId, Scope)> {
-		let scope = self.walked_scope(scope.unwrap_or_default(), node, range.end.0, contents);
+		let scope = self.build_scope_to_offset(scope.unwrap_or_default(), node, range.end.0, contents);
 		let node_at_cursor = node.descendant_for_byte_range(range.start.0, range.end.0)?;
 		let type_at_cursor = self.type_of(node_at_cursor, &scope, contents)?;
 		Some((type_at_cursor, scope))
 	}
-	fn walked_scope(&self, mut scope: Scope, body: Node<'_>, offset: usize, contents: &str) -> Scope {
-		scope.read_names_of(contents);
-		let (outer, walked) = Self::walk_scope(body, Some(scope), |scope, node| {
+	fn build_scope_to_offset(&self, mut scope: Scope, scope_node: Node<'_>, offset: usize, contents: &str) -> Scope {
+		scope.parse_source_names_once(contents);
+		let (outer, walked) = Self::walk_scope(scope_node, Some(scope), |scope, node| {
 			self.build_scope(scope, node, offset, contents)
 		});
 		walked.unwrap_or(outer)
@@ -231,7 +233,7 @@ impl Index {
 	/// [ControlFlow::Break]. Otherwise, [ControlFlow::Continue] has a continuation value
 	/// that must be passed up the chain, since it indicates whether [Scope::enter] was called.
 	pub fn build_scope(&self, scope: &mut Scope, node: Node, offset: usize, contents: &str) -> ScopeControlFlow {
-		scope.read_names_of(contents);
+		scope.parse_source_names_once(contents);
 		if node.start_byte() > offset {
 			return ControlFlow::Break(Some(core::mem::take(scope)));
 		}
@@ -239,7 +241,7 @@ impl Index {
 			"import_statement" | "import_from_statement" => {
 				if let Some(stubs) = self.stubs.get() {
 					for (bound_name, qualified_path) in imported_bindings(node, contents) {
-						if let Some(type_) = stub_types::type_of_qualified(stubs, &qualified_path) {
+						if let Some(type_) = stub_types::type_of_qualified_name(stubs, &qualified_path) {
 							scope.insert(bound_name.to_string(), _T!(type_));
 						}
 					}
@@ -264,8 +266,8 @@ impl Index {
 					let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 					let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 					let key = self.type_of(key, scope, contents);
-					scope.update(&contents[map.byte_range()], |type_| {
-						ascribed_into_map(type_, literal_key, key, value)
+					scope.edit_variable(&contents[map.byte_range()], |type_| {
+						assign_into_map(type_, literal_key, key, value)
 					});
 				} else if lhs.kind() == "pattern_list"
 					&& let Some(rhs) = lhs.python_next_named_sibling()
@@ -326,7 +328,8 @@ impl Index {
 					&& let callee = mapped_call
 						.nodes_for_capture_index(MappedCall::Callee as _)
 						.next()
-						.unwrap() && let Some(tid) = self.type_of(callee, scope, contents)
+						.unwrap()
+					&& let Some(tid) = self.type_of(callee, scope, contents)
 				{
 					let iter = mapped_call
 						.nodes_for_capture_index(MappedCall::Iter as _)
@@ -347,11 +350,11 @@ impl Index {
 					&& let Some(tid) = self.type_of(value, scope, contents)
 				{
 					if let Some(list) = call.nodes_for_capture_index(PythonBuiltinCall::AppendList as _).next() {
-						scope.update(&contents[list.byte_range()], |type_| {
+						scope.edit_variable(&contents[list.byte_range()], |type_| {
 							let Type::Class(ReifiedClass(class, arguments)) = type_ else {
 								return false;
 							};
-							if !class.is(class::LIST) || !arguments.is_empty() {
+							if !class.has_qualified_name(class::LIST) || !arguments.is_empty() {
 								return false;
 							}
 							*arguments = [tid].into();
@@ -367,12 +370,12 @@ impl Index {
 						let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 						let key = self.type_of(key, scope, contents);
 
-						scope.update(&contents[map.byte_range()], |type_| match type_ {
+						scope.edit_variable(&contents[map.byte_range()], |type_| match type_ {
 							Type::DictBag(properties) => {
-								literal_key.is_some_and(|literal| appended_into_bag(properties, literal, tid))
+								literal_key.is_some_and(|literal| append_into_bag(properties, literal, tid))
 							}
-							Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) => {
-								appended_into_dict(arguments, key, tid)
+							Type::Class(ReifiedClass(class, arguments)) if class.has_qualified_name(class::DICT) => {
+								append_into_dict(arguments, key, tid)
 							}
 							_ => false,
 						});
@@ -407,14 +410,14 @@ impl Index {
 						}
 					}
 
-					scope.update(&contents[map.byte_range()], |type_| {
+					scope.edit_variable(&contents[map.byte_range()], |type_| {
 						let mut ascribed = false;
 						for (key, value) in properties.splay() {
 							let (literal, key) = match key {
 								DictKey::String(literal) => (Some(literal.as_str()), Some(_T!(_C!(class::STR)))),
 								DictKey::Type(key) => (None, Some(*key)),
 							};
-							ascribed |= ascribed_into_map(type_, literal, key, *value);
+							ascribed |= assign_into_map(type_, literal, key, *value);
 						}
 						ascribed
 					});
@@ -437,8 +440,8 @@ impl Index {
 					let value = self.type_of(value, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 					let literal_key = dig!(key, string_content[1]).map(|key| &contents[key.byte_range()]);
 					let key = self.type_of(key, scope, contents);
-					scope.update(&contents[map.byte_range()], |type_| {
-						ascribed_into_map(type_, literal_key, key, value)
+					scope.edit_variable(&contents[map.byte_range()], |type_| {
+						assign_into_map(type_, literal_key, key, value)
 					});
 				}
 			}
@@ -525,7 +528,9 @@ impl Index {
 					}
 					Type::Env => Some(_T!["unknown"]),
 					Type::Model(_) => Some(obj_ty),
-					Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) && arguments.len() == 2 => {
+					Type::Class(ReifiedClass(class, arguments))
+						if class.has_qualified_name(class::DICT) && arguments.len() == 2 =>
+					{
 						let rhs = self.type_of(rhs, scope, contents);
 						// FIXME: We trust that the user makes the correct judgment here and returns the type requested.
 						rhs.is_none_or(|rhs| rhs == arguments[0]).then_some(arguments[1])
@@ -557,7 +562,9 @@ impl Index {
 						None
 					}
 					// FIXME: Again, just trust that the user is doing the right thing.
-					Type::Class(ReifiedClass(class, arguments)) if class.is(class::LIST) => arguments.first().copied(),
+					Type::Class(ReifiedClass(class, arguments)) if class.has_qualified_name(class::LIST) => {
+						arguments.first().copied()
+					}
 					_ => None,
 				}
 			}
@@ -597,10 +604,8 @@ impl Index {
 					return self.type_of(node.child_by_field_name("right")?, scope, contents);
 				};
 				let operated = || {
-					let Type::Class(class) = _TR!(left) else {
-						return None;
-					};
-					let dunder = dunder_of(node.child_by_field_name("operator")?.kind())?;
+					let class = _TR!(left).instance_class()?;
+					let dunder = binary_dunder_of(node.child_by_field_name("operator")?.kind())?;
 					let right = self.type_of(node.child_by_field_name("right")?, scope, contents);
 					let returns =
 						stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[right], Access::OnInstance)?;
@@ -612,9 +617,7 @@ impl Index {
 				let operand = node.child_by_field_name("argument")?;
 				let operand = self.type_of(operand, scope, contents)?;
 				let operated = || {
-					let Type::Class(class) = _TR!(operand) else {
-						return None;
-					};
+					let class = _TR!(operand).instance_class()?;
 					let dunder = unary_dunder_of(node.child_by_field_name("operator")?.kind())?;
 					let returns =
 						stub_types::eval_call_rtype(self.stubs.get()?, class, dunder, &[], Access::OnInstance)?;
@@ -676,7 +679,7 @@ impl Index {
 						match _TR!(splat) {
 							Type::DictBag(splat) => properties.merge(splat),
 							Type::Class(ReifiedClass(class, arguments))
-								if class.is(class::DICT) && arguments.len() == 2 =>
+								if class.has_qualified_name(class::DICT) && arguments.len() == 2 =>
 							{
 								splatted = Some((arguments[0], arguments[1]));
 							}
@@ -684,10 +687,7 @@ impl Index {
 						}
 					}
 				}
-				let has_literal_key = properties
-					.splay()
-					.iter()
-					.any(|(key, _)| matches!(key, DictKey::String(_)));
+				let has_literal_key = properties.splay().iter().any(|(key, _)| key.is_string_literal());
 				if has_literal_key {
 					return Some(_T!(Type::DictBag(properties)));
 				}
@@ -751,15 +751,23 @@ impl Index {
 			{
 				arguments.first().copied()
 			}
+			Type::Class(class) => self.stub_element_type(class),
 			// TODO: tuple -> union
-			_ => self.stub_iterable(tid),
+			Type::Env
+			| Type::ModelFn(_)
+			| Type::Super
+			| Type::Method(..)
+			| Type::Callable(_)
+			| Type::HttpRequest
+			| Type::ClassObject(_)
+			| Type::Module(_)
+			| Type::DictBag(_)
+			| Type::Tuple(_)
+			| Type::Value => None,
 		}
 	}
-	fn stub_iterable(&self, tid: TypeId) -> Option<TypeId> {
+	fn stub_element_type(&self, class: &ReifiedClass) -> Option<TypeId> {
 		let stubs = self.stubs.get()?;
-		let Type::Class(class) = _TR!(tid) else {
-			return None;
-		};
 		let Type::Class(iterator) = stub_types::eval_call_rtype(stubs, class, "__iter__", &[], Access::OnInstance)?
 		else {
 			return None;
@@ -809,11 +817,11 @@ impl Index {
 	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
-		if let Some(hooked) = hooked_attribute(type_, attr) {
+		if let Some(hooked) = builtin_attribute_type(type_, attr) {
 			return Some(hooked);
 		}
 		if let Type::Module(module) = type_ {
-			return stub_types::type_of_qualified(self.stubs.get()?, &format!("{module}.{attr}"));
+			return stub_types::type_of_qualified_name(self.stubs.get()?, &format!("{module}.{attr}"));
 		}
 		let Some(model) = self.try_resolve_model(type_, scope) else {
 			let (class, access) = type_.accessed_class()?;
@@ -867,7 +875,9 @@ impl Index {
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
 		(|| -> Option<()> {
 			let model = self.try_resolve_model(type_, scope)?;
-			if hooked_attribute(type_, attr).is_some() || member_at(attr, self.series_at(scope)).is_some() {
+			if builtin_attribute_type(type_, attr).is_some()
+				|| recordset_member_in_series(attr, self.series_at(scope)).is_some()
+			{
 				return Some(());
 			}
 			let entry = self.models.populate_properties(model, &[])?;
@@ -915,7 +925,7 @@ impl Index {
 				"type[" (self.type_display_indent(_T!(Type::Class(class.clone())), indent).as_deref().unwrap_or("Unknown")) "]"
 			}),
 			Type::Class(ReifiedClass(class, arguments))
-				if arguments.iter().all(|argument| matches!(_TR!(*argument), Type::Value)) =>
+				if arguments.iter().all(|argument| _TR!(*argument).is_unknown()) =>
 			{
 				Some(class.name().to_string())
 			}
@@ -1035,19 +1045,19 @@ impl Index {
 		drop(model_entry);
 		let location = location?;
 
-		let parsed = self.parsed_source(location.path.to_path())?;
+		let parsed = self.cached_ast(location.path.to_path())?;
 		let end_offset: ByteOffset = rope_conv(location.range.end, parsed.rope.slice(..));
 		let contents = String::from(parsed.rope.clone());
 
 		let (receiver, fn_scope) = match determine_scope(parsed.tree.root_node(), &contents, end_offset.0)? {
-			ScopeAnchor::Method { receiver, body, .. } => (receiver, body),
+			ScopeAnchor::Method { receiver, function, .. } => (receiver, function),
 			ScopeAnchor::Standalone(_) => return None,
 		};
 		let self_model = Type::Model(_R(model).into());
 		scope.super_ = Some(receiver.into());
 		scope.insert(receiver.to_string(), _T!(self_model.clone()));
 		let type_ = declared_rtype(fn_scope, &contents, &self_model)
-			.or_else(|| self.eval_body_rtype(fn_scope, scope, &contents));
+			.or_else(|| self.eval_returned_rtype(fn_scope, scope, &contents));
 
 		let mut model = self.models.get_mut(&model)?;
 		let method = Arc::make_mut(model.methods.as_mut()?.get_mut(&method)?);
@@ -1070,7 +1080,7 @@ impl Index {
 			.insert(cache_key.into_boxed_slice(), Evaluated::Returns(tid));
 		Some(tid)
 	}
-	pub(super) fn parsed_source(&self, path: PathBuf) -> Option<Arc<crate::index::AstCacheItem>> {
+	pub(super) fn cached_ast(&self, path: PathBuf) -> Option<Arc<crate::index::AstCacheItem>> {
 		if let Some(cached) = self.ast_cache.get(&path) {
 			return Some(cached);
 		}
@@ -1085,11 +1095,11 @@ impl Index {
 		self.ast_cache.insert(path, parsed.clone());
 		Some(parsed)
 	}
-	pub(super) fn eval_body_rtype(&self, function: Node, scope: Scope, contents: &str) -> Option<Type> {
+	pub(super) fn eval_returned_rtype(&self, function: Node, scope: Scope, contents: &str) -> Option<Type> {
 		let offset = function.end_byte();
 		Self::walk_scope(function, Some(scope), |scope, node| {
 			let entered = self.build_scope(scope, node, offset, contents).map_break(|_| None)?;
-			if node.kind() != "return_statement" || !returns_from(node, function) {
+			if node.kind() != "return_statement" || !belongs_to_function(node, function) {
 				return ControlFlow::Continue(entered);
 			}
 			let Some(child) = node.python_nth_named_child::<0>() else {
@@ -1137,7 +1147,7 @@ impl Index {
 	}
 }
 
-fn appended_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> bool {
+fn append_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> bool {
 	let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
 		DictKey::String(prop) => prop.as_str() == key && _T!(_C!(class::LIST)) == *id,
 		DictKey::Type(_) => false,
@@ -1148,7 +1158,7 @@ fn appended_into_bag(properties: &mut Properties, key: &str, value: TypeId) -> b
 	true
 }
 
-fn ascribed_into_map(type_: &mut Type, literal_key: Option<&str>, key: Option<TypeId>, value: TypeId) -> bool {
+fn assign_into_map(type_: &mut Type, literal_key: Option<&str>, key: Option<TypeId>, value: TypeId) -> bool {
 	match type_ {
 		Type::DictBag(properties) => match (literal_key, key) {
 			(Some(literal), _) => {
@@ -1161,25 +1171,29 @@ fn ascribed_into_map(type_: &mut Type, literal_key: Option<&str>, key: Option<Ty
 			}
 			(None, None) => false,
 		},
-		Type::Class(ReifiedClass(class, arguments)) if class.is(class::DICT) => {
+		Type::Class(ReifiedClass(class, arguments)) if class.has_qualified_name(class::DICT) => {
 			let &[keys, values] = &arguments[..] else {
 				return false;
 			};
-			*arguments = [key.map_or(keys, |key| filled(keys, key)), filled(values, value)].into();
+			*arguments = [
+				key.map_or(keys, |key| known_type_or(keys, key)),
+				known_type_or(values, value),
+			]
+			.into();
 			true
 		}
 		_ => false,
 	}
 }
 
-pub(super) fn filled(slot: TypeId, with: TypeId) -> TypeId {
-	match _TR!(slot) {
-		Type::Value => with,
-		_ => slot,
+pub(super) fn known_type_or(current: TypeId, fallback: TypeId) -> TypeId {
+	match _TR!(current).is_unknown() {
+		true => fallback,
+		false => current,
 	}
 }
 
-fn appended_into_dict(arguments: &mut TypeArguments, key: Option<TypeId>, value: TypeId) -> bool {
+fn append_into_dict(arguments: &mut TypeArguments, key: Option<TypeId>, value: TypeId) -> bool {
 	let &[keys, values] = &arguments[..] else {
 		return false;
 	};
@@ -1189,14 +1203,16 @@ fn appended_into_dict(arguments: &mut TypeArguments, key: Option<TypeId>, value:
 	};
 	let appended = Index::wrap_in_container(_TR!(value).clone(), |it| _C!(class::LIST, _T!(it)));
 	let values = match _TR!(values) {
-		Type::Class(ReifiedClass(class, listed)) if class.is(class::LIST) && listed.is_empty() => _T!(appended),
+		Type::Class(ReifiedClass(class, listed)) if class.has_qualified_name(class::LIST) && listed.is_empty() => {
+			_T!(appended)
+		}
 		_ => values,
 	};
 	*arguments = [keys, values].into();
 	true
 }
 
-fn returns_from(mut node: Node, function: Node) -> bool {
+fn belongs_to_function(mut node: Node, function: Node) -> bool {
 	while node.kind() != "function_definition" {
 		let Some(parent) = node.parent() else {
 			return false;
@@ -1215,7 +1231,7 @@ fn declared_rtype(fn_scope: Node, contents: &str, self_model: &Type) -> Option<T
 		return Some(self_model.clone());
 	}
 	let annotation = fn_scope.child_by_field_name("return_type")?;
-	type_from_annotation(annotation, contents, self_model, &SourceNames::of(contents))
+	type_from_annotation(annotation, contents, self_model, &SourceNames::parse(contents))
 }
 
 fn returns_self_decorator(fn_scope: Node, contents: &str) -> bool {
@@ -1281,7 +1297,7 @@ fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type, nam
 	}
 }
 
-fn dunder_of(operator: &str) -> Option<&'static str> {
+fn binary_dunder_of(operator: &str) -> Option<&'static str> {
 	Some(match operator {
 		"+" => "__add__",
 		"-" => "__sub__",
@@ -1414,7 +1430,7 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Vec<Fun
 	)
 }
 
-fn anchored_scope(anchor: &ScopeAnchor, contents: &str) -> Scope {
+fn scope_with_receiver(anchor: &ScopeAnchor, contents: &str) -> Scope {
 	let mut scope = Scope::default();
 	if let Some((model, receiver)) = anchor.model_receiver(contents) {
 		scope.insert(receiver.to_string(), _T!(Type::Model(model.into())));
@@ -1435,11 +1451,10 @@ pub fn declaration_named<'node>(needle: Node<'node>, name: &str, contents: &str)
 		}
 		let mut cursor = node.walk();
 		let declared = (node.named_children(&mut cursor))
-			.map(undecorated)
+			.map(unwrap_decorated)
 			.filter(|statement| matches!(statement.kind(), "function_definition" | "class_definition"))
 			.find(|statement| {
-				(statement.child_by_field_name("name"))
-					.is_some_and(|declared| &contents[declared.byte_range()] == name)
+				(statement.child_by_field_name("name")).is_some_and(|declared| &contents[declared.byte_range()] == name)
 			});
 		if declared.is_some() {
 			return declared;
@@ -1448,7 +1463,7 @@ pub fn declaration_named<'node>(needle: Node<'node>, name: &str, contents: &str)
 	None
 }
 
-fn undecorated(statement: Node) -> Node {
+fn unwrap_decorated(statement: Node) -> Node {
 	match statement.kind() {
 		"decorated_definition" => statement.child_by_field_name("definition").unwrap_or(statement),
 		_ => statement,
@@ -1534,17 +1549,17 @@ pub enum ScopeAnchor<'out, 'node> {
 		/// The `_name` or `_inherit` of the class, when it declares a model.
 		model: Option<Node<'node>>,
 		receiver: &'out str,
-		body: Node<'node>,
+		function: Node<'node>,
 	},
 	/// A function outside any class body, or the module itself.
 	Standalone(Node<'node>),
 }
 
 impl<'out, 'node> ScopeAnchor<'out, 'node> {
-	pub fn body(&self) -> Node<'node> {
+	pub fn scope_node(&self) -> Node<'node> {
 		match self {
-			ScopeAnchor::Method { body, .. } => *body,
-			ScopeAnchor::Standalone(body) => *body,
+			ScopeAnchor::Method { function, .. } => *function,
+			ScopeAnchor::Standalone(node) => *node,
 		}
 	}
 	pub fn model_receiver<'a>(&self, contents: &'a str) -> Option<(&'a str, &'out str)> {
@@ -1593,7 +1608,7 @@ pub(crate) fn method_anchor<'out, 'node>(
 	Some(ScopeAnchor::Method {
 		model: model_name_of_class(class, contents),
 		receiver: &contents[receiver.byte_range()],
-		body: function,
+		function,
 	})
 }
 

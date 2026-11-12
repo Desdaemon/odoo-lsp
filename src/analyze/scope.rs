@@ -31,9 +31,9 @@ impl Scope {
 			..Default::default()
 		}
 	}
-	pub fn read_names_of(&mut self, source: &str) {
+	pub fn parse_source_names_once(&mut self, source: &str) {
 		if self.names.is_none() {
-			self.names = Some(Arc::new(SourceNames::of(source)));
+			self.names = Some(Arc::new(SourceNames::parse(source)));
 		}
 	}
 	pub fn names(&self) -> Option<&SourceNames> {
@@ -58,14 +58,14 @@ impl Scope {
 	pub fn insert(&mut self, key: String, value: TypeId) {
 		self.variables.insert(key, value);
 	}
-	pub fn update(&mut self, key: &str, edit: impl FnOnce(&mut Type) -> bool) -> bool {
-		fn binding<'me>(self_: &'me mut Scope, key: &str) -> Option<&'me mut TypeId> {
+	pub fn edit_variable(&mut self, key: &str, edit: impl FnOnce(&mut Type) -> bool) -> bool {
+		fn nearest_variable_type_mut<'me>(self_: &'me mut Scope, key: &str) -> Option<&'me mut TypeId> {
 			if self_.variables.contains_key(key) {
 				return self_.variables.get_mut(key);
 			}
-			binding(self_.parent.as_mut()?, key)
+			nearest_variable_type_mut(self_.parent.as_mut()?, key)
 		}
-		let Some(binding) = binding(self, key) else {
+		let Some(binding) = nearest_variable_type_mut(self, key) else {
 			return false;
 		};
 		let mut type_ = type_cache().resolve(*binding).clone();
