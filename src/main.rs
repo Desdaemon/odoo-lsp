@@ -98,15 +98,7 @@ fn main() {
 	let args = std::env::args().collect::<Vec<_>>();
 	let args = parse_args_and_init_logger(&args);
 
-	// at least 4 threads for decent performance
-	let mut threads = args.threads.unwrap_or(2);
-	match std::thread::available_parallelism() {
-		Ok(value) if value.get() <= 4 => {
-			threads = 2usize.max(threads / 2);
-		}
-		_ => {}
-	}
-	let threads = threads.max(1);
+	let threads = args.threads.unwrap_or_else(default_thread_count).max(1);
 
 	let rt = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(threads)
@@ -144,6 +136,13 @@ fn main() {
 			.serve(service)
 			.await;
 	})
+}
+
+fn default_thread_count() -> usize {
+	match std::thread::available_parallelism() {
+		Ok(cores) if cores.get() < 4 => (cores.get() / 2).max(1),
+		_ => 4,
+	}
 }
 
 fn parse_args_and_init_logger(args: &[String]) -> cli::Args<'_> {
