@@ -4,8 +4,12 @@ from odoo import fields, models
 class StampMixin(models.AbstractModel):
     _name = 'stamp.mixin'
 
+    LIMITS = [1, 2]
+    rate = fields.Integer()
+
     def stamp(self):
         self.stamped = True
+        self.LIMITS
         self._note()
         self.env['ledger'].bogus
         #                  ^diag Model `ledger` has no property `bogus`

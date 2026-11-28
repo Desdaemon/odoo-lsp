@@ -102,6 +102,7 @@ impl Rule<'_> {
 					PropertyKind::Field => "field",
 					PropertyKind::Method => "method",
 					PropertyKind::Property => "property",
+					PropertyKind::ClassAttribute => "class attribute",
 				};
 				format!("Model `{model}` has no {noun} `{member}`")
 			}

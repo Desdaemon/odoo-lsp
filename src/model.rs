@@ -92,6 +92,7 @@ pub struct ModelEntry {
 	pub storage: Storage,
 	pub fields: Option<HashMap<Symbol<Field>, Arc<Field>>>,
 	pub methods: Option<HashMap<Symbol<Method>, Arc<Method>>>,
+	pub class_attributes: Option<HashMap<Spur, TrackedMinLoc>>,
 	pub properties_by_prefix: qp_trie::Trie<&'static [u8], PropertyKind>,
 	pub docstring: Option<ImStr>,
 	pub deleted: bool,
@@ -111,6 +112,7 @@ pub enum PropertyKind {
 	Field,
 	Method,
 	Property,
+	ClassAttribute,
 }
 
 /// Twin of [PropertyKind] where field contains field type info
@@ -118,6 +120,7 @@ pub enum PropertyInfo {
 	Field(Spur),
 	Method,
 	Property,
+	ClassAttribute,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -406,7 +409,7 @@ impl Deref for ModelIndex {
 
 #[rustfmt::skip]
 query! {
-	ModelProperties(Field, Type, Relation, Arg, Value, Method, MethodBody);
+	ModelProperties(Field, Type, Relation, Arg, Value, Method, MethodBody, ClassAttribute);
 ((class_definition
   (block
     (expression_statement
@@ -425,6 +428,12 @@ query! {
     (function_definition (identifier) @METHOD) @METHOD_BODY
     (decorated_definition
       (function_definition (identifier) @METHOD) @METHOD_BODY) ]))
+
+// TODO: tuple targets and every name but the first of a chained assignment
+(class_definition
+  (block
+    (expression_statement
+      (assignment left: (identifier) @CLASS_ATTRIBUTE right: (_)))))
 }
 
 struct MethodDeclaration {
@@ -550,7 +559,13 @@ impl ModelIndex {
 	) -> Option<Ref<'model, ModelName, ModelEntry>> {
 		let mut entry = self.get_mut(&model)?;
 		let outdated = core::mem::take(&mut entry.properties_outdated);
-		if likely(!outdated && entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
+		if likely(
+			!outdated
+				&& entry.fields.is_some()
+				&& entry.methods.is_some()
+				&& entry.class_attributes.is_some()
+				&& locations_filter.is_empty(),
+		) {
 			return Some(entry.downgrade());
 		}
 		let locations_filter = match outdated {
@@ -569,6 +584,7 @@ impl ModelIndex {
 				}
 				let mut fields = vec![];
 				let mut methods = vec![];
+				let mut class_attributes = vec![];
 				let fpath = location.path.to_path();
 				let contents = test_utils::fs::read_to_string(&fpath)
 					.map_err(|err| error!("Failed to read {}:\n{err}", fpath.display()))
@@ -579,6 +595,8 @@ impl ModelIndex {
 					.expect(format_loc!("Failed to set language"));
 				let ast = parser.parse(&contents, None)?;
 				let byte_range = byte_range.erase();
+				let class_start = byte_range.start;
+				// TODO: drop field and method captures from nested classes, as class attributes do
 				let mut cursor = QueryCursor::new();
 				cursor.set_byte_range(byte_range);
 
@@ -646,6 +664,18 @@ impl ModelIndex {
 							Some(ModelProperties::MethodBody) => {
 								method_body = Some(capture.node);
 							}
+							Some(ModelProperties::ClassAttribute) => {
+								let name = &contents[capture.node.byte_range()];
+								if !name.starts_with('_') && enclosing_class_start(capture.node) == Some(class_start) {
+									class_attributes.push((
+										_I(name),
+										MinLoc {
+											path: location.path,
+											range: span_conv(capture.node.range()),
+										},
+									));
+								}
+							}
 							None => {}
 						}
 					}
@@ -710,12 +740,13 @@ impl ModelIndex {
 						})
 					}
 				}
-				Some((fields, methods))
+				Some((fields, (methods, class_attributes)))
 			});
 
 		let ancestors = entry.ancestors.to_vec();
 		let mut out_fields = entry.fields.clone().unwrap_or_default();
 		let mut out_methods = entry.methods.clone().unwrap_or_default();
+		let mut out_class_attributes = entry.class_attributes.clone().unwrap_or_default();
 		let mut properties_set = entry.properties_by_prefix.clone();
 
 		if !locations_filter.is_empty() {
@@ -747,6 +778,15 @@ impl ModelIndex {
 					}
 				}
 			}
+
+			for location in out_class_attributes.values_mut() {
+				if locations_filter
+					.iter()
+					.any(|filter| location.path.to_path().starts_with(filter))
+				{
+					location.active = false;
+				}
+			}
 		}
 
 		// drop to prevent deadlock
@@ -755,6 +795,9 @@ impl ModelIndex {
 		// recursively get or populate ancestors' properties
 		for ancestor in ancestors {
 			if let Some(entry) = self.populate_properties(ancestor, locations_filter) {
+				for (name, location) in entry.class_attributes.iter().flatten() {
+					out_class_attributes.entry(*name).or_insert_with(|| location.clone());
+				}
 				if let Some(fields) = entry.fields.as_ref() {
 					for (name, field) in fields {
 						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Field);
@@ -784,7 +827,11 @@ impl ModelIndex {
 			}
 		}
 
-		let (fields, methods): (Vec<_>, Vec<_>) = iter.collect();
+		let (fields, (methods, class_attributes)): (Vec<_>, (Vec<_>, Vec<_>)) = iter.collect();
+
+		for (name, location) in class_attributes.into_iter().flatten() {
+			out_class_attributes.insert(name, location.into());
+		}
 
 		for (key, field) in fields.into_iter().flatten() {
 			match out_fields.entry(key.into()) {
@@ -840,18 +887,31 @@ impl ModelIndex {
 				method.locations.retain(|loc| loc.active);
 				!method.locations.is_empty()
 			});
+			out_class_attributes.retain(|_, location| location.active);
+		}
+
+		out_class_attributes.retain(|name, _| {
+			!out_fields.contains_key(&Symbol::from(*name)) && !out_methods.contains_key(&Symbol::from(*name))
+		});
+		for name in out_class_attributes.keys() {
+			let name = _R(*name).as_bytes();
+			if properties_set.get(name).is_none() {
+				properties_set.insert(name, PropertyKind::ClassAttribute);
+			}
 		}
 
 		let model_name = _R(model);
 		info!(
-			"{model_name}: {} fields, {} methods, {}ms",
+			"{model_name}: {} fields, {} methods, {} class attributes, {}ms",
 			out_fields.len(),
 			out_methods.len(),
+			out_class_attributes.len(),
 			t0.elapsed().as_millis(),
 		);
 		let mut entry = self.get_mut(&model).unwrap();
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
+		entry.class_attributes = Some(out_class_attributes);
 		entry.properties_by_prefix = properties_set;
 		Some(entry.downgrade())
 	}
@@ -998,11 +1058,25 @@ impl ModelEntry {
 		if let Some(field) = self.fields.as_ref().and_then(|fields| fields.get(&prop)) {
 			return Some(PropertyInfo::Field(field.type_));
 		}
-		match self.methods.as_ref()?.get(&prop)?.kind {
-			MethodKind::Method => Some(PropertyInfo::Method),
-			MethodKind::Property => Some(PropertyInfo::Property),
+		if let Some(method) = self.methods.as_ref().and_then(|methods| methods.get(&prop)) {
+			return Some(match method.kind {
+				MethodKind::Method => PropertyInfo::Method,
+				MethodKind::Property => PropertyInfo::Property,
+			});
 		}
+		self.class_attributes
+			.as_ref()?
+			.contains_key(&prop)
+			.then_some(PropertyInfo::ClassAttribute)
 	}
+}
+
+fn enclosing_class_start(node: Node) -> Option<usize> {
+	let mut ancestor = node.parent()?;
+	while ancestor.kind() != "class_definition" {
+		ancestor = ancestor.parent()?;
+	}
+	Some(ancestor.start_byte())
 }
 
 /// `node` must be `[(string) (concatenated_string)]`

@@ -455,7 +455,7 @@ impl BackendInner {
 						let Some(fields) = entry.fields.as_ref() else { return };
 						has_property = fields.contains_key(&key)
 					}
-					PropertyKind::Method | PropertyKind::Property => {
+					PropertyKind::Method | PropertyKind::Property | PropertyKind::ClassAttribute => {
 						let Some(methods) = entry.methods.as_ref() else { return };
 						has_property = methods.contains_key(&key);
 					}

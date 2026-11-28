@@ -148,6 +148,7 @@ impl Index {
 			if model.ancestors.len() != before {
 				model.fields = None;
 				model.methods = None;
+				model.class_attributes = None;
 			}
 		}
 	}

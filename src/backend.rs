@@ -869,6 +869,9 @@ impl Index {
 				PropertyKind::Property => {
 					lsp_kind = CompletionItemKind::PROPERTY;
 				}
+				PropertyKind::ClassAttribute => {
+					lsp_kind = CompletionItemKind::VARIABLE;
+				}
 			}
 			Some(CompletionItem {
 				label,
@@ -1328,11 +1331,16 @@ impl Index {
 			&& let Some(method) = methods.get(&prop)
 		{
 			Ok(Some(some!(method.locations.first()).deref().clone().into()))
+		} else if let Some(ref class_attributes) = entry.class_attributes
+			&& let Some(location) = class_attributes.get(&prop)
+		{
+			Ok(Some(location.deref().clone().into()))
 		} else {
 			warn!(
 				has_fields = entry.fields.is_some(),
 				has_methods = entry.methods.is_some(),
-				"{model}::{property} was not in either fields nor methods;"
+				has_class_attributes = entry.class_attributes.is_some(),
+				"{model}::{property} is not a field, method or class attribute"
 			);
 			Ok(None)
 		}

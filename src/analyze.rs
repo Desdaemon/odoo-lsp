@@ -855,6 +855,11 @@ impl Index {
 						Some(_TR!(getter).clone())
 					})
 				}
+				// TODO: type a class attribute from its value through the stubs
+				PropertyInfo::ClassAttribute => {
+					drop(model_entry);
+					recordset_member(model, attr, self.series_at(scope))
+				}
 			}
 		} else {
 			recordset_member(model, attr, self.series_at(scope))

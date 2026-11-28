@@ -26,20 +26,28 @@ class Foo(models.Model):
 		...
 
 	html = fields.Html(related='asd', foo=123, help='asdf')
+	LIMIT: int = 3
+	BARE: int
 "#;
 	let ast = parser.parse(&contents[..], None).unwrap();
 	let query = ModelProperties::query();
 	let mut cursor = QueryCursor::new();
 	let expected: &[&[&str]] = &[
+		&["foo"],
 		&["foo", "fields", "Char", "'asd'", "help", "'asd'"],
+		&["bar"],
 		&["bar", "fields", "Many2one", "comodel_name", "'asd'", "help", "'asd'"],
 		&["def foobs(self):\n\t\t...", "foobs"],
+		&["haha"],
 		&["haha", "fields", "Many2many", "'asd'"],
+		&["what"],
 		&["what", "fields", "What"],
 		&["def passer(self):\n\t\t...", "passer"],
+		&["html"],
 		&[
 			"html", "fields", "Html", "related", "'asd'", "foo", "123", "help", "'asdf'",
 		],
+		&["LIMIT"],
 	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
