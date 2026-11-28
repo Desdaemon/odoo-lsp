@@ -186,13 +186,21 @@ fn binding_completion(
 	exports: &ExportedNames,
 ) -> CompletionItem {
 	let (kind, detail) = match binding {
-		ModuleBinding::Declared(symbol) => (symbol.export_kind().unwrap_or(ExportKind::Variable), None),
-		ModuleBinding::Imported(import) => (imported_kind(import, exports), Some(import_line(import, contents))),
+		ModuleBinding::Declared(symbol) => (
+			symbol
+				.export_kind()
+				.map_or(CompletionItemKind::TYPE_PARAMETER, completion_item_kind),
+			None,
+		),
+		ModuleBinding::Imported(import) => (
+			completion_item_kind(imported_kind(import, exports)),
+			Some(import_line(import, contents)),
+		),
 	};
 	CompletionItem {
 		label: name.to_string(),
 		detail,
-		kind: Some(completion_item_kind(kind)),
+		kind: Some(kind),
 		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
 			range,
 			new_text: name.to_string(),
