@@ -10,8 +10,6 @@ use std::sync::{Arc, OnceLock};
 use dashmap::DashMap;
 use derive_more::Deref;
 use globwalk::FileType;
-use ignore::Match;
-use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
 use python_stubs::{ModuleMounts, Stubs};
 use smart_default::SmartDefault;
@@ -215,43 +213,17 @@ impl Index {
 			self.detect_odoo_series();
 		}
 
-		let manifests = ok!(
-			globwalk::GlobWalkerBuilder::from_patterns(root, &["**/__manifest__.py", "!.*/"])
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build(),
-			"Could not glob into {:?}",
-			root
-		);
-		let mut gitignore = ignore::gitignore::GitignoreBuilder::new(root);
-		gitignore
-			.add(".gitignore")
-			.inspect(|err| warn!("error adding {root:?}/.gitignore: {err:?}"));
-		let gitignore = gitignore
+		let manifests = ignore::WalkBuilder::new(root)
+			.follow_links(true)
+			.require_git(false)
 			.build()
-			.inspect_err(|err| warn!("gitignore error for {root:?}: {err:?}"))
-			.ok();
+			.filter_map(Result::ok)
+			.filter(|entry| entry.file_name() == "__manifest__.py");
 
 		for manifest in manifests {
-			let Ok(manifest) = manifest else { continue };
 			let Some(module_dir) = manifest.path().parent() else {
 				continue;
 			};
-			fn matched_top_to_bottom(gitignore: &Gitignore, path: &Path) -> bool {
-				let ancestors = path.ancestors().collect::<Vec<_>>();
-				for ancestor in ancestors.into_iter().rev() {
-					if let Match::Ignore(_) = gitignore.matched(ancestor, true) {
-						return true;
-					}
-				}
-				false
-			}
-			if let Some(true) = gitignore
-				.as_ref()
-				.map(|g| matched_top_to_bottom(g, module_dir.strip_prefix(root).unwrap()))
-			{
-				continue;
-			}
 			let module_name = module_dir.file_name().unwrap().to_string_lossy().to_string();
 			let module_key = _I(&module_name);
 			let module_path = ok!(
