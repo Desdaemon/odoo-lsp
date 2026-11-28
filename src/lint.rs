@@ -82,12 +82,11 @@ impl Rule<'_> {
 		match self {
 			Rule::UnknownModel(_)
 			| Rule::UnknownMember { .. }
-			| Rule::MixinMember { .. }
 			| Rule::UnresolvedImport(_)
 			| Rule::DottedAccess
 			| Rule::NonRelational(_)
 			| Rule::UnavailableModule(_) => Level::Error,
-			Rule::MissingXmlId(_) | Rule::MissingDependency { .. } => Level::Warning,
+			Rule::MissingXmlId(_) | Rule::MissingDependency { .. } | Rule::MixinMember { .. } => Level::Warning,
 			Rule::MappedIds => Level::Pedantic,
 		}
 	}
