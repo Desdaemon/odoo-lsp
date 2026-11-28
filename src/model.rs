@@ -863,7 +863,7 @@ impl ModelIndex {
 	/// - `range` spans the entire range of `foo.bar.baz`
 	///
 	/// Returns an error if resolution fails before `needle` is exhausted.
-	#[instrument(skip_all, err, ret)]
+	#[instrument(skip_all, err, ret(level = "debug"))]
 	pub fn resolve_mapped(
 		&self,
 		model: &mut Spur,

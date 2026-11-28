@@ -225,7 +225,7 @@ impl Backend {
 		}
 	}
 
-	#[instrument(skip_all, ret)]
+	#[instrument(skip_all, ret(level = "debug"))]
 	pub async fn on_change(&self, params: TextDocumentItem) -> anyhow::Result<()> {
 		let split_uri = params.uri.path().as_str().rsplit_once('.');
 		let rope = with_entry_mut(&self.documents, params.uri.path().as_str(), |document| {

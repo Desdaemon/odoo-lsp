@@ -295,44 +295,26 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 
 	const logLevel = vscode.workspace.getConfiguration("odoo-lsp.trace").get("binary");
-	const RUST_LOG_STYLE = "never";
-	const NO_COLOR = "1";
 	const args = ["--log-format", "json"];
+	const serverEnv = (dependencies: string) => ({
+		...process.env,
+		RUST_LOG: process.env.RUST_LOG || `${dependencies},odoo_lsp=${logLevel}`,
+	});
 	const serverOptions: ServerOptions = {
-		run: {
-			command,
-			args,
-			options: {
-				env: {
-					...process.env,
-					RUST_LOG: process.env.RUST_LOG || `info,odoo_lsp=${logLevel}`,
-					RUST_LOG_STYLE,
-					NO_COLOR,
-				},
-			},
-		},
-		debug: {
-			command,
-			args,
-			options: {
-				env: {
-					...process.env,
-					RUST_LOG: process.env.RUST_LOG || `debug,odoo_lsp=${logLevel}`,
-					RUST_LOG_STYLE,
-					NO_COLOR,
-				},
-			},
-		},
+		run: { command, args, options: { env: serverEnv("info") } },
+		debug: { command, args, options: { env: serverEnv("debug") } },
 	};
 
 	const binaryOutputChannel = vscode.window.createOutputChannel("Odoo LSP", { log: true });
-	const splitPattern = /\n/gm;
 
 	const oldAppend = binaryOutputChannel.append.bind(binaryOutputChannel);
-	binaryOutputChannel.append = function (this: vscode.LogOutputChannel, lines: string) {
-		if (!lines) return;
+	let partialLine = "";
+	binaryOutputChannel.append = function (this: vscode.LogOutputChannel, chunk: string) {
+		if (!chunk) return;
 
-		for (const line of lines.split(splitPattern)) {
+		const lines = (partialLine + chunk).split("\n");
+		partialLine = lines.pop() ?? "";
+		for (const line of lines) {
 			try {
 				let { level, fields, target, spans } = JSON.parse(line) || {};
 
@@ -351,25 +333,15 @@ export async function activate(context: vscode.ExtensionContext) {
 					if (formatted) target = `${target}:${formatted}`;
 				}
 
-				switch (level) {
-					case "INFO":
-						this.info(`   [${target}] ${components}`);
-						continue;
-					case "WARN":
-						this.warn(`[${target}] ${components}`);
-						continue;
-					case "ERROR":
-						this.error(`  [${target}] ${components}`);
-						continue;
-					case "DEBUG":
-						this.debug(`  [${target}] ${components}`);
-						continue;
-					case "TRACE":
-						this.trace(`  [${target}] ${components}`);
-						continue;
+				const log = { ERROR: this.error, WARN: this.warn, INFO: this.info, DEBUG: this.debug, TRACE: this.trace }[
+					level as string
+				];
+				if (log) {
+					log.call(this, `[${target}] ${components}`);
+					continue;
 				}
 			} catch {}
-			if (line.trim()) oldAppend(line);
+			if (line.trim()) oldAppend(`${line}\n`);
 		}
 	}.bind(binaryOutputChannel);
 

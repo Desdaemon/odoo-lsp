@@ -203,7 +203,7 @@ impl Index {
 			);
 		});
 	}
-	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret)]
+	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret(level = "debug"))]
 	pub async fn add_root(&self, root: &Path, client: Option<Client>) -> anyhow::Result<()> {
 		if self.roots.contains_key(root) {
 			return Ok(());
@@ -281,7 +281,7 @@ impl Index {
 
 		Ok(())
 	}
-	#[instrument(skip(self), ret)]
+	#[instrument(skip(self), ret(level = "debug"))]
 	pub async fn add_root_for_file(&self, path: &Path) {
 		if self.find_module_of(path).is_some() {
 			return;
@@ -304,7 +304,7 @@ impl Index {
 			path = path_.parent();
 		}
 	}
-	#[instrument(skip_all, ret, fields(path = path.display().to_string()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(path = path.display().to_string()))]
 	pub async fn load_modules_for_document(&self, path: &Path) -> Option<()> {
 		let module_name = self.find_module_of(path)?;
 
@@ -823,7 +823,7 @@ impl Index {
 		None
 	}
 
-	#[tracing::instrument(skip_all, ret)]
+	#[tracing::instrument(skip_all, ret(level = "debug"))]
 	pub fn find_root_of(&self, path: &Path) -> Option<PathBuf> {
 		for root_ in self.roots.iter() {
 			if path.starts_with(root_.key()) {

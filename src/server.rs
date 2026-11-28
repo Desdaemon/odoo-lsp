@@ -19,7 +19,7 @@ use crate::utils::with_entry_mut;
 use crate::{backend, some};
 
 impl LanguageServer for Backend {
-	#[instrument(skip_all, fields(params), ret)]
+	#[instrument(skip_all, fields(params), ret(level = "debug"))]
 	async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
 		self.init_workspaces(&params);
 
@@ -128,7 +128,7 @@ impl LanguageServer for Backend {
 	async fn shutdown(&self) -> Result<()> {
 		Ok(())
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_close(&self, params: DidCloseTextDocumentParams) {
 		let path = params.text_document.uri.path().as_str();
 		await_did_open_document!(self, path);
@@ -143,7 +143,7 @@ impl LanguageServer for Backend {
 			.publish_diagnostics(params.text_document.uri, vec![], None)
 			.await;
 	}
-	#[instrument(skip_all, ret)]
+	#[instrument(skip_all, ret(level = "debug"))]
 	async fn initialized(&self, _: InitializedParams) {
 		let mut registrations = vec![];
 		if self.capabilities.can_notify_changed_config.load(Relaxed) {
@@ -189,7 +189,7 @@ impl LanguageServer for Backend {
 		}
 		self.index.index_importable_names();
 	}
-	#[instrument(skip_all, ret, fields(uri=params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri=params.text_document.uri.as_str()))]
 	async fn did_open(&self, params: DidOpenTextDocumentParams) {
 		// Held until this document has a blocker of its own, so no request reads it as ready.
 		let root_gate = self.root_setup.acquire(loc!()).await;
@@ -254,7 +254,7 @@ impl LanguageServer for Backend {
 			tokio::spawn(progress.finish());
 		}
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
 		self.root_setup.wait(loc!()).await;
 		if let [single] = params.content_changes.as_mut_slice()
@@ -295,7 +295,7 @@ impl LanguageServer for Backend {
 			.await
 			.inspect_err(|err| warn!("{err}"));
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_save(&self, params: DidSaveTextDocumentParams) {
 		self.root_setup.wait(loc!()).await;
 		_ = self.did_save_impl(params).await.inspect_err(|err| warn!("{err}"));
@@ -335,7 +335,7 @@ impl LanguageServer for Backend {
 			.flatten();
 		Ok(location.map(GotoDefinitionResponse::Scalar))
 	}
-	#[instrument(skip_all, ret, fields(path))]
+	#[instrument(skip_all, ret(level = "debug"), fields(path))]
 	async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
 		self.root_setup.wait(loc!()).await;
 
@@ -750,7 +750,7 @@ impl LanguageServer for Backend {
 			},
 		)))
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
 		if self.root_setup.should_wait() {
 			return Ok(None);
@@ -777,7 +777,7 @@ impl LanguageServer for Backend {
 			_ => unreachable!(),
 		}
 	}
-	#[instrument(skip_all, ret)]
+	#[instrument(skip_all, ret(level = "debug"))]
 	async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
 		if self.root_setup.should_wait() {
 			return Ok(None);

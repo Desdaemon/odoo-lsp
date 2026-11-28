@@ -137,12 +137,6 @@ impl Extension {
 		if !has_env_key(&env, "RUST_LOG") {
 			env.push(("RUST_LOG".to_string(), "warn,odoo_lsp=info".to_string()));
 		}
-		if !has_env_key(&env, "RUST_LOG_STYLE") {
-			env.push(("RUST_LOG_STYLE".to_string(), "never".to_string()));
-		}
-		if !has_env_key(&env, "NO_COLOR") {
-			env.push(("NO_COLOR".to_string(), "1".to_string()));
-		}
 
 		env
 	}

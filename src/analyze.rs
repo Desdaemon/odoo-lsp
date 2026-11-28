@@ -791,7 +791,7 @@ impl Index {
 			_ => producer(type_),
 		}
 	}
-	#[instrument(level = "debug", skip_all, ret)]
+	#[instrument(level = "debug", skip_all, ret(level = "debug"))]
 	fn type_of_attribute_node(&self, attribute: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let lhs = attribute.python_nth_named_child::<0>()?;
 		let lhsid = self.type_of(lhs, scope, contents)?;

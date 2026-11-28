@@ -536,7 +536,7 @@ impl Backend {
 
 /// Python extensions.
 impl BackendInner {
-	#[tracing::instrument(skip_all, ret, fields(uri))]
+	#[tracing::instrument(skip_all, ret(level = "debug"), fields(uri))]
 	pub fn on_change_python(
 		&self,
 		text: &Text,
@@ -609,7 +609,7 @@ impl BackendInner {
 	///      -------range
 	///      -------needle
 	/// ```
-	#[instrument(level = "debug", skip_all, ret, fields(range_content = &contents[range.clone()]))]
+	#[instrument(level = "debug", skip_all, ret(level = "debug"), fields(range_content = &contents[range.clone()]))]
 	fn gather_mapped<'text>(
 		&self,
 		root: Node,

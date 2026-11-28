@@ -76,6 +76,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use tower_lsp_server::{LspService, Server};
+use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -149,46 +150,39 @@ fn parse_args_and_init_logger(args: &[String]) -> cli::Args<'_> {
 	let args = args.iter().skip(1).map(String::as_str).collect::<Vec<_>>();
 	let args = cli::parse_args(&args[..]);
 
-	let outlog = std::env::var("ODOO_LSP_LOG").ok().and_then(|var| {
-		let path = match var.as_str() {
-			#[cfg(unix)]
-			"1" => Path::new("/tmp/odoo_lsp.log"),
-			_ => Path::new(&var),
-		};
-		std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
-	});
-	let registry = tracing_subscriber::registry().with(EnvFilter::from_default_env());
+	let stderr = match args.logs_to_stderr() {
+		true => BoxMakeWriter::new(std::io::stderr),
+		false => BoxMakeWriter::new(std::io::sink),
+	};
+	let writer = match log_file() {
+		Some(file) => BoxMakeWriter::new(stderr.and(file)),
+		None => stderr,
+	};
 	let layer = tracing_fmt::layer()
 		.without_time()
-		.with_writer(if args.logs_to_stderr() {
-			BoxMakeWriter::new(std::io::stderr)
-		} else {
-			BoxMakeWriter::new(std::io::sink)
-		})
+		.with_writer(writer)
 		.with_file(true)
 		.with_line_number(true)
 		.with_ansi(false)
 		.with_target(true);
-
-	match args.log_format {
-		cli::LogFormat::Compact => {
-			let layer = layer.compact();
-			match outlog {
-				Some(outlog) => registry.with(layer.map_writer(|stderr| stderr.and(outlog))).init(),
-				None => registry.with(layer).init(),
-			}
-		}
-		cli::LogFormat::Json => {
-			// both must be specified, ref https://github.com/tokio-rs/tracing/issues/1365#issuecomment-828845393
-			let layer = layer
-				.event_format(tracing_fmt::format().json())
-				.fmt_fields(tracing_fmt::format::JsonFields::new());
-			match outlog {
-				Some(outlog) => registry.with(layer.map_writer(|stderr| stderr.and(outlog))).init(),
-				None => registry.with(layer).init(),
-			}
-		}
-	}
+	let layer = match args.log_format {
+		cli::LogFormat::Compact => layer.compact().boxed(),
+		cli::LogFormat::Json => layer.json().boxed(),
+	};
+	tracing_subscriber::registry()
+		.with(EnvFilter::from_default_env())
+		.with(layer)
+		.init();
 
 	args
+}
+
+fn log_file() -> Option<std::fs::File> {
+	let path = std::env::var("ODOO_LSP_LOG").ok()?;
+	let path = match path.as_str() {
+		#[cfg(unix)]
+		"1" => Path::new("/tmp/odoo_lsp.log"),
+		_ => Path::new(&path),
+	};
+	std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }

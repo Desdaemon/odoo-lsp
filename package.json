@@ -112,7 +112,7 @@
 						"off"
 					],
 					"default": "warn",
-					"markdownDescription": "Sets the level of logging done by the language server. Overridden by the [`RUST_LOG`](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) environment variable. Takes effect on extension reload."
+					"markdownDescription": "Sets the level of logging done by the language server. Overridden by the [`RUST_LOG`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives) environment variable. Takes effect on extension reload."
 				},
 				"odoo-lsp.symbols.limit": {
 					"type": "number",
