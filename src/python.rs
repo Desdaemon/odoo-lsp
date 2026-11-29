@@ -25,7 +25,10 @@ use crate::analyze::{
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind, SavedFile};
 use crate::xml::determine_csv_xmlid_subgroup;
-use crate::{backend::Backend, backend::BackendInner, backend::Damage, backend::Text, backend::rendered_declaration};
+use crate::{
+	backend::Backend, backend::BackendInner, backend::Damage, backend::Text, backend::rendered_declaration,
+	backend::variable_hover,
+};
 
 mod completions;
 mod diagnostics;
@@ -963,6 +966,10 @@ impl BackendInner {
 			// Need to determine which one it is.
 			// We cannot depend on prev_named_sibling because the AST may be all messed up
 			let dot = contents[..=offset].bytes().rposition(|c| c == b'.')?;
+			let member = contents.get(dot + 1..offset).unwrap_or_default();
+			if !member.chars().all(|c| c.is_alphanumeric() || c == '_') {
+				return None;
+			}
 			lhs = receiver_before(root, dot)?;
 			rhs = lhs.python_next_named_sibling().and_then(|attr| match attr.kind() {
 				"identifier" => Some(attr),
@@ -1376,7 +1383,12 @@ impl BackendInner {
 		let Some((type_, scope)) =
 			(self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents)
 		else {
-			return Ok(self.declared_hover(needle, root, &contents, lsp_range));
+			if let Some(hover) = self.declared_hover(needle, root, &contents, lsp_range) {
+				return Ok(Some(hover));
+			}
+			let name = some!((needle.kind() == "identifier").then(|| &contents[needle.byte_range()]));
+			let scope = some!(self.index.scope_at(root, offset, &contents));
+			return Ok((scope.get(name).is_some()).then(|| variable_hover(Some(name), "Unknown", Some(lsp_range))));
 		};
 		if let Some(model) = self.index.try_resolve_model(type_cache().resolve(type_), &scope) {
 			let model = _R(model);

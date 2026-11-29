@@ -1122,13 +1122,11 @@ impl Index {
 			},
 			_ => self.type_display(type_),
 		};
-		let type_fragment = type_fragment.as_deref().unwrap_or("Unknown");
-		let value = fomat! {
-			"```python\n"
-			if let Some(name) = name { "(variable) " (name) ": " } (type_fragment)
-			"\n```"
-		};
-		Ok(Some(markdown_hover(value, range)))
+		Ok(Some(variable_hover(
+			name,
+			type_fragment.as_deref().unwrap_or("Unknown"),
+			range,
+		)))
 	}
 	pub fn completion_resolve_field(&self, completion: &mut CompletionItem) -> Option<()> {
 		let CompletionData { model } = completion
@@ -1678,6 +1676,15 @@ fn overload_docstring(
 		&declaration,
 		signature.docstring.as_deref(),
 	))
+}
+
+pub(crate) fn variable_hover(name: Option<&str>, type_fragment: &str, range: Option<Range>) -> Hover {
+	let value = fomat! {
+		"```python\n"
+		if let Some(name) = name { "(variable) " (name) ": " } (type_fragment)
+		"\n```"
+	};
+	markdown_hover(value, range)
 }
 
 fn markdown_hover(value: String, range: Option<Range>) -> Hover {

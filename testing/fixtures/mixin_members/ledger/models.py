@@ -42,6 +42,19 @@ class Ledger(models.Model):
 
     def close(self):
         self.stamp()
+        notes = self.stamp_note
+        if not notes:
+        #^hover None
+        # ^hover None
+        #  ^hover bool
+        #           ^hover None
+            return
+
+    def merge(self, partners):
+        users = partners.sudo().user_ids
+        #^hover (variable) users: Unknown
+        return users
+        #       ^hover (variable) users: Unknown
 
 
 class Draft(models.Model):
