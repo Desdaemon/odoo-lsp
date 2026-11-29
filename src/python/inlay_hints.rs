@@ -17,7 +17,7 @@ impl BackendInner {
 		rope: RopeSlice<'_>,
 	) -> anyhow::Result<Option<Vec<InlayHint>>> {
 		let file_path = params.text_document.uri.to_file_path().unwrap();
-		let ast = some!(self.ast_map.get(file_path.to_str().unwrap()));
+		let ast = some!(self.ast_map.get(file_path.to_str().unwrap()).map(|ast| ast.clone()));
 		let contents = Cow::from(rope);
 		let range = rope_conv(params.range, rope);
 		let hints = (self.index)

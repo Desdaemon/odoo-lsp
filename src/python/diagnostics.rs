@@ -56,7 +56,7 @@ impl BackendInner {
 		diagnostics: &mut Vec<Diagnostic>,
 		strictness: Strictness,
 	) {
-		let Some(ast) = self.ast_map.get(path) else {
+		let Some(ast) = self.ast_map.get(path).map(|ast| ast.clone()) else {
 			warn!("Did not build AST for {path}");
 			return;
 		};

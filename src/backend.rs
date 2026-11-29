@@ -386,7 +386,7 @@ impl Backend {
 		let file_path = uri.to_file_path().unwrap();
 		match file_path.extension().and_then(|ext| ext.to_str()) {
 			Some("py") => {
-				let ast = some!(self.ast_map.get(file_path.to_str().unwrap()));
+				let ast = some!(self.ast_map.get(file_path.to_str().unwrap()).map(|ast| ast.clone()));
 				let ByteOffset(offset) = rope_conv(params.position, rope.slice(..));
 				let contents = Cow::from(&rope);
 				let root = some!(top_level_stmt(ast.root_node(), offset));
