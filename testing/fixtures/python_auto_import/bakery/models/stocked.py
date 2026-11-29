@@ -1,4 +1,5 @@
 from collections import OrderedDict
+#                                  ^import
 from odoo import models
 
 
@@ -7,3 +8,4 @@ class Shelf(models.Model):
 
     def stock(self):
         return OrderedDict(), defaultdi
+        #                            ^cursor

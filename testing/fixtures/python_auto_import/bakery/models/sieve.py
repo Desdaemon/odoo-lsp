@@ -6,3 +6,4 @@ class Sieve(models.Model):
 
     def sift(self):
         from os import pa
+        #                ^cursor

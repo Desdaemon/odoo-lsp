@@ -8,3 +8,4 @@ class Tray(models.Model):
 
     def line(self):
         return os.getc
+        #             ^cursor

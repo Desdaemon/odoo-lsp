@@ -1,5 +1,6 @@
 <odoo>
     <record id="r" model="ir.ui.view">
         <field name="x"/>
+<!--          ^element_name -->
     </record>
 </odoo>

@@ -8,5 +8,6 @@ class Pot(models.Model):
 
     def brew(self):
         if typing.
+        #         ^cursor
         if some_other_condition:
             pass

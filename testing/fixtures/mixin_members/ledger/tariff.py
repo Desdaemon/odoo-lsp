@@ -1,4 +1,5 @@
 from odoo import fields, models
+#                              ^imports_end
 
 
 class Tariff(models.Model):
@@ -17,7 +18,9 @@ class Tariff(models.Model):
     def close(self):
         self.stamp()
         self.env['tariff'].LIMITS
+        #                        ^limits_end
         self.CEILING
+       #^ceiling
         self.FLOOR
         #    ^diag Model `tariff` has no property `FLOOR`
         self.DEPTH

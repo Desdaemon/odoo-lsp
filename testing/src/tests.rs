@@ -136,9 +136,7 @@ async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
 		},
 	});
 
-	// Line 2 (0-based), just past `<field` — the element name. Only the RNG
-	// schema fallback completes here.
-	let position = Position { line: 2, character: 14 };
+	let position = labelled_position(&path, "element_name");
 	let completions = server
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
@@ -175,26 +173,12 @@ async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
 }
 
 #[rstest]
-#[case::inserts_a_new_import("fresh.py", 7, 24, TextEdit {
-	range: async_lsp::lsp_types::Range { start: Position { line: 1, character: 0 }, end: Position { line: 1, character: 0 } },
-	new_text: "from collections import defaultdict\n".to_string(),
-})]
-#[case::completes_a_parameter_default("flavoured.py", 8, 32, TextEdit {
-	range: async_lsp::lsp_types::Range { start: Position { line: 3, character: 0 }, end: Position { line: 3, character: 0 } },
-	new_text: "from collections import defaultdict\n".to_string(),
-})]
-#[case::extends_an_existing_import("stocked.py", 8, 37, TextEdit {
-	range: async_lsp::lsp_types::Range { start: Position { line: 0, character: 35 }, end: Position { line: 0, character: 35 } },
-	new_text: ", defaultdict".to_string(),
-})]
+#[case::inserts_a_new_import("fresh.py", "from collections import defaultdict\n")]
+#[case::completes_a_parameter_default("flavoured.py", "from collections import defaultdict\n")]
+#[case::extends_an_existing_import("stocked.py", ", defaultdict")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn completes_an_unimported_stdlib_name(
-	#[case] file: &str,
-	#[case] line: u32,
-	#[case] character: u32,
-	#[case] expected: TextEdit,
-) {
+async fn completes_an_unimported_stdlib_name(#[case] file: &str, #[case] import: &str) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("fixtures")
@@ -221,7 +205,7 @@ async fn completes_an_unimported_stdlib_name(
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line, character },
+				position: labelled_position(&path, "cursor"),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -258,6 +242,11 @@ async fn completes_an_unimported_stdlib_name(
 		"expected a call snippet, got {:?}",
 		offered.text_edit
 	);
+	let import_at = labelled_position(&path, "import");
+	let expected = TextEdit {
+		range: async_lsp::lsp_types::Range::new(import_at, import_at),
+		new_text: import.to_string(),
+	};
 	assert_eq!(offered.additional_text_edits.as_deref(), Some([expected].as_slice()));
 
 	_ = server.shutdown(()).await;
@@ -265,17 +254,12 @@ async fn completes_an_unimported_stdlib_name(
 }
 
 #[rstest]
-#[case::completes_a_member("grinder.py", 32, "chain", CompletionItemKind::CLASS)]
-#[case::completes_a_submodule("sieve.py", 25, "path", CompletionItemKind::MODULE)]
-#[case::completes_a_dotted_module("scale.py", 18, "os.path", CompletionItemKind::MODULE)]
+#[case::completes_a_member("grinder.py", "chain", CompletionItemKind::CLASS)]
+#[case::completes_a_submodule("sieve.py", "path", CompletionItemKind::MODULE)]
+#[case::completes_a_dotted_module("scale.py", "os.path", CompletionItemKind::MODULE)]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn completes_a_name_inside_an_import(
-	#[case] file: &str,
-	#[case] character: u32,
-	#[case] label: &str,
-	#[case] kind: CompletionItemKind,
-) {
+async fn completes_a_name_inside_an_import(#[case] file: &str, #[case] label: &str, #[case] kind: CompletionItemKind) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("fixtures")
@@ -302,7 +286,7 @@ async fn completes_a_name_inside_an_import(
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line: 7, character },
+				position: labelled_position(&path, "cursor"),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -367,7 +351,7 @@ async fn keeps_an_existing_module_import() {
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line: 9, character: 18 },
+				position: labelled_position(&path, "cursor"),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -423,6 +407,7 @@ async fn completes_a_module_member_after_typing_the_dot() {
 			text: typed.replacen("        if typing.\n", "", 1),
 		},
 	});
+	let cursor = labelled_position(&path, "cursor");
 	for (step, letter) in "        if typing.\n".char_indices() {
 		_ = server.did_change(DidChangeTextDocumentParams {
 			text_document: VersionedTextDocumentIdentifier {
@@ -431,14 +416,8 @@ async fn completes_a_module_member_after_typing_the_dot() {
 			},
 			content_changes: vec![TextDocumentContentChangeEvent {
 				range: Some(async_lsp::lsp_types::Range {
-					start: Position {
-						line: 7,
-						character: step as u32,
-					},
-					end: Position {
-						line: 7,
-						character: step as u32,
-					},
+					start: Position::new(cursor.line, step as u32),
+					end: Position::new(cursor.line, step as u32),
 				}),
 				range_length: None,
 				text: letter.to_string(),
@@ -450,7 +429,7 @@ async fn completes_a_module_member_after_typing_the_dot() {
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line: 7, character: 18 },
+				position: cursor,
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -478,53 +457,23 @@ async fn completes_a_module_member_after_typing_the_dot() {
 }
 
 #[rstest]
-#[case::offers_the_module_itself("oven.py", 7, 21, "typing", CompletionItemKind::MODULE, "import typing", 1)]
-#[case::offers_a_member_of_the_module(
-	"timer.py",
-	7,
-	29,
-	"TYPE_CHECKING",
-	CompletionItemKind::VARIABLE,
-	"import typing",
-	1
-)]
-#[case::offers_every_member_on_the_dot(
-	"kettle.py",
-	7,
-	18,
-	"TYPE_CHECKING",
-	CompletionItemKind::VARIABLE,
-	"import typing",
-	1
-)]
+#[case::offers_the_module_itself("oven.py", "typing", CompletionItemKind::MODULE, "import typing")]
+#[case::offers_a_member_of_the_module("timer.py", "TYPE_CHECKING", CompletionItemKind::VARIABLE, "import typing")]
+#[case::offers_every_member_on_the_dot("kettle.py", "TYPE_CHECKING", CompletionItemKind::VARIABLE, "import typing")]
 #[case::offers_every_member_before_another_statement(
 	"boiler.py",
-	7,
-	18,
 	"TYPE_CHECKING",
 	CompletionItemKind::VARIABLE,
-	"import typing",
-	1
+	"import typing"
 )]
-#[case::ignores_a_submodule_of_the_same_name(
-	"ramekin.py",
-	8,
-	23,
-	"ABCMeta",
-	CompletionItemKind::CLASS,
-	"import abc",
-	2
-)]
+#[case::ignores_a_submodule_of_the_same_name("ramekin.py", "ABCMeta", CompletionItemKind::CLASS, "import abc")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
 async fn completes_an_unimported_module(
 	#[case] file: &str,
-	#[case] line: u32,
-	#[case] character: u32,
 	#[case] label: &str,
 	#[case] kind: CompletionItemKind,
 	#[case] detail: &str,
-	#[case] import_line: u32,
 ) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -552,7 +501,7 @@ async fn completes_an_unimported_module(
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line, character },
+				position: labelled_position(&path, "cursor"),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -574,40 +523,25 @@ async fn completes_an_unimported_module(
 	});
 	assert_eq!(offered.kind, Some(kind));
 	assert_eq!(offered.detail.as_deref(), Some(detail));
-	assert_eq!(
-		offered.additional_text_edits.as_deref(),
-		Some(
-			[TextEdit {
-				range: async_lsp::lsp_types::Range {
-					start: Position {
-						line: import_line,
-						character: 0
-					},
-					end: Position {
-						line: import_line,
-						character: 0
-					}
-				},
-				new_text: format!("{detail}\n"),
-			}]
-			.as_slice()
-		)
-	);
+	let import_at = labelled_position(&path, "import");
+	let expected = TextEdit {
+		range: async_lsp::lsp_types::Range::new(import_at, import_at),
+		new_text: format!("{detail}\n"),
+	};
+	assert_eq!(offered.additional_text_edits.as_deref(), Some([expected].as_slice()));
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
 }
 
 #[rstest]
-#[case::through_a_from_import("mixer.py", 8, 20, "Awaitable", "collections.abc", Some("ABCMeta"))]
-#[case::through_an_alias("whisk.py", 9, 25, "OrderedDict", "collections", None)]
-#[case::through_the_head_of_a_dotted_import("tray.py", 9, 22, "getcwd", "os", None)]
+#[case::through_a_from_import("mixer.py", "Awaitable", "collections.abc", Some("ABCMeta"))]
+#[case::through_an_alias("whisk.py", "OrderedDict", "collections", None)]
+#[case::through_the_head_of_a_dotted_import("tray.py", "getcwd", "os", None)]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
 async fn completes_a_member_of_an_imported_module(
 	#[case] file: &str,
-	#[case] line: u32,
-	#[case] character: u32,
 	#[case] label: &str,
 	#[case] detail: &str,
 	#[case] absent: Option<&str>,
@@ -638,7 +572,7 @@ async fn completes_a_member_of_an_imported_module(
 		.completion(CompletionParams {
 			text_document_position: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri },
-				position: Position { line, character },
+				position: labelled_position(&path, "cursor"),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -1322,6 +1256,14 @@ enum TestLanguages {
 }
 
 impl TestLanguages {
+	fn of(path: &Path) -> Self {
+		match path.extension().and_then(|extension| extension.to_str()) {
+			Some("py") => TestLanguages::Python,
+			Some("xml") => TestLanguages::Xml,
+			Some("js") => TestLanguages::JavaScript,
+			other => panic!("no marker syntax for {other:?} in {}", path.display()),
+		}
+	}
 	/// Returns the comment prefix for this language
 	fn comment_prefix(&self) -> &'static str {
 		match self {
@@ -1477,6 +1419,46 @@ fn parse_assertion_from_capture(
 	})
 }
 
+fn labelled_positions(path: &Path, label: &str) -> Vec<Position> {
+	let lang = TestLanguages::of(path);
+	let contents =
+		std::fs::read_to_string(path).unwrap_or_else(|err| panic!("Failed to read {}: {err}", path.display()));
+	let rope = Rope::from_str(&contents);
+	let mut positions = vec![];
+	for (line_index, line) in contents.lines().enumerate() {
+		if !line.trim_start().starts_with(lang.comment_prefix()) {
+			continue;
+		}
+		for (caret, _) in line.match_indices('^') {
+			let marker = line[caret + 1..]
+				.trim_end()
+				.trim_end_matches(lang.comment_suffix().unwrap_or(""))
+				.trim_end();
+			if marker != label {
+				continue;
+			}
+			let target = target_line(&lang, rope.slice(..), line_index as u32);
+			let target_width = contents
+				.lines()
+				.nth(target as usize)
+				.map_or(0, |line| line.encode_utf16().count());
+			positions.push(Position {
+				line: target,
+				character: line[..caret].encode_utf16().count().min(target_width) as u32,
+			});
+		}
+	}
+	positions
+}
+
+#[track_caller]
+fn labelled_position(path: &Path, label: &str) -> Position {
+	match labelled_positions(path, label)[..] {
+		[position] => position,
+		ref found => panic!("expected one ^{label} in {}, found {}", path.display(), found.len()),
+	}
+}
+
 fn target_line(lang: &TestLanguages, rope: RopeSlice<'_>, line: u32) -> u32 {
 	let mut target = line;
 	while target > 0 && starts_a_comment(lang, rope, target - 1) {
@@ -1604,15 +1586,7 @@ async fn completes_the_members_of_a_dotted_module() {
 		},
 	});
 
-	let typed = completion_items(
-		&server,
-		&uri,
-		Position {
-			line: 11,
-			character: 37,
-		},
-	)
-	.await;
+	let typed = completion_items(&server, &uri, labelled_position(&path, "typed_member")).await;
 	assert_eq!(
 		typed.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
 		["Iterator"],
@@ -1621,15 +1595,7 @@ async fn completes_the_members_of_a_dotted_module() {
 	assert_eq!(typed[0].detail.as_deref(), Some("collections.abc"));
 	assert_eq!(typed[0].additional_text_edits, None);
 
-	let dotted = completion_items(
-		&server,
-		&uri,
-		Position {
-			line: 14,
-			character: 31,
-		},
-	)
-	.await;
+	let dotted = completion_items(&server, &uri, labelled_position(&path, "trailing_dot")).await;
 	assert!(
 		dotted.iter().any(|item| item.label == "Iterable"),
 		"a trailing dot offers the members of the dotted module, got {:?}",
@@ -1640,15 +1606,7 @@ async fn completes_the_members_of_a_dotted_module() {
 		"the dotted module is already imported"
 	);
 
-	let shadowed = completion_items(
-		&server,
-		&uri,
-		Position {
-			line: 17,
-			character: 23,
-		},
-	)
-	.await;
+	let shadowed = completion_items(&server, &uri, labelled_position(&path, "shadowed_head")).await;
 	assert!(
 		shadowed.is_empty(),
 		"a shadowed head names no module, got {:?}",
@@ -1696,8 +1654,10 @@ async fn completes_a_submodule_of_a_module() {
 	_ = server.notify::<notification::Initialized>(InitializedParams {});
 
 	let models = root.join("bakery").join("models");
-	let unimported = Url::from_file_path(models.join("strainer.py")).unwrap();
-	let imported = Url::from_file_path(models.join("colander.py")).unwrap();
+	let strainer = models.join("strainer.py");
+	let colander = models.join("colander.py");
+	let unimported = Url::from_file_path(&strainer).unwrap();
+	let imported = Url::from_file_path(&colander).unwrap();
 	for uri in [&unimported, &imported] {
 		_ = server.did_open(DidOpenTextDocumentParams {
 			text_document: TextDocumentItem {
@@ -1709,15 +1669,7 @@ async fn completes_a_submodule_of_a_module() {
 		});
 	}
 
-	let offered = completion_items(
-		&server,
-		&unimported,
-		Position {
-			line: 10,
-			character: 29,
-		},
-	)
-	.await;
+	let offered = completion_items(&server, &unimported, labelled_position(&strainer, "submodule")).await;
 	assert_eq!(
 		offered.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
 		["abc"],
@@ -1734,15 +1686,7 @@ async fn completes_a_submodule_of_a_module() {
 		"the submodule carries its own import"
 	);
 
-	let aliased = completion_items(
-		&server,
-		&unimported,
-		Position {
-			line: 13,
-			character: 22,
-		},
-	)
-	.await;
+	let aliased = completion_items(&server, &unimported, labelled_position(&strainer, "aliased_head")).await;
 	assert_eq!(
 		aliased.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
 		["abc"],
@@ -1750,15 +1694,7 @@ async fn completes_a_submodule_of_a_module() {
 	);
 	assert_eq!(aliased[0].detail.as_deref(), Some("import collections.abc"));
 
-	let already = completion_items(
-		&server,
-		&imported,
-		Position {
-			line: 20,
-			character: 29,
-		},
-	)
-	.await;
+	let already = completion_items(&server, &imported, labelled_position(&colander, "imported_submodule")).await;
 	assert_eq!(
 		already.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
 		["abc"]
@@ -1774,14 +1710,14 @@ async fn completes_a_submodule_of_a_module() {
 }
 
 #[rstest]
-#[case::of_an_imported_module("join(", 10, 28)]
-#[case::of_a_class_constructor("date(", 13, 26)]
-#[case::of_a_method_read_off_its_class("split(\n    self: ", 16, 25)]
-#[case::of_a_class_called_directly("str(", 19, 19)]
-#[case::of_a_function_this_file_declares("knead(dough, minutes = ...) -> ...", 27, 17)]
+#[case::of_an_imported_module("join(", "join")]
+#[case::of_a_class_constructor("date(", "date")]
+#[case::of_a_method_read_off_its_class("split(\n    self: ", "split")]
+#[case::of_a_class_called_directly("str(", "str")]
+#[case::of_a_function_this_file_declares("knead(dough, minutes = ...) -> ...", "knead")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #[case] character: u32) {
+async fn signs_a_module_member_call(#[case] expected: &str, #[case] label: &str) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("fixtures")
@@ -1811,7 +1747,7 @@ async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #
 			context: None,
 			text_document_position_params: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position: Position { line, character },
+				position: labelled_position(&path, label),
 			},
 			work_done_progress_params: Default::default(),
 		})
@@ -1829,11 +1765,11 @@ async fn signs_a_module_member_call(#[case] expected: &str, #[case] line: u32, #
 }
 
 #[rstest]
-#[case::a_stub_function(4, 21, "(function) def dumps(")]
-#[case::a_local_variable(5, 13, "(variable) encoded: str")]
+#[case::a_stub_function("dumps", "(function) def dumps(")]
+#[case::a_local_variable("encoded", "(variable) encoded: str")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn hovers_a_file_outside_every_root(#[case] line: u32, #[case] character: u32, #[case] expected: &str) {
+async fn hovers_a_file_outside_every_root(#[case] label: &str, #[case] expected: &str) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("fixtures")
@@ -1864,7 +1800,7 @@ async fn hovers_a_file_outside_every_root(#[case] line: u32, #[case] character: 
 		.hover(HoverParams {
 			text_document_position_params: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position: Position { line, character },
+				position: labelled_position(&path, label),
 			},
 			work_done_progress_params: Default::default(),
 		})
@@ -1885,13 +1821,13 @@ async fn hovers_a_file_outside_every_root(#[case] line: u32, #[case] character: 
 }
 
 #[rstest]
-#[case::a_class(19, "odoo/orm/commands.py")]
-#[case::an_alias_to_a_function(34, "odoo/tools/translate.py")]
-#[case::an_alias_to_a_class(38, "odoo/tools/translate.py")]
-#[case::an_alias_to_a_literal(46, "odoo/orm/utils.py")]
+#[case::a_class("command", "odoo/orm/commands.py")]
+#[case::an_alias_to_a_function("underscore", "odoo/tools/translate.py")]
+#[case::an_alias_to_a_class("lazy_translation", "odoo/tools/translate.py")]
+#[case::an_alias_to_a_literal("superuser_id", "odoo/orm/utils.py")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn jumps_to_a_name_patched_onto_odoo(#[case] character: u32, #[case] declared_in: &str) {
+async fn jumps_to_a_name_patched_onto_odoo(#[case] label: &str, #[case] declared_in: &str) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("checkout")
@@ -1921,7 +1857,7 @@ async fn jumps_to_a_name_patched_onto_odoo(#[case] character: u32, #[case] decla
 		.definition(GotoDefinitionParams {
 			text_document_position_params: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position: Position { line: 1, character },
+				position: labelled_position(&path, label),
 			},
 			work_done_progress_params: Default::default(),
 			partial_result_params: Default::default(),
@@ -1943,15 +1879,11 @@ async fn jumps_to_a_name_patched_onto_odoo(#[case] character: u32, #[case] decla
 }
 
 #[rstest]
-#[case::a_sibling_package_of_the_addon(0, 21, "(class) Command()")]
-#[case::a_name_patched_onto_odoo(1, 19, "(class) Command()")]
+#[case::a_sibling_package_of_the_addon("cli_command", "(class) Command()")]
+#[case::a_name_patched_onto_odoo("command", "(class) Command()")]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn resolves_the_package_holding_a_mounted_addon(
-	#[case] line: u32,
-	#[case] character: u32,
-	#[case] expected: &str,
-) {
+async fn resolves_the_package_holding_a_mounted_addon(#[case] label: &str, #[case] expected: &str) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 		.join("checkout")
@@ -1981,7 +1913,7 @@ async fn resolves_the_package_holding_a_mounted_addon(
 		.hover(HoverParams {
 			text_document_position_params: TextDocumentPositionParams {
 				text_document: TextDocumentIdentifier { uri: uri.clone() },
-				position: Position { line, character },
+				position: labelled_position(&path, label),
 			},
 			work_done_progress_params: Default::default(),
 		})
@@ -2028,7 +1960,7 @@ async fn hovers_a_member_after_accepting_its_completion() {
 	});
 
 	let typed = "        json.dumps";
-	let line = 7;
+	let line = labelled_position(&path, "typed").line;
 	for (step, letter) in typed.char_indices() {
 		_ = server.did_change(DidChangeTextDocumentParams {
 			text_document: VersionedTextDocumentIdentifier {
@@ -2102,7 +2034,7 @@ async fn hovers_a_member_after_accepting_its_completion() {
 				text_document: TextDocumentIdentifier { uri },
 				position: Position {
 					line: line + 1,
-					character: 15,
+					character: typed.find("dumps").unwrap() as u32,
 				},
 			},
 			work_done_progress_params: Default::default(),
@@ -2139,7 +2071,12 @@ async fn pull_diagnostics(server: &mut async_lsp::ServerSocket, uri: &Url) -> Ve
 		.collect()
 }
 
-type Edit = ((u32, u32), (u32, u32), &'static str);
+#[derive(Debug, Clone, Copy)]
+enum Edit {
+	Insert(&'static str, &'static str),
+	Replace(&'static str, &'static str, &'static str),
+	RevertLast,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Pulls {
@@ -2148,15 +2085,27 @@ enum Pulls {
 }
 
 #[rstest]
-#[case::a_line_above_every_diagnostic("mixin_members", "ledger/tariff.py", &[((0, 0), (0, 0), "\n")])]
-#[case::a_space_inside_the_class("mixin_members", "ledger/tariff.py", &[((19, 8), (19, 8), " ")])]
-#[case::a_line_inside_the_class("mixin_members", "ledger/tariff.py", &[((19, 0), (19, 0), "\n")])]
-#[case::a_space_below_the_imports("python_imports", "derived_module/controllers/extended.py", &[((13, 5), (13, 5), " ")])]
-#[case::edits_in_two_classes("mixin_members", "ledger/models.py", &[((13, 27), (13, 32), "bogux"), ((56, 29), (56, 29), " ")])]
-#[case::a_deletion_at_the_end_of_a_class("mixin_members", "ledger/models.py", &[((49, 0), (51, 0), "")])]
-#[case::a_method_of_a_named_model("mapped_check", "mapped_check/models.py", &[((6, 8), (6, 8), " ")])]
-#[case::a_method_of_an_inheriting_model("array_inherit_without_name", "foo/models.py", &[((16, 8), (16, 8), " ")])]
-#[case::a_syntax_error_and_its_repair("mixin_members", "ledger/models.py", &[((10, 27), (10, 27), "("), ((10, 27), (10, 28), "")])]
+#[case::a_statement_above_every_diagnostic("mixin_members", "ledger/tariff.py", &[Edit::Insert("imports_end", "\nimport os")])]
+#[case::a_space_inside_the_class("mixin_members", "ledger/tariff.py", &[Edit::Insert("ceiling", " ")])]
+#[case::a_line_inside_the_class("mixin_members", "ledger/tariff.py", &[Edit::Insert("limits_end", "\n")])]
+#[case::a_space_below_the_imports(
+	"python_imports",
+	"derived_module/controllers/extended.py",
+	&[Edit::Insert("controller_class", " ")]
+)]
+#[case::edits_in_two_classes(
+	"mixin_members",
+	"ledger/models.py",
+	&[Edit::Replace("bogus", "bogus_end", "bogux"), Edit::Insert("envelope_inherit_end", " ")]
+)]
+#[case::a_deletion_at_the_end_of_a_class(
+	"mixin_members",
+	"ledger/models.py",
+	&[Edit::Replace("draft_stamp", "draft_ledger_stamp", "")]
+)]
+#[case::a_method_of_a_named_model("mapped_check", "mapped_check/models.py", &[Edit::Insert("mapped", " ")])]
+#[case::a_method_of_an_inheriting_model("array_inherit_without_name", "foo/models.py", &[Edit::Insert("mapped", " ")])]
+#[case::a_syntax_error_and_its_repair("mixin_members", "ledger/models.py", &[Edit::Insert("stamped_end", "("), Edit::RevertLast])]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
 async fn keeps_diagnostics_in_step_with_edits(
@@ -2185,29 +2134,50 @@ async fn keeps_diagnostics_in_step_with_edits(
 		"no diagnostics before the edits"
 	);
 
-	for (version, &((start_line, start_character), (end_line, end_character), text)) in edits.iter().enumerate() {
+	let mut last = None::<(Position, &str, String)>;
+	for (version, edit) in edits.iter().enumerate() {
+		let (start, end, text) = match *edit {
+			Edit::Insert(at, text) => (
+				labelled_position(&path, at),
+				labelled_position(&path, at),
+				text.to_string(),
+			),
+			Edit::Replace(start, end, text) => (
+				labelled_position(&path, start),
+				labelled_position(&path, end),
+				text.to_string(),
+			),
+			Edit::RevertLast => {
+				let (start, inserted, replaced) = last.take().expect("nothing to revert");
+				assert!(!inserted.contains('\n'), "only a single-line edit can be reverted");
+				let end = Position::new(start.line, start.character + inserted.encode_utf16().count() as u32);
+				(start, end, replaced)
+			}
+		};
 		_ = server.did_change(DidChangeTextDocumentParams {
 			text_document: VersionedTextDocumentIdentifier {
 				uri: uri.clone(),
 				version: version as i32 + 2,
 			},
 			content_changes: vec![TextDocumentContentChangeEvent {
-				range: Some(async_lsp::lsp_types::Range {
-					start: Position::new(start_line, start_character),
-					end: Position::new(end_line, end_character),
-				}),
+				range: Some(async_lsp::lsp_types::Range { start, end }),
 				range_length: None,
-				text: text.to_string(),
+				text: text.clone(),
 			}],
 		});
-		let offset_of = |line: u32, character: u32| {
-			(edited.split_inclusive('\n').take(line as usize))
+		let offset_of = |position: Position| {
+			(edited.split_inclusive('\n').take(position.line as usize))
 				.map(str::len)
 				.sum::<usize>()
-				+ character as usize
+				+ position.character as usize
 		};
-		let replaced = offset_of(start_line, start_character)..offset_of(end_line, end_character);
-		edited.replace_range(replaced, text);
+		let replaced = offset_of(start)..offset_of(end);
+		let original = edited[replaced.clone()].to_string();
+		edited.replace_range(replaced, &text);
+		last = match *edit {
+			Edit::Insert(_, inserted) | Edit::Replace(_, _, inserted) => Some((start, inserted, original)),
+			Edit::RevertLast => None,
+		};
 		match pulls {
 			Pulls::AfterEachEdit => _ = pull_diagnostics(&mut server, &uri).await,
 			Pulls::AfterTheLastEdit => {}

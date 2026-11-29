@@ -13,6 +13,7 @@ from odoo.addons.base_module.controllers.missing import AnotherMissingController
 
 class ExtendedController(CustomController):
     #                    ^def base_module/controllers/main.py:4:1
+#    ^controller_class
     ...
 
 

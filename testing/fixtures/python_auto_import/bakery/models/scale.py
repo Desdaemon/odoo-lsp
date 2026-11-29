@@ -6,3 +6,4 @@ class Scale(models.Model):
 
     def weigh(self):
         import os.
+        #         ^cursor

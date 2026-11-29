@@ -7,3 +7,4 @@ class Mixer(models.Model):
 
     def mix(self):
         return abc.A
+        #           ^cursor

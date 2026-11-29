@@ -9,15 +9,19 @@ class Loaf(models.Model):
 
     def crust(self):
         return os.path.join()
+        #                   ^join
 
     def slice(self):
         return clock.date()
+        #                 ^date
 
     def zest(self):
         return str.split()
+        #                ^split
 
     def peel(self):
         return str()
+        #          ^str
 
 
 def knead(dough, minutes=10):
@@ -26,3 +30,4 @@ def knead(dough, minutes=10):
 
 def proof():
     return knead()
+    #            ^knead

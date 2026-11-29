@@ -9,6 +9,8 @@ class Strainer(models.Model):
 
     def rinse(self):
         return collections.ab
+        #                    ^submodule
 
     def drain(self):
         return coll.ab
+        #             ^aliased_head

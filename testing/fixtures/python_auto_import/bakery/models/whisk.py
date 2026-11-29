@@ -8,3 +8,4 @@ class Whisk(models.Model):
 
     def whip(self):
         return coll.Order
+        #                ^cursor

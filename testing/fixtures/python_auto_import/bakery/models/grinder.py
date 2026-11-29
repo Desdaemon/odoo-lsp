@@ -6,3 +6,4 @@ class Grinder(models.Model):
 
     def grind(self):
         from itertools import ch
+        #                       ^cursor
