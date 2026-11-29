@@ -922,7 +922,7 @@ impl Index {
 				let model_key = some!(model_filters.first());
 				let model = some!(_G(model_key));
 				let relation = {
-					let fields = some!(self.models.populate_properties(model.into(), &[]));
+					let fields = some!(self.models.populate_properties(model.into(), None));
 					let fields = some!(fields.fields.as_ref());
 					let relation = some!(_G(relation));
 					let Some(Field {

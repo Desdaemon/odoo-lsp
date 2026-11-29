@@ -2200,3 +2200,119 @@ async fn keeps_diagnostics_in_step_with_edits(
 
 	assert_eq!(from_scratch, after_edits);
 }
+
+const BOGUS_FIELD: &str = "\n    bogus = fields.Char()";
+const BOGUS_ERROR: &str = "Model `ledger` has no property `bogus`";
+
+fn insert_at_label(server: &mut async_lsp::ServerSocket, path: &Path, label: &str, text: &str) {
+	let at = labelled_position(path, label);
+	_ = server.did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: Url::from_file_path(path).unwrap(),
+			version: 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: Some(async_lsp::lsp_types::Range { start: at, end: at }),
+			range_length: None,
+			text: text.to_string(),
+		}],
+	});
+}
+
+async fn pulling_server(root: &Path) -> async_lsp::ServerSocket {
+	let mut server = server::setup_lsp_server(Some(2));
+	let mut pulling = server::initialize_params(root);
+	pulling.capabilities.text_document = Some(TextDocumentClientCapabilities {
+		diagnostic: Some(Default::default()),
+		..Default::default()
+	});
+	server.initialize(pulling).await.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+	server
+}
+
+fn reports(diagnostics: &[(Position, String)], message: &str) -> bool {
+	diagnostics.iter().any(|(_, reported)| reported == message)
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn indexes_a_member_from_the_saved_buffer(#[values(Pulls::AfterEachEdit, Pulls::AfterTheLastEdit)] pulls: Pulls) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/mixin_members");
+	let mut server = pulling_server(&root).await;
+	let path = root.join("ledger/models.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	open_document(&mut server, &path);
+	assert!(reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
+
+	insert_at_label(&mut server, &path, "ledger_note_end", BOGUS_FIELD);
+	match pulls {
+		Pulls::AfterEachEdit => _ = pull_diagnostics(&mut server, &uri).await,
+		Pulls::AfterTheLastEdit => {}
+	}
+	_ = server.did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+		text: None,
+	});
+
+	assert!(!reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+	std::fs::create_dir_all(to).unwrap();
+	for entry in std::fs::read_dir(from).unwrap() {
+		let entry = entry.unwrap();
+		let target = to.join(entry.file_name());
+		match entry.path().is_dir() {
+			true => copy_tree(&entry.path(), &target),
+			false => _ = std::fs::copy(entry.path(), &target).unwrap(),
+		}
+	}
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn indexes_a_member_written_to_disk(#[values(true, false)] opened: bool) {
+	init_tracing();
+	let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/mixin_members");
+	let root = std::env::temp_dir().join(format!("odoo-lsp-disk-{}-{opened}", std::process::id()));
+	_ = std::fs::remove_dir_all(&root);
+	copy_tree(&fixture, &root);
+	let mut server = pulling_server(&root).await;
+	let path = root.join("ledger/models.py");
+	let uri = Url::from_file_path(&path).unwrap();
+	let probe = root.join("ledger/tariff.py");
+	let probe_uri = Url::from_file_path(&probe).unwrap();
+	open_document(&mut server, &probe);
+	_ = pull_diagnostics(&mut server, &probe_uri).await;
+	if opened {
+		open_document(&mut server, &path);
+		assert!(reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
+	}
+
+	let original = std::fs::read_to_string(&path).unwrap();
+	let anchor = "    stamp_note = fields.Char()\n    #";
+	assert_eq!(original.matches(anchor).count(), 1);
+	let written = original.replace(anchor, &format!("    stamp_note = fields.Char(){BOGUS_FIELD}\n    #"));
+	std::fs::write(&path, &written).unwrap();
+	_ = server.notify::<notification::DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+		changes: vec![FileEvent::new(uri.clone(), FileChangeType::CHANGED)],
+	});
+	if !opened {
+		open_document(&mut server, &path);
+	}
+
+	let mut diagnostics = pull_diagnostics(&mut server, &uri).await;
+	for _ in 0..20 {
+		if !reports(&diagnostics, BOGUS_ERROR) {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		diagnostics = pull_diagnostics(&mut server, &uri).await;
+	}
+	_ = std::fs::remove_dir_all(&root);
+	assert!(!reports(&diagnostics, BOGUS_ERROR));
+}

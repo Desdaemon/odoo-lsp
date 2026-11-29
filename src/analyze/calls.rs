@@ -536,7 +536,7 @@ impl Index {
 		//     (keyword_argument (identifier) (_))))
 		let arguments_list = some!(dig!(call, argument_list[1]));
 
-		let model = some!(self.models.populate_properties(model, &[]));
+		let model = some!(self.models.populate_properties(model, None));
 		let method = some!(some!(model.methods.as_ref()).get(&method));
 		let arguments = method.arguments.clone().ok_or(PrepareCallScopeError::NeedsArguments)?;
 		if arguments.is_empty() {

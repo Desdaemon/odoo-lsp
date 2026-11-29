@@ -827,7 +827,7 @@ impl Index {
 			let (class, access) = type_.accessed_class()?;
 			return stub_types::attribute_of(self.stubs.get()?, class, attr, access);
 		};
-		let model_entry = self.models.populate_properties(model, &[])?;
+		let model_entry = self.models.populate_properties(model, None)?;
 		if let Some(attr_key) = _G(attr)
 			&& let Some(attr_kind) = model_entry.prop_kind(attr_key)
 		{
@@ -885,7 +885,7 @@ impl Index {
 			{
 				return Some(());
 			}
-			let entry = self.models.populate_properties(model, &[])?;
+			let entry = self.models.populate_properties(model, None)?;
 			let attr = _G(attr)?;
 			entry.prop_kind(attr).map(|_| ())
 		})()
@@ -1003,7 +1003,7 @@ impl Index {
 	pub fn called_method(&self, callee: TypeId) -> Option<(ModelName, ImStr, Arc<Method>)> {
 		let (model, method) = type_cache().resolve(callee).model_method()?;
 		let key = _G(method)?;
-		let entry = self.models.populate_properties(model, &[])?;
+		let entry = self.models.populate_properties(model, None)?;
 		let resolved = entry.methods.as_ref()?.get(&key)?.clone();
 		Some((model, method.clone(), resolved))
 	}
@@ -1024,7 +1024,7 @@ impl Index {
 			EVALUATING.with_borrow_mut(|evaluating| evaluating.remove(&(model, method)));
 		}
 
-		_ = self.models.populate_properties(model.into(), &[]);
+		_ = self.models.populate_properties(model.into(), None);
 		let model_entry = self.models.get(&model)?;
 		let method_obj = model_entry.methods.as_ref()?.get(&method)?;
 

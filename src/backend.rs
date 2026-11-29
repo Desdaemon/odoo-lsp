@@ -865,7 +865,7 @@ impl Index {
 		}
 		let model_key = _I(&model);
 		let range = rope_conv(range.clone(), rope);
-		let Some(model_entry) = self.models.populate_properties(model_key.into(), &[]) else {
+		let Some(model_entry) = self.models.populate_properties(model_key.into(), None) else {
 			return Ok(());
 		};
 		trace!(needle, ?range, model = %model, ?for_only_prop);
@@ -1183,7 +1183,7 @@ impl Index {
 	#[instrument(level = "trace", skip_all, fields(name, model))]
 	pub fn hover_property_name(&self, name: &str, model: &str, range: Option<Range>) -> anyhow::Result<Option<Hover>> {
 		let model_key = _I(model);
-		let entry = some!(self.models.populate_properties(model_key.into(), &[]));
+		let entry = some!(self.models.populate_properties(model_key.into(), None));
 		let prop = _G(name);
 		if let Some(prop) = prop
 			&& let Some(ref fields) = entry.fields
@@ -1304,7 +1304,7 @@ impl Index {
 	}
 	pub fn method_references(&self, prop: &str, model: &str) -> anyhow::Result<Option<Vec<Location>>> {
 		let model_key = _I(model);
-		let entry = some!(self.models.populate_properties(model_key.into(), &[]));
+		let entry = some!(self.models.populate_properties(model_key.into(), None));
 		let prop = some!(_G(prop));
 		let method = some!(some!(entry.methods.as_ref()).get(&prop));
 		Ok(Some(
@@ -1378,7 +1378,7 @@ impl Index {
 	#[instrument(skip_all, fields(property, model))]
 	pub fn jump_def_property_name(&self, property: &str, model: &str) -> anyhow::Result<Option<Location>> {
 		let model_key = _I(model);
-		let entry = some!(self.models.populate_properties(model_key.into(), &[]));
+		let entry = some!(self.models.populate_properties(model_key.into(), None));
 		let prop = some!(_G(property));
 		if let Some(ref fields) = entry.fields
 			&& let Some(field) = fields.get(&prop)

@@ -192,7 +192,7 @@ impl BackendInner {
 														let model_key = ModelName::from(_I(model_str));
 
 														if let Some(props) =
-															self.index.models.populate_properties(model_key, &[])
+															self.index.models.populate_properties(model_key, None)
 															&& let Some(fields) = &props.fields
 															&& let Some(field_key) = _G(field_name)
 															&& let Some(field_info) = fields.get(&field_key)
@@ -487,7 +487,7 @@ impl BackendInner {
 									let model_key = ModelName::from(_I(model_str));
 
 									// Check if this field has a relational type
-									if let Some(props) = self.index.models.populate_properties(model_key, &[])
+									if let Some(props) = self.index.models.populate_properties(model_key, None)
 										&& let Some(fields) = &props.fields
 										&& let Some(field_key) = _G(field_name)
 										&& let Some(field_info) = fields.get(&field_key)

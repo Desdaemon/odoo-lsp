@@ -131,7 +131,7 @@ impl Index {
 		if mixin_classes.is_empty() {
 			return vec![];
 		}
-		let Some(entry) = self.models.populate_properties(model, &[]) else {
+		let Some(entry) = self.models.populate_properties(model, None) else {
 			return vec![];
 		};
 		let locations = (entry.methods.as_ref())

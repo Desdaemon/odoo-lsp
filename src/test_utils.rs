@@ -82,7 +82,7 @@ pub mod index {
 		index.models.append(path, true, &models);
 		for model in &models {
 			if let crate::model::ModelType::Base { name, .. } = &model.type_ {
-				_ = index.models.populate_properties(_I(name.as_str()).into(), &[]);
+				_ = index.models.populate_properties(_I(name.as_str()).into(), None);
 			}
 		}
 		// Optionally index JS and XML if needed by your backend (add logic here)

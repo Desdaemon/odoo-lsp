@@ -482,7 +482,7 @@ impl BackendInner {
 		}
 		let mut has_property = false;
 		if self.index.models.contains_key(&model) {
-			let Some(entry) = self.index.models.populate_properties(model.into(), &[]) else {
+			let Some(entry) = self.index.models.populate_properties(model.into(), None) else {
 				return;
 			};
 			static MAPPED_BUILTINS: phf::Set<&str> = phf::phf_set!(

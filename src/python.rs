@@ -23,7 +23,7 @@ use crate::analyze::{
 	parse_aggregate_spec, resolved_declaration, type_cache,
 };
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
-use crate::model::{ModelName, ModelType, PropertyKind};
+use crate::model::{ModelName, ModelType, PropertyKind, SavedFile};
 use crate::xml::determine_csv_xmlid_subgroup;
 use crate::{backend::Backend, backend::BackendInner, backend::Damage, backend::Text, backend::rendered_declaration};
 
@@ -507,15 +507,25 @@ impl Backend {
 			(edited, document.rope.clone())
 		})
 		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
-		let text = Cow::from(&rope).into_owned();
-		_ = self
-			.update_models(Text::Full(text), &path, root, rope.clone())
-			.inspect_err(|err| warn!(?err));
+		let reindexing = self.root_setup.acquire(loc!()).await;
+		_ = (self.update_models(&Cow::from(&rope), &path, root)).inspect_err(|err| warn!(?err));
+		drop(reindexing);
 		if edited {
 			let diagnostics = self.refresh_python_diagnostics(&uri);
 			self.client.publish_diagnostics(uri, diagnostics, None).await;
 		}
 
+		Ok(())
+	}
+	pub async fn did_change_python_on_disk(&self, uri: &Uri) -> anyhow::Result<()> {
+		let path = ok!(uri.to_file_path(), "not a file");
+		let text = test_utils::fs::read_to_string(&path)?;
+		let _reindexing = self.root_setup.acquire(loc!()).await;
+		let root = _P(ok!(self.index.find_root_of(&path), "out of root"));
+		self.update_models(&text, &path, root)?;
+		with_entry_mut(&self.documents, uri.path().as_str(), |document| {
+			document.damage = Damage::Whole
+		});
 		Ok(())
 	}
 }
@@ -537,14 +547,10 @@ impl BackendInner {
 		self.update_ast(text, uri, rope, old_rope, parser)
 	}
 
-	pub fn update_models(&self, text: Text, path: &Path, root: Spur, rope: Rope) -> anyhow::Result<()> {
-		let text = match text {
-			Text::Full(text) => Cow::from(text),
-			// TODO: Limit range of possible updates based on delta
-			Text::Delta(_) => Cow::from(rope.slice(..)),
-		};
-		let (models, config_parameters) = index_models_with_config_parameters(&text)?;
+	pub fn update_models(&self, text: &str, path: &Path, root: Spur) -> anyhow::Result<()> {
+		let (models, config_parameters) = index_models_with_config_parameters(text)?;
 		let path = PathSymbol::strip_root(root, path);
+		let saved = Some(SavedFile { path, text });
 		self.index.models.append(path, true, &models);
 		self.index.mixin_gaps_cache.clear();
 		self.index.mixin_definitions_cache.clear();
@@ -564,12 +570,12 @@ impl BackendInner {
 							.extend(ancestors.into_iter().map(|sym| ModelName::from(_I(&sym))));
 					})
 					.unwrap();
-					self.index.models.populate_properties(model_key.into(), &[path]);
+					self.index.models.populate_properties(model_key.into(), saved);
 				}
 				ModelType::Inherit(inherits) => {
 					let Some(model) = inherits.first() else { continue };
 					let model_key = _G(model).unwrap();
-					self.index.models.populate_properties(model_key.into(), &[path]);
+					self.index.models.populate_properties(model_key.into(), saved);
 				}
 			}
 		}

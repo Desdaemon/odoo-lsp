@@ -472,7 +472,7 @@ class Foo(models.Model):
 "#;
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let entry = index.models.populate_properties(_I("test.model").into(), &[]).unwrap();
+	let entry = index.models.populate_properties(_I("test.model").into(), None).unwrap();
 	let methods = entry.methods.as_ref().unwrap();
 
 	let arity = |name: &str| methods.get(&_I(name)).unwrap().arguments.as_deref().map(<[_]>::len);

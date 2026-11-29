@@ -159,10 +159,16 @@ impl LanguageServer for Backend {
 				method: notification::DidChangeWatchedFiles::METHOD.to_string(),
 				register_options: Some(
 					serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
-						watchers: vec![FileSystemWatcher {
-							glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
-							kind: Some(WatchKind::Create | WatchKind::Change),
-						}],
+						watchers: vec![
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
+								kind: Some(WatchKind::Create | WatchKind::Change),
+							},
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/*.py".to_string()),
+								kind: Some(WatchKind::Create | WatchKind::Change),
+							},
+						],
 					})
 					.unwrap(),
 				),
@@ -606,6 +612,10 @@ impl LanguageServer for Backend {
 	async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
 		for FileEvent { uri, .. } in params.changes {
 			let Some(file_path) = uri.to_file_path() else { continue };
+			if file_path.extension().is_some_and(|extension| extension == "py") {
+				_ = (self.did_change_python_on_disk(&uri).await).inspect_err(|err| warn!("{err}"));
+				continue;
+			}
 			let Some(".odoo_lsp") = file_path.file_stem().and_then(|ostr| ostr.to_str()) else {
 				continue;
 			};

@@ -38,6 +38,7 @@ class Ledger(models.Model):
 
     stamped = fields.Boolean()
     stamp_note = fields.Char()
+    #                         ^ledger_note_end
 
     def close(self):
         self.stamp()
