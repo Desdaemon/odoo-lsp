@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::{borrow::Cow, cmp::Ordering, path::Path};
 
-use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location, Uri};
 use tracing::{debug, warn};
 use tree_sitter::{Node, QueryCursor};
 
@@ -10,7 +10,7 @@ use crate::prelude::*;
 
 use crate::{
 	analyze::{MethodMembers, ModelCall, UnknownMember},
-	backend::BackendInner,
+	backend::{BackendInner, Damage},
 	lint::{Rule, Strictness},
 	model::{ModelName, ResolveMappedError},
 };
@@ -19,11 +19,40 @@ use super::{FieldDescriptors, Mapped, MappedSite, PropertyKind, PyCompletions, P
 
 /// Python extensions.
 impl BackendInner {
+	pub fn refresh_python_diagnostics(&self, uri: &Uri) -> Vec<Diagnostic> {
+		let key = uri.path().as_str();
+		let Some(file_path) = uri.to_file_path() else {
+			return vec![];
+		};
+		let Some((damage, rope, mut diagnostics, revision)) = self.documents.get(key).map(|document| {
+			(
+				document.damage.clone(),
+				document.rope.clone(),
+				document.diagnostics_cache.clone(),
+				document.revision,
+			)
+		}) else {
+			return vec![];
+		};
+		let strictness = self.editor_strictness(&file_path);
+		self.diagnose_python(
+			&file_path.to_string_lossy(),
+			rope.slice(..),
+			damage,
+			&mut diagnostics,
+			strictness,
+		);
+		diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
+		with_entry_mut(&self.documents, key, |document| {
+			document.store_diagnostics(revision, &diagnostics)
+		});
+		diagnostics
+	}
 	pub fn diagnose_python(
 		&self,
 		path: &str,
 		rope: RopeSlice<'_>,
-		damage_zone: Option<ByteRange>,
+		damage: Damage,
 		diagnostics: &mut Vec<Diagnostic>,
 		strictness: Strictness,
 	) {
@@ -33,40 +62,38 @@ impl BackendInner {
 		};
 		let contents = Cow::from(rope);
 		let query = PyCompletions::query();
-		let mut root = ast.root_node();
-		// TODO: Limit range of diagnostics with new heuristics
-		if let Some(zone) = damage_zone.as_ref() {
-			root = top_level_stmt(root, zone.end.0).unwrap_or(root);
-			let before_count = diagnostics.len();
-			diagnostics.retain(|diag| {
-				// If we couldn't get a range here, rope has changed significantly so just toss the diag.
-				let ByteOffset(start) = rope_conv(diag.range.start, rope);
-				!root.byte_range().contains(&start)
-			});
-			debug!(
-				"Retained {}/{} diagnostics after damage zone check",
-				diagnostics.len(),
-				before_count
-			);
-		} else {
-			// There is no damage zone, assume everything has been reset.
-			debug!("Clearing all diagnostics - no damage zone");
-			diagnostics.clear();
+		let root = ast.root_node();
+		let region = match damage {
+			// TODO: re-check by class member, since a model's class spans most of its file
+			Damage::Zone(zone) => {
+				let start = top_level_stmt(root, zone.start.0).map_or(zone.start.0, |stmt| stmt.start_byte());
+				let end = top_level_stmt(root, zone.end.0).map_or(zone.end.0, |stmt| stmt.end_byte());
+				diagnostics.retain(|diag| {
+					let ByteOffset(start_byte) = rope_conv(diag.range.start, rope);
+					!(start..=end).contains(&start_byte)
+				});
+				start..end
+			}
+			Damage::Clean | Damage::Whole => {
+				diagnostics.clear();
+				root.byte_range()
+			}
+		};
+		if region.is_empty() {
+			return;
 		}
 		let module = self.index.find_module_of(Path::new(path));
 
-		// Diagnose missing imports
-		self.diagnose_python_imports(diagnostics, &contents, ast.root_node());
-
-		// Diagnose manifest dependencies if this is a __manifest__.py file
+		self.diagnose_python_imports(diagnostics, &contents, root, region.clone());
 		if path.ends_with("__manifest__.py") {
-			self.diagnose_manifest_dependencies(diagnostics, &contents, ast.root_node());
+			self.diagnose_manifest_dependencies(diagnostics, &contents, root, region.clone());
 		}
 		let top_level_ranges = root
 			.named_children(&mut root.walk())
 			.map(|node| node.byte_range())
 			.collect::<Vec<_>>();
 		let mut cursor = QueryCursor::new();
+		cursor.set_byte_range(region);
 		let mut this_model = ThisModel::default();
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
@@ -346,9 +373,16 @@ impl BackendInner {
 		(self.index.models.get(&model)).is_some_and(|entry| entry.storage.relies_on_inheritors())
 	}
 
-	fn diagnose_python_imports(&self, diagnostics: &mut Vec<Diagnostic>, contents: &str, root: Node) {
+	fn diagnose_python_imports(
+		&self,
+		diagnostics: &mut Vec<Diagnostic>,
+		contents: &str,
+		root: Node,
+		region: core::ops::Range<usize>,
+	) {
 		let query = PyImports::query();
 		let mut cursor = tree_sitter::QueryCursor::new();
+		cursor.set_byte_range(region);
 
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
@@ -472,7 +506,13 @@ impl BackendInner {
 		}
 	}
 
-	fn diagnose_manifest_dependencies(&self, diagnostics: &mut Vec<Diagnostic>, contents: &str, root: Node) {
+	fn diagnose_manifest_dependencies(
+		&self,
+		diagnostics: &mut Vec<Diagnostic>,
+		contents: &str,
+		root: Node,
+		region: core::ops::Range<usize>,
+	) {
 		use ts_macros::query;
 
 		query! {
@@ -492,6 +532,7 @@ impl BackendInner {
 		let all_available_modules = self.index.get_all_available_modules();
 
 		let mut cursor = QueryCursor::new();
+		cursor.set_byte_range(region);
 		let mut captures = cursor.captures(ManifestDepsQuery::query(), root, contents.as_bytes());
 
 		while let Some((match_, idx)) = captures.next() {

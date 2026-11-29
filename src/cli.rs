@@ -5,7 +5,7 @@ use std::{env::current_dir, io::stdout, process::exit, sync::Arc};
 
 use anyhow::Context;
 use globwalk::FileType;
-use odoo_lsp::backend::{BackendInner, Text, Workspace};
+use odoo_lsp::backend::{BackendInner, Damage, Text, Workspace};
 use odoo_lsp::config::{CompletionsConfig, Config, ModuleConfig, ReferencesConfig, SymbolsConfig};
 use odoo_lsp::index::{_I, _R, Index};
 use odoo_lsp::lint::{Deny, Level, Ruleset, Strictness};
@@ -449,7 +449,7 @@ async fn lint_file(backend: &BackendInner, path: &Path, strictness: Strictness) 
 
 	let mut diagnostics = vec![];
 	let path_text = ok!(path.to_str(), "{} is not UTF-8", path.display());
-	backend.diagnose_python(path_text, rope.slice(..), None, &mut diagnostics, strictness);
+	backend.diagnose_python(path_text, rope.slice(..), Damage::Whole, &mut diagnostics, strictness);
 
 	let display_path = pathdiff::diff_paths(path, current_dir()?).unwrap_or_else(|| path.to_path_buf());
 	let module = backend.index.find_module_of(path).map(|module| _R(module).to_string());

@@ -136,11 +136,23 @@ pub enum Language {
 
 pub struct Document {
 	pub rope: Rope,
-	/// Might be outdated.
 	pub diagnostics_cache: Vec<Diagnostic>,
-	/// The current range of unsynced changes.
-	pub damage_zone: Option<ByteRange>,
+	pub damage: Damage,
+	pub revision: u64,
 	pub setup: Arc<Semaphore>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Damage {
+	Clean,
+	Zone(ByteRange),
+	Whole,
+}
+
+impl Damage {
+	pub fn is_clean(&self) -> bool {
+		matches!(self, Damage::Clean)
+	}
 }
 
 impl Document {
@@ -148,23 +160,72 @@ impl Document {
 		Self {
 			rope,
 			diagnostics_cache: vec![],
-			damage_zone: None,
+			damage: Damage::Whole,
+			revision: 0,
 			setup: Default::default(),
 		}
 	}
-	pub fn apply_content_changes(&mut self, changes: &[TextDocumentContentChangeEvent]) {
-		for change in changes {
-			let Some(range) = change.range else {
-				self.rope = Rope::from_str(&change.text);
-				continue;
-			};
-			let range: CharRange = rope_conv(range, self.rope.slice(..));
-			self.rope.remove(range.erase());
-			if !change.text.is_empty() {
-				self.rope.insert(range.start.0, &change.text);
-			}
+	pub fn replace_text(&mut self, text: &str) {
+		self.rope = Rope::from_str(text);
+		self.diagnostics_cache.clear();
+		self.damage = Damage::Whole;
+		self.revision += 1;
+	}
+	pub fn store_diagnostics(&mut self, revision: u64, diagnostics: &[Diagnostic]) {
+		if self.revision == revision {
+			self.diagnostics_cache = diagnostics.to_vec();
+			self.damage = Damage::Clean;
 		}
 	}
+	pub fn apply_content_changes(&mut self, uri: &Uri, changes: &[TextDocumentContentChangeEvent]) {
+		for change in changes {
+			let Some(range) = change.range else {
+				self.replace_text(&change.text);
+				continue;
+			};
+			self.revision += 1;
+			let chars: CharRange = rope_conv(range, self.rope.slice(..));
+			let start = self.rope.char_to_byte_idx(chars.start.0);
+			let old_end = self.rope.char_to_byte_idx(chars.end.0);
+			let new_end = start + change.text.len();
+			let moved = |at: usize| match at >= old_end {
+				true => at - old_end + new_end,
+				false => at.min(new_end),
+			};
+			let offsets = (cached_positions(&mut self.diagnostics_cache, uri))
+				.map(|position| moved(rope_conv::<_, ByteOffset>(*position, self.rope.slice(..)).0))
+				.collect::<Vec<_>>();
+			self.rope.remove(chars.erase());
+			if !change.text.is_empty() {
+				self.rope.insert(chars.start.0, &change.text);
+			}
+			for (position, offset) in cached_positions(&mut self.diagnostics_cache, uri).zip(offsets) {
+				*position = rope_conv(ByteOffset(offset), self.rope.slice(..));
+			}
+			self.damage = match &self.damage {
+				Damage::Clean => Damage::Zone((start..new_end).map_unit(ByteOffset)),
+				Damage::Zone(zone) => {
+					let zone = moved(zone.start.0).min(start)..moved(zone.end.0).max(new_end);
+					Damage::Zone(zone.map_unit(ByteOffset))
+				}
+				Damage::Whole => Damage::Whole,
+			};
+		}
+	}
+}
+
+fn cached_positions<'cache>(
+	diagnostics: &'cache mut [Diagnostic],
+	uri: &'cache Uri,
+) -> impl Iterator<Item = &'cache mut Position> {
+	diagnostics.iter_mut().flat_map(move |diagnostic| {
+		let related = (diagnostic.related_information.iter_mut().flatten())
+			.filter(|related| related.location.uri == *uri)
+			.flat_map(|related| [&mut related.location.range.start, &mut related.location.range.end]);
+		[&mut diagnostic.range.start, &mut diagnostic.range.end]
+			.into_iter()
+			.chain(related)
+	})
 }
 
 /// `fs path -> `[`Document`]. A newtype over [`DashMap`] so shard access can offer the
@@ -230,10 +291,7 @@ impl Backend {
 		let split_uri = params.uri.path().as_str().rsplit_once('.');
 		let rope = with_entry_mut(&self.documents, params.uri.path().as_str(), |document| {
 			match &params.text {
-				Text::Full(full) => {
-					document.rope = ropey::Rope::from_str(full);
-					document.damage_zone = None;
-				}
+				Text::Full(full) => document.replace_text(full),
 				// Rope updates are handled by did_change
 				Text::Delta(_) => {}
 			}
@@ -249,29 +307,9 @@ impl Backend {
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let document_path = params.uri.path().as_str();
-				let old_rope = params.old_rope.clone();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
-					let mut diagnostics = (self.documents)
-						.get(document_path)
-						.map(|document| document.diagnostics_cache.clone())
-						.unwrap_or_default();
-					let file_path = params.uri.to_file_path().unwrap();
-					self.diagnose_python(
-						file_path.to_str().unwrap(),
-						slice,
-						params.text.damage_zone(old_rope.as_ref(), None),
-						&mut diagnostics,
-						self.editor_strictness(&file_path),
-					);
-					with_entry_mut(&self.documents, document_path, |document| {
-						document.diagnostics_cache = diagnostics
-					});
-				} else {
-					with_entry_mut(&self.documents, document_path, |document| {
-						document.damage_zone = params.text.damage_zone(old_rope.as_ref(), document.damage_zone.take())
-					});
+					self.refresh_python_diagnostics(&params.uri);
 				}
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
@@ -1565,32 +1603,6 @@ impl Index {
 			}));
 		}
 		Ok(Some(out))
-	}
-}
-
-impl Text {
-	/// Returns None if not a delta, the resulting range is empty, or if any change cannot be mapped.
-	fn damage_zone(&self, old_rope: Option<&Rope>, seed: Option<ByteRange>) -> Option<ByteRange> {
-		let deltas = match self {
-			Self::Full(_) => return None,
-			Self::Delta(deltas) => deltas,
-		};
-		let edits = input_edits(old_rope?.clone(), deltas).ok()?;
-		let mut damaged = (seed.clone().map(|zone| zone.erase()).into_iter()).collect::<Vec<_>>();
-		for edit in edits {
-			let moved = |at: usize| match at >= edit.old_end_byte {
-				true => at + edit.new_end_byte - edit.old_end_byte,
-				false => at.min(edit.new_end_byte),
-			};
-			for zone in &mut damaged {
-				*zone = moved(zone.start)..moved(zone.end);
-			}
-			damaged.push(edit.start_byte..edit.new_end_byte.max(edit.old_end_byte));
-		}
-		let start = damaged.iter().map(|zone| zone.start).min()?;
-		let end = damaged.iter().map(|zone| zone.end).max()?;
-		debug!("(damage_zone)\nseed={seed:?}\n out={start}..{end}");
-		(start < end).then(|| (start..end).map_unit(ByteOffset))
 	}
 }
 

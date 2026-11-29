@@ -2119,3 +2119,112 @@ async fn hovers_a_member_after_accepting_its_completion() {
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
 }
+
+async fn pull_diagnostics(server: &mut async_lsp::ServerSocket, uri: &Url) -> Vec<(Position, String)> {
+	let report = server
+		.document_diagnostic(DocumentDiagnosticParams {
+			text_document: TextDocumentIdentifier { uri: uri.clone() },
+			identifier: None,
+			previous_result_id: None,
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await
+		.expect("diagnostic request failed");
+	let DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report)) = report else {
+		panic!("diagnostics came back without a full report")
+	};
+	(report.full_document_diagnostic_report.items.into_iter())
+		.map(|diag| (diag.range.start, diag.message))
+		.collect()
+}
+
+type Edit = ((u32, u32), (u32, u32), &'static str);
+
+#[derive(Debug, Clone, Copy)]
+enum Pulls {
+	AfterEachEdit,
+	AfterTheLastEdit,
+}
+
+#[rstest]
+#[case::a_line_above_every_diagnostic("mixin_members", "ledger/tariff.py", &[((0, 0), (0, 0), "\n")])]
+#[case::a_space_inside_the_class("mixin_members", "ledger/tariff.py", &[((19, 8), (19, 8), " ")])]
+#[case::a_line_inside_the_class("mixin_members", "ledger/tariff.py", &[((19, 0), (19, 0), "\n")])]
+#[case::a_space_below_the_imports("python_imports", "derived_module/controllers/extended.py", &[((13, 5), (13, 5), " ")])]
+#[case::edits_in_two_classes("mixin_members", "ledger/models.py", &[((13, 27), (13, 32), "bogux"), ((56, 29), (56, 29), " ")])]
+#[case::a_deletion_at_the_end_of_a_class("mixin_members", "ledger/models.py", &[((49, 0), (51, 0), "")])]
+#[case::a_syntax_error_and_its_repair("mixin_members", "ledger/models.py", &[((10, 27), (10, 27), "("), ((10, 27), (10, 28), "")])]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(30))]
+async fn keeps_diagnostics_in_step_with_edits(
+	#[case] fixture: &str,
+	#[case] file: &str,
+	#[case] edits: &[Edit],
+	#[values(Pulls::AfterEachEdit, Pulls::AfterTheLastEdit)] pulls: Pulls,
+) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
+	let mut server = server::setup_lsp_server(Some(2));
+	let mut pulling = server::initialize_params(&root);
+	pulling.capabilities.text_document = Some(TextDocumentClientCapabilities {
+		diagnostic: Some(Default::default()),
+		..Default::default()
+	});
+	server.initialize(pulling).await.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join(file);
+	let uri = Url::from_file_path(&path).unwrap();
+	let mut edited = std::fs::read_to_string(&path).unwrap();
+	open_document(&mut server, &path);
+	assert!(
+		!pull_diagnostics(&mut server, &uri).await.is_empty(),
+		"no diagnostics before the edits"
+	);
+
+	for (version, &((start_line, start_character), (end_line, end_character), text)) in edits.iter().enumerate() {
+		_ = server.did_change(DidChangeTextDocumentParams {
+			text_document: VersionedTextDocumentIdentifier {
+				uri: uri.clone(),
+				version: version as i32 + 2,
+			},
+			content_changes: vec![TextDocumentContentChangeEvent {
+				range: Some(async_lsp::lsp_types::Range {
+					start: Position::new(start_line, start_character),
+					end: Position::new(end_line, end_character),
+				}),
+				range_length: None,
+				text: text.to_string(),
+			}],
+		});
+		let offset_of = |line: u32, character: u32| {
+			(edited.split_inclusive('\n').take(line as usize))
+				.map(str::len)
+				.sum::<usize>()
+				+ character as usize
+		};
+		let replaced = offset_of(start_line, start_character)..offset_of(end_line, end_character);
+		edited.replace_range(replaced, text);
+		match pulls {
+			Pulls::AfterEachEdit => _ = pull_diagnostics(&mut server, &uri).await,
+			Pulls::AfterTheLastEdit => {}
+		}
+	}
+	let after_edits = pull_diagnostics(&mut server, &uri).await;
+
+	_ = server.did_change(DidChangeTextDocumentParams {
+		text_document: VersionedTextDocumentIdentifier {
+			uri: uri.clone(),
+			version: edits.len() as i32 + 2,
+		},
+		content_changes: vec![TextDocumentContentChangeEvent {
+			range: None,
+			range_length: None,
+			text: edited,
+		}],
+	});
+	let from_scratch = pull_diagnostics(&mut server, &uri).await;
+
+	assert_eq!(from_scratch, after_edits);
+}

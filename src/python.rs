@@ -25,7 +25,7 @@ use crate::analyze::{
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType, PropertyKind};
 use crate::xml::determine_csv_xmlid_subgroup;
-use crate::{backend::Backend, backend::BackendInner, backend::Text, backend::rendered_declaration};
+use crate::{backend::Backend, backend::BackendInner, backend::Damage, backend::Text, backend::rendered_declaration};
 
 mod completions;
 mod diagnostics;
@@ -499,35 +499,21 @@ struct Mapped<'text> {
 impl Backend {
 	pub async fn did_save_python(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
 		let path = uri.to_file_path().unwrap();
-		let (zone, rope) = with_entry_mut(&self.documents, uri.path().as_str(), |document| {
-			(document.damage_zone.take(), document.rope.clone())
+		let (edited, rope) = with_entry_mut(&self.documents, uri.path().as_str(), |document| {
+			let edited = !document.damage.is_clean();
+			if edited {
+				document.damage = Damage::Whole;
+			}
+			(edited, document.rope.clone())
 		})
 		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
 		let text = Cow::from(&rope).into_owned();
 		_ = self
 			.update_models(Text::Full(text), &path, root, rope.clone())
 			.inspect_err(|err| warn!(?err));
-		if zone.is_some() {
-			debug!("diagnostics");
-			let file_path = uri.to_file_path().unwrap();
-			let mut diags = self
-				.documents
-				.get(uri.path().as_str())
-				.unwrap()
-				.diagnostics_cache
-				.clone();
-			let strictness = self.editor_strictness(&file_path);
-			self.diagnose_python(
-				file_path.to_str().unwrap(),
-				rope.slice(..),
-				zone,
-				&mut diags,
-				strictness,
-			);
-			with_entry_mut(&self.documents, uri.path().as_str(), |document| {
-				document.diagnostics_cache = diags.clone();
-			});
-			self.client.publish_diagnostics(uri, diags, None).await;
+		if edited {
+			let diagnostics = self.refresh_python_diagnostics(&uri);
+			self.client.publish_diagnostics(uri, diagnostics, None).await;
 		}
 
 		Ok(())
