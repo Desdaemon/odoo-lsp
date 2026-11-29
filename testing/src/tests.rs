@@ -2154,6 +2154,8 @@ enum Pulls {
 #[case::a_space_below_the_imports("python_imports", "derived_module/controllers/extended.py", &[((13, 5), (13, 5), " ")])]
 #[case::edits_in_two_classes("mixin_members", "ledger/models.py", &[((13, 27), (13, 32), "bogux"), ((56, 29), (56, 29), " ")])]
 #[case::a_deletion_at_the_end_of_a_class("mixin_members", "ledger/models.py", &[((49, 0), (51, 0), "")])]
+#[case::a_method_of_a_named_model("mapped_check", "mapped_check/models.py", &[((6, 8), (6, 8), " ")])]
+#[case::a_method_of_an_inheriting_model("array_inherit_without_name", "foo/models.py", &[((16, 8), (16, 8), " ")])]
 #[case::a_syntax_error_and_its_repair("mixin_members", "ledger/models.py", &[((10, 27), (10, 27), "("), ((10, 27), (10, 28), "")])]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]

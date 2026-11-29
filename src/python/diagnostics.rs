@@ -3,7 +3,7 @@ use std::{borrow::Cow, cmp::Ordering, path::Path};
 
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location, Uri};
 use tracing::{debug, warn};
-use tree_sitter::{Node, QueryCursor};
+use tree_sitter::{Node, QueryCursor, QueryMatch};
 
 use crate::index::{_G, _R};
 use crate::prelude::*;
@@ -64,15 +64,13 @@ impl BackendInner {
 		let query = PyCompletions::query();
 		let root = ast.root_node();
 		let region = match damage {
-			// TODO: re-check by class member, since a model's class spans most of its file
 			Damage::Zone(zone) => {
-				let start = top_level_stmt(root, zone.start.0).map_or(zone.start.0, |stmt| stmt.start_byte());
-				let end = top_level_stmt(root, zone.end.0).map_or(zone.end.0, |stmt| stmt.end_byte());
+				let region = damaged_region(root, zone.start.0..zone.end.0);
 				diagnostics.retain(|diag| {
 					let ByteOffset(start_byte) = rope_conv(diag.range.start, rope);
-					!(start..=end).contains(&start_byte)
+					!(region.start..=region.end).contains(&start_byte)
 				});
-				start..end
+				region
 			}
 			Damage::Clean | Damage::Whole => {
 				diagnostics.clear();
@@ -92,11 +90,41 @@ impl BackendInner {
 			.named_children(&mut root.walk())
 			.map(|node| node.byte_range())
 			.collect::<Vec<_>>();
-		let mut cursor = QueryCursor::new();
-		cursor.set_byte_range(region);
 		let mut this_model = ThisModel::default();
+		let declarations =
+			top_level_stmt(root, region.start).map_or(region.start, |stmt| stmt.start_byte())..region.start;
+		if !declarations.is_empty() {
+			let mut cursor = QueryCursor::new();
+			cursor.set_byte_range(declarations.clone());
+			let mut matches = cursor.matches(query, root, contents.as_bytes());
+			while let Some(match_) = matches.next() {
+				for capture in match_.captures {
+					let Some(PyCompletions::Model) = PyCompletions::from(capture.index) else {
+						continue;
+					};
+					if !declarations.contains(&capture.node.start_byte()) {
+						continue;
+					}
+					match model_mention(capture.node, match_) {
+						ModelMention::Declaration => {
+							let Some(class) = top_level_range_of(&top_level_ranges, capture.node.end_byte()) else {
+								continue;
+							};
+							this_model.tag_model(capture.node, match_, class, &contents);
+						}
+						ModelMention::EnvSubscript | ModelMention::Comodel(_) => {}
+					}
+				}
+			}
+		}
+		let mut cursor = QueryCursor::new();
+		cursor.set_byte_range(region.clone());
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
+			let match_start = match_.captures.iter().map(|capture| capture.node.start_byte()).min();
+			if !match_start.is_some_and(|start| region.contains(&start)) {
+				continue;
+			}
 			let mut field_descriptors = vec![];
 			let mut field_model = None;
 
@@ -145,23 +173,17 @@ impl BackendInner {
 							diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)))
 						}
 					}
-					Some(PyCompletions::Model) => {
-						match capture.node.parent() {
-							Some(subscript) if subscript.kind() == "subscript" => {
-								// diagnose only, do not tag
-								let range = capture.node.byte_range().shrink(1);
-								let model = &contents[range.clone()];
-								let model_key = _G(model);
-								let has_model = model_key.map(|model| self.index.models.contains_key(&model));
-								if !has_model.unwrap_or(false) {
-									let rule = Rule::UnknownModel(model);
-									diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
-								}
-								continue;
+					Some(PyCompletions::Model) => match model_mention(capture.node, match_) {
+						ModelMention::EnvSubscript => {
+							let range = capture.node.byte_range().shrink(1);
+							let model = &contents[range.clone()];
+							let has_model = _G(model).is_some_and(|model| self.index.models.contains_key(&model));
+							if !has_model {
+								let rule = Rule::UnknownModel(model);
+								diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 							}
-							_ => {}
 						}
-						if let Some(field_type) = match_.nodes_for_capture_index(PyCompletions::FieldType as _).next() {
+						ModelMention::Comodel(field_type) => {
 							if !matches!(
 								&contents[field_type.byte_range()],
 								"One2many" | "Many2one" | "Many2many"
@@ -170,31 +192,22 @@ impl BackendInner {
 							}
 							let range = capture.node.byte_range().shrink(1);
 							let model = &contents[range.clone()];
-							let model_key = _G(model);
-							let has_model = model_key.map(|model| self.index.models.contains_key(&model));
-							if !has_model.unwrap_or(false) {
+							let has_model = _G(model).is_some_and(|model| self.index.models.contains_key(&model));
+							if !has_model {
 								let rule = Rule::UnknownModel(model);
 								diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 							} else if field_model.is_none() {
 								field_model = Some(&contents[range]);
 							}
-							continue;
 						}
-						let Ok(idx) = top_level_ranges.binary_search_by(|range| {
-							let needle = capture.node.end_byte();
-							if needle < range.start {
-								Ordering::Greater
-							} else if needle > range.end {
-								Ordering::Less
-							} else {
-								Ordering::Equal
-							}
-						}) else {
-							debug!("binary search for top-level range failed");
-							continue;
-						};
-						this_model.tag_model(capture.node, match_, top_level_ranges[idx].clone(), &contents);
-					}
+						ModelMention::Declaration => {
+							let Some(class) = top_level_range_of(&top_level_ranges, capture.node.end_byte()) else {
+								debug!("binary search for top-level range failed");
+								continue;
+							};
+							this_model.tag_model(capture.node, match_, class, &contents);
+						}
+					},
 					Some(PyCompletions::FieldDescriptor) => {
 						// fields.Many2one(field_descriptor=...)
 						let Some(desc_value) = capture.node.python_next_named_sibling() else {
@@ -812,4 +825,62 @@ fn mapped_ids_span(argument: Node, contents: &str) -> Option<tree_sitter::Range>
 		start_point: method.start_position(),
 		end_point: arguments.end_position(),
 	})
+}
+
+enum ModelMention<'tree> {
+	EnvSubscript,
+	Comodel(Node<'tree>),
+	Declaration,
+}
+
+fn model_mention<'tree>(model: Node<'tree>, match_: &QueryMatch<'_, 'tree>) -> ModelMention<'tree> {
+	if model.parent().is_some_and(|parent| parent.kind() == "subscript") {
+		return ModelMention::EnvSubscript;
+	}
+	match match_.nodes_for_capture_index(PyCompletions::FieldType as _).next() {
+		Some(field_type) => ModelMention::Comodel(field_type),
+		None => ModelMention::Declaration,
+	}
+}
+
+fn top_level_range_of(top_level_ranges: &[core::ops::Range<usize>], offset: usize) -> Option<core::ops::Range<usize>> {
+	let index = top_level_ranges
+		.binary_search_by(|range| {
+			if offset < range.start {
+				Ordering::Greater
+			} else if offset > range.end {
+				Ordering::Less
+			} else {
+				Ordering::Equal
+			}
+		})
+		.ok()?;
+	Some(top_level_ranges[index].clone())
+}
+
+fn damaged_region(root: Node, zone: core::ops::Range<usize>) -> core::ops::Range<usize> {
+	let first = top_level_stmt(root, zone.start);
+	let last = top_level_stmt(root, zone.end);
+	if let (Some(first), Some(last)) = (first, last)
+		&& first.id() == last.id()
+		&& let Some(body) = class_body(first)
+		&& let Some(first_member) = top_level_stmt(body, zone.start)
+		&& let Some(last_member) = top_level_stmt(body, zone.end)
+	{
+		return first_member.start_byte()..last_member.end_byte();
+	}
+	let start = first.map_or(zone.start, |stmt| stmt.start_byte());
+	let end = last.map_or(zone.end, |stmt| stmt.end_byte());
+	start..end
+}
+
+fn class_body(statement: Node) -> Option<Node> {
+	let class = match statement.kind() {
+		"decorated_definition" => statement.child_by_field_name("definition")?,
+		_ => statement,
+	};
+	match class.kind() {
+		"class_definition" => class.child_by_field_name("body"),
+		_ => None,
+	}
 }

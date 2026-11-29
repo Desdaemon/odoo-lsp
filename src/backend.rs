@@ -171,6 +171,15 @@ impl Document {
 		self.damage = Damage::Whole;
 		self.revision += 1;
 	}
+	pub fn widen_damage(&mut self, range: core::ops::Range<usize>) {
+		self.damage = match &self.damage {
+			Damage::Clean => Damage::Zone(range.map_unit(ByteOffset)),
+			Damage::Zone(zone) => {
+				Damage::Zone((zone.start.0.min(range.start)..zone.end.0.max(range.end)).map_unit(ByteOffset))
+			}
+			Damage::Whole => Damage::Whole,
+		};
+	}
 	pub fn store_diagnostics(&mut self, revision: u64, diagnostics: &[Diagnostic]) {
 		if self.revision == revision {
 			self.diagnostics_cache = diagnostics.to_vec();
@@ -503,7 +512,17 @@ impl BackendInner {
 					ast.edit(&edit);
 				}
 				let slice = Cow::from(rope.slice(..));
-				parser.parse(slice.as_bytes(), Some(&ast))
+				let reparsed = parser.parse(slice.as_bytes(), Some(&ast));
+				let restructured = (reparsed.iter())
+					.flat_map(|reparsed| ast.changed_ranges(reparsed))
+					.map(|range| range.start_byte..range.end_byte)
+					.reduce(|union, range| union.start.min(range.start)..union.end.max(range.end));
+				if let Some(restructured) = restructured {
+					with_entry_mut(&self.documents, uri.path().as_str(), |document| {
+						document.widen_damage(restructured)
+					});
+				}
+				reparsed
 			}
 		};
 		let ast = ok!(ast, "No AST was parsed");

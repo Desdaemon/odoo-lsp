@@ -363,6 +363,20 @@ fn stays_clean_without_changes() {
 }
 
 #[test]
+fn widens_damage_to_cover_a_restructured_range() {
+	let mut document = Document::new(Rope::from_str("abcdefghij"));
+	document.damage = zone(2..4);
+	document.widen_damage(3..8);
+	assert_eq!(document.damage, zone(2..8));
+	document.damage = Damage::Clean;
+	document.widen_damage(5..6);
+	assert_eq!(document.damage, zone(5..6));
+	document.damage = Damage::Whole;
+	document.widen_damage(5..6);
+	assert_eq!(document.damage, Damage::Whole);
+}
+
+#[test]
 fn drops_diagnostics_of_a_pass_that_an_edit_overtook() {
 	let uri = Uri::from_file_path("/oven.py").unwrap();
 	let mut document = Document::new(Rope::from_str("heat\n"));
