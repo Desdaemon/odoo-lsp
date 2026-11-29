@@ -1371,6 +1371,12 @@ impl BackendInner {
 		}
 
 		// No matches, assume arbitrary expression.
+		if contents
+			.get(offset..)
+			.is_some_and(|rest| rest.starts_with(char::is_whitespace))
+		{
+			return Ok(None);
+		}
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());

@@ -43,6 +43,7 @@ class Ledger(models.Model):
     def close(self):
         self.stamp()
         notes = self.stamp_note
+        #    ^hover None
         if not notes:
         #^hover None
         # ^hover None
