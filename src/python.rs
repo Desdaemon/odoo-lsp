@@ -1379,6 +1379,9 @@ impl BackendInner {
 		}
 		let root = some!(top_level_stmt(ast.root_node(), offset));
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
+		if matches!(needle.kind(), "assignment" | "augmented_assignment") {
+			return Ok(None);
+		}
 		let lsp_range = span_conv(needle.range());
 		if referenced_identifier(needle)
 			.and_then(|name| cursor_site_at_offset(name.end_byte() - 1, root, &contents))

@@ -44,6 +44,9 @@ class Ledger(models.Model):
         self.stamp()
         notes = self.stamp_note
         #    ^hover None
+        #     ^hover None
+        notes += ''
+        #     ^hover None
         if not notes:
         #^hover None
         # ^hover None
