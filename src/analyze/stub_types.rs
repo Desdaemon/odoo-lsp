@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tree_sitter::Node;
 
@@ -16,16 +16,29 @@ const DEPTH_BUDGET: u8 = 16;
 
 pub struct SourceNames(StubModule);
 
+const RECENT_SOURCES: usize = 8;
+
 impl SourceNames {
-	pub fn parse(source: &str) -> Self {
-		Self(
-			StubModule::parse(&Guards {
-				source,
-				version: None,
-				platform: None,
-			})
-			.unwrap_or_default(),
-		)
+	pub fn parse(source: &str) -> Arc<Self> {
+		static RECENT: Mutex<VecDeque<(Arc<str>, Arc<SourceNames>)>> = Mutex::new(VecDeque::new());
+		let recent_names = |recent: &VecDeque<(Arc<str>, Arc<SourceNames>)>| {
+			(recent.iter()).find_map(|(text, names)| (**text == *source).then(|| names.clone()))
+		};
+		if let Some(names) = recent_names(&RECENT.lock().unwrap_or_else(PoisonError::into_inner)) {
+			return names;
+		}
+		let guards = Guards {
+			source,
+			version: None,
+			platform: None,
+		};
+		let names = Arc::new(Self(StubModule::parse(&guards).unwrap_or_default()));
+		let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+		if recent.len() == RECENT_SOURCES {
+			recent.pop_back();
+		}
+		recent.push_front((source.into(), names.clone()));
+		names
 	}
 	pub fn binding_of(&self, name: &str) -> Binding<'_> {
 		if self.0.symbols.contains_key(name) {

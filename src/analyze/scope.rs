@@ -33,7 +33,7 @@ impl Scope {
 	}
 	pub fn parse_source_names_once(&mut self, source: &str) {
 		if self.names.is_none() {
-			self.names = Some(Arc::new(SourceNames::parse(source)));
+			self.names = Some(SourceNames::parse(source));
 		}
 	}
 	pub fn names(&self) -> Option<&SourceNames> {
