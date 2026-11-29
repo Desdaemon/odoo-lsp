@@ -613,7 +613,8 @@ impl LanguageServer for Backend {
 		for FileEvent { uri, .. } in params.changes {
 			let Some(file_path) = uri.to_file_path() else { continue };
 			if file_path.extension().is_some_and(|extension| extension == "py") {
-				_ = (self.did_change_python_on_disk(&uri).await).inspect_err(|err| warn!("{err}"));
+				self.root_setup.wait(loc!()).await;
+				_ = self.did_change_python_on_disk(&uri).inspect_err(|err| warn!("{err}"));
 				continue;
 			}
 			let Some(".odoo_lsp") = file_path.file_stem().and_then(|ostr| ostr.to_str()) else {

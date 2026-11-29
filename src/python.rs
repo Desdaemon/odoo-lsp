@@ -507,9 +507,7 @@ impl Backend {
 			(edited, document.rope.clone())
 		})
 		.ok_or_else(|| errloc!("(did_save) did not build document"))?;
-		let reindexing = self.root_setup.acquire(loc!()).await;
 		_ = (self.update_models(&Cow::from(&rope), &path, root)).inspect_err(|err| warn!(?err));
-		drop(reindexing);
 		if edited {
 			let diagnostics = self.refresh_python_diagnostics(&uri);
 			self.client.publish_diagnostics(uri, diagnostics, None).await;
@@ -517,10 +515,9 @@ impl Backend {
 
 		Ok(())
 	}
-	pub async fn did_change_python_on_disk(&self, uri: &Uri) -> anyhow::Result<()> {
+	pub fn did_change_python_on_disk(&self, uri: &Uri) -> anyhow::Result<()> {
 		let path = ok!(uri.to_file_path(), "not a file");
 		let text = test_utils::fs::read_to_string(&path)?;
-		let _reindexing = self.root_setup.acquire(loc!()).await;
 		let root = _P(ok!(self.index.find_root_of(&path), "out of root"));
 		self.update_models(&text, &path, root)?;
 		with_entry_mut(&self.documents, uri.path().as_str(), |document| {

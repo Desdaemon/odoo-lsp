@@ -2204,18 +2204,31 @@ async fn keeps_diagnostics_in_step_with_edits(
 const BOGUS_FIELD: &str = "\n    bogus = fields.Char()";
 const BOGUS_ERROR: &str = "Model `ledger` has no property `bogus`";
 
-fn insert_at_label(server: &mut async_lsp::ServerSocket, path: &Path, label: &str, text: &str) {
-	let at = labelled_position(path, label);
+fn replace_range(
+	server: &mut async_lsp::ServerSocket,
+	path: &Path,
+	version: i32,
+	start: Position,
+	end: Position,
+	text: &str,
+) {
 	_ = server.did_change(DidChangeTextDocumentParams {
 		text_document: VersionedTextDocumentIdentifier {
 			uri: Url::from_file_path(path).unwrap(),
-			version: 2,
+			version,
 		},
 		content_changes: vec![TextDocumentContentChangeEvent {
-			range: Some(async_lsp::lsp_types::Range { start: at, end: at }),
+			range: Some(async_lsp::lsp_types::Range { start, end }),
 			range_length: None,
 			text: text.to_string(),
 		}],
+	});
+}
+
+fn save_document(server: &mut async_lsp::ServerSocket, uri: &Url) {
+	_ = server.did_save(DidSaveTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+		text: None,
 	});
 }
 
@@ -2238,7 +2251,9 @@ fn reports(diagnostics: &[(Position, String)], message: &str) -> bool {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(30))]
-async fn indexes_a_member_from_the_saved_buffer(#[values(Pulls::AfterEachEdit, Pulls::AfterTheLastEdit)] pulls: Pulls) {
+async fn indexes_and_drops_a_member_from_the_saved_buffer(
+	#[values(Pulls::AfterEachEdit, Pulls::AfterTheLastEdit)] pulls: Pulls,
+) {
 	init_tracing();
 	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/mixin_members");
 	let mut server = pulling_server(&root).await;
@@ -2247,17 +2262,23 @@ async fn indexes_a_member_from_the_saved_buffer(#[values(Pulls::AfterEachEdit, P
 	open_document(&mut server, &path);
 	assert!(reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
 
-	insert_at_label(&mut server, &path, "ledger_note_end", BOGUS_FIELD);
+	let at = labelled_position(&path, "ledger_note_end");
+	replace_range(&mut server, &path, 2, at, at, BOGUS_FIELD);
 	match pulls {
 		Pulls::AfterEachEdit => _ = pull_diagnostics(&mut server, &uri).await,
 		Pulls::AfterTheLastEdit => {}
 	}
-	_ = server.did_save(DidSaveTextDocumentParams {
-		text_document: TextDocumentIdentifier { uri: uri.clone() },
-		text: None,
-	});
-
+	save_document(&mut server, &uri);
 	assert!(!reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
+
+	let field_end = Position::new(at.line + 1, BOGUS_FIELD.trim_start_matches('\n').len() as u32);
+	replace_range(&mut server, &path, 3, at, field_end, "");
+	match pulls {
+		Pulls::AfterEachEdit => _ = pull_diagnostics(&mut server, &uri).await,
+		Pulls::AfterTheLastEdit => {}
+	}
+	save_document(&mut server, &uri);
+	assert!(reports(&pull_diagnostics(&mut server, &uri).await, BOGUS_ERROR));
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -2305,14 +2326,7 @@ async fn indexes_a_member_written_to_disk(#[values(true, false)] opened: bool) {
 		open_document(&mut server, &path);
 	}
 
-	let mut diagnostics = pull_diagnostics(&mut server, &uri).await;
-	for _ in 0..20 {
-		if !reports(&diagnostics, BOGUS_ERROR) {
-			break;
-		}
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		diagnostics = pull_diagnostics(&mut server, &uri).await;
-	}
+	let diagnostics = pull_diagnostics(&mut server, &uri).await;
 	_ = std::fs::remove_dir_all(&root);
 	assert!(!reports(&diagnostics, BOGUS_ERROR));
 }

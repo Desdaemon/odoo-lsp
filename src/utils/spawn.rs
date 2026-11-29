@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::Map;
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tower::Service;
@@ -46,8 +47,20 @@ impl<S> Spawn<S> {
 	}
 }
 
-fn document_uri_of(req: &Request) -> Option<&str> {
-	req.params()?.get("textDocument")?.get("uri")?.as_str()
+fn document_uris_of(req: &Request) -> Vec<&str> {
+	let Some(params) = req.params() else {
+		return vec![];
+	};
+	match req.method() {
+		"workspace/didChangeWatchedFiles" => (params.get("changes").and_then(Value::as_array).into_iter().flatten())
+			.filter_map(|change| change.get("uri")?.as_str())
+			.collect(),
+		_ => (params
+			.get("textDocument")
+			.and_then(|document| document.get("uri")?.as_str())
+			.into_iter())
+		.collect(),
+	}
 }
 
 impl<S> Service<Request> for Spawn<S>
@@ -69,18 +82,27 @@ where
 	}
 
 	fn call(&mut self, req: Request) -> Self::Future {
-		let (preceding, handled) = match (document_uri_of(&req), req.id()) {
-			(Some(uri), None) => {
+		let uris = document_uris_of(&req);
+		let (preceding, handled) = match req.id() {
+			None if uris.is_empty() => (vec![], None),
+			None => {
 				let (handled, tail) = watch::channel(());
-				(self.document_tails.insert(uri.into(), tail), Some(handled))
+				let preceding = (uris.iter())
+					.filter_map(|uri| self.document_tails.insert((*uri).into(), tail.clone()))
+					.collect::<Vec<_>>();
+				(preceding, Some(handled))
 			}
-			(Some(uri), Some(_)) => (self.document_tails.get(uri).cloned(), None),
-			(None, _) => (None, None),
+			Some(_) => (
+				uris.iter()
+					.filter_map(|uri| self.document_tails.get(*uri).cloned())
+					.collect(),
+				None,
+			),
 		};
 		let call = self.inner.call(req);
 		let handler = async move {
-			if let Some(mut preceding) = preceding {
-				_ = preceding.changed().await;
+			for mut notification in preceding {
+				_ = notification.changed().await;
 			}
 			let response = call.await;
 			drop(handled);

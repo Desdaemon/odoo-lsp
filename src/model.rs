@@ -758,10 +758,15 @@ impl ModelIndex {
 			});
 
 		let ancestors = entry.ancestors.to_vec();
-		let mut out_fields = entry.fields.clone().unwrap_or_default();
-		let mut out_methods = entry.methods.clone().unwrap_or_default();
-		let mut out_class_attributes = entry.class_attributes.clone().unwrap_or_default();
-		let mut properties_set = entry.properties_by_prefix.clone();
+		let (mut out_fields, mut out_methods, mut out_class_attributes, mut properties_set) = match outdated {
+			true => Default::default(),
+			false => (
+				entry.fields.clone().unwrap_or_default(),
+				entry.methods.clone().unwrap_or_default(),
+				entry.class_attributes.clone().unwrap_or_default(),
+				entry.properties_by_prefix.clone(),
+			),
+		};
 
 		if let Some(path) = narrowed_to {
 			// fields and methods might have been deleted
