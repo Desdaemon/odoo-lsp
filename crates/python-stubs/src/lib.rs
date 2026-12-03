@@ -31,7 +31,16 @@ pub(crate) fn module_file<'a>(mut roots: impl Iterator<Item = &'a PathBuf>, dott
 			base.join("__init__.py"),
 		]
 		.into_iter()
-		.find(|candidate| candidate.exists())
+		.find(|candidate| candidate.exists() && exists_case_sensitively(candidate, root))
+	})
+}
+
+fn exists_case_sensitively(path: &Path, root: &Path) -> bool {
+	(path.ancestors().take_while(|ancestor| !root.starts_with(ancestor))).all(|ancestor| {
+		let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+			return false;
+		};
+		std::fs::read_dir(parent).is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
 	})
 }
 
