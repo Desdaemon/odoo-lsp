@@ -500,11 +500,13 @@ impl BackendInner {
 		old_rope: Option<Rope>,
 		mut parser: Parser,
 	) -> anyhow::Result<()> {
+		let file_path = uri.to_file_path().unwrap();
+		let file_path = file_path.to_str().unwrap();
 		let ast = match text {
 			Text::Full(full) => parser.parse(full, None),
 			Text::Delta(delta) => {
 				let mut ast = ok!(
-					self.ast_map.get(uri.path().as_str()).map(|ast| ast.clone()),
+					self.ast_map.get(file_path).map(|ast| ast.clone()),
 					"(update_ast) got delta but no ast"
 				);
 				let old_rope = ok!(old_rope, "delta requires old rope");
@@ -526,8 +528,7 @@ impl BackendInner {
 			}
 		};
 		let ast = ok!(ast, "No AST was parsed");
-		let file_path = uri.to_file_path().unwrap();
-		self.ast_map.insert(file_path.to_str().unwrap().to_string(), ast);
+		self.ast_map.insert(file_path.to_string(), ast);
 		Ok(())
 	}
 	pub fn model_references(&self, path: &Path, model: &ModelName) -> anyhow::Result<Option<Vec<Location>>> {
