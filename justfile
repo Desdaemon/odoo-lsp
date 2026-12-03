@@ -34,11 +34,12 @@ typeshed revision:
 	git clone --filter=blob:none --no-checkout -q https://github.com/python/typeshed.git \
 		{{justfile_directory()}}/target/typeshed
 	cd {{justfile_directory()}}/target/typeshed && \
-		git sparse-checkout set --no-cone stdlib && \
+		git sparse-checkout set --no-cone stdlib /LICENSE && \
 		git checkout -q {{revision}}
 	cd {{justfile_directory()}}/target/typeshed && \
 		tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -cf - --exclude='stdlib/@tests' stdlib \
 		| zstd -19 -q -o {{justfile_directory()}}/crates/python-stubs/typeshed.tar.zst -f
+	cp {{justfile_directory()}}/target/typeshed/LICENSE {{justfile_directory()}}/crates/python-stubs/LICENSE-typeshed
 	cd {{justfile_directory()}} && cargo run -q --release -p python-stubs --bin typeshed-exports \
 		| zstd -19 -q -o {{justfile_directory()}}/crates/python-stubs/typeshed.exports.zst -f
 	cd {{justfile_directory()}}/target/typeshed && git rev-parse HEAD \

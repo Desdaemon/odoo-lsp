@@ -3,7 +3,7 @@ name = "python-stubs"
 version = "0.1.0"
 edition = "2024"
 description = "Python interpreter probing and typeshed stub resolution"
-license = "MIT"
+license = "MIT AND Apache-2.0"
 repository = "https://github.com/Desdaemon/odoo-lsp"
 
 [dependencies]

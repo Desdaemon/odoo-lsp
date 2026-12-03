@@ -155,6 +155,10 @@ Don't know where to start? Run `cargo doc --bin odoo-lsp` for a quick overview o
 
 Once you have made your changes, run `pnpm install-for-vscode` to build and install the extension locally.
 
+## License
+
+odoo-lsp is licensed under the [MIT license](LICENSE). It embeds the standard library stubs from [typeshed](https://github.com/python/typeshed), which are licensed under the Apache License 2.0 and, in parts, the MIT license; see [LICENSE-typeshed](crates/python-stubs/LICENSE-typeshed).
+
 [wiki]: https://github.com/Desdaemon/odoo-lsp/wiki
 [Releases]: https://github.com/Desdaemon/odoo-lsp/releases
 [lsp-zero.nvim]: https://github.com/VonHeikemen/lsp-zero.nvim
