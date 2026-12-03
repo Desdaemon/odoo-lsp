@@ -309,10 +309,14 @@ fn test_complete_widget() {
 	assert!(items.iter().any(|item| item.label == "WidgetA"));
 }
 
+fn file_uri(file_name: &str) -> Uri {
+	format!("file:///{file_name}").parse().unwrap()
+}
+
 fn damage_after(text: &str, damage: Damage, changes: &[TextDocumentContentChangeEvent]) -> Damage {
 	let mut document = Document::new(Rope::from_str(text));
 	document.damage = damage;
-	document.apply_content_changes(&Uri::from_file_path("/oven.py").unwrap(), changes);
+	document.apply_content_changes(&file_uri("oven.py"), changes);
 	document.damage
 }
 
@@ -378,7 +382,7 @@ fn widens_damage_to_cover_a_restructured_range() {
 
 #[test]
 fn drops_diagnostics_of_a_pass_that_an_edit_overtook() {
-	let uri = Uri::from_file_path("/oven.py").unwrap();
+	let uri = file_uri("oven.py");
 	let mut document = Document::new(Rope::from_str("heat\n"));
 	let revision = document.revision;
 
@@ -399,8 +403,8 @@ fn drops_diagnostics_of_a_pass_that_an_edit_overtook() {
 
 #[test]
 fn moves_cached_diagnostics_and_their_related_locations_in_the_same_file() {
-	let uri = Uri::from_file_path("/oven.py").unwrap();
-	let elsewhere = Uri::from_file_path("/mixer.py").unwrap();
+	let uri = file_uri("oven.py");
+	let elsewhere = file_uri("mixer.py");
 	let line = |line| Range::new(Position::new(line, 4), Position::new(line, 9));
 	let related = |uri: &Uri| DiagnosticRelatedInformation {
 		location: Location::new(uri.clone(), line(2)),
@@ -643,7 +647,7 @@ fn applies_each_change_against_the_text_before_it() {
 	];
 
 	let mut document = Document::new(Rope::from_str(before));
-	document.apply_content_changes(&Uri::from_file_path("/oven.py").unwrap(), &changes);
+	document.apply_content_changes(&file_uri("oven.py"), &changes);
 	assert_eq!(document.rope.to_string(), after);
 }
 
@@ -651,7 +655,7 @@ fn applies_each_change_against_the_text_before_it() {
 fn applies_a_change_without_a_range_as_the_whole_text() {
 	let mut document = Document::new(Rope::from_str("stale"));
 	document.apply_content_changes(
-		&Uri::from_file_path("/oven.py").unwrap(),
+		&file_uri("oven.py"),
 		&[TextDocumentContentChangeEvent {
 			range: None,
 			range_length: Some(5),

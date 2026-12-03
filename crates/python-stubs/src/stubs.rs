@@ -488,21 +488,9 @@ mod tests {
 	use std::path::Path;
 
 	use super::*;
-	use crate::Discovery;
 
 	fn local_python_stubs() -> Stubs {
-		let executable = Interpreter::discover_executable(Discovery {
-			root: Some(Path::new(".")),
-			..Default::default()
-		})
-		.or_else(|| {
-			let output = std::process::Command::new("sh")
-				.args(["-c", "command -v python3"])
-				.output()
-				.ok()?;
-			Some(std::path::PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim()))
-		})
-		.expect("no interpreter to probe");
+		let executable = crate::tests::runnable_python().expect("no interpreter to probe");
 		Stubs::new(Interpreter::probe_executable(&executable).unwrap(), Arc::default())
 	}
 

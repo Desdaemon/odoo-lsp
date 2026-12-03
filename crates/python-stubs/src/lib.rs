@@ -138,11 +138,7 @@ mod tests {
 
 	#[test]
 	fn probe_reports_a_python_3_interpreter() {
-		let discovery = Discovery {
-			root: Some(Path::new(".")),
-			..Default::default()
-		};
-		let Some(executable) = Interpreter::discover_executable(discovery).or_else(which_python3) else {
+		let Some(executable) = runnable_python() else {
 			return;
 		};
 		let interpreter = Interpreter::probe_executable(&executable).unwrap();
@@ -190,9 +186,21 @@ mod tests {
 		);
 	}
 
-	fn which_python3() -> Option<PathBuf> {
-		let output = Command::new("sh").args(["-c", "command -v python3"]).output().ok()?;
-		let path = PathBuf::from(str::from_utf8(&output.stdout).ok()?.trim());
-		path.exists().then_some(path)
+	pub(crate) fn runnable_python() -> Option<PathBuf> {
+		let discovery = Discovery {
+			root: Some(Path::new(".")),
+			..Default::default()
+		};
+		let on_path = ["python3", "python"].into_iter().map(PathBuf::from);
+		let runs = |python: &PathBuf| {
+			Command::new(python)
+				.args(["-c", "pass"])
+				.status()
+				.is_ok_and(|status| status.success())
+		};
+		Interpreter::discover_executable(discovery)
+			.into_iter()
+			.chain(on_path)
+			.find(runs)
 	}
 }

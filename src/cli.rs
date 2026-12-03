@@ -484,8 +484,8 @@ async fn confirm_yn(msg: &str) -> Option<bool> {
 					return None;
 				};
 				match &ans.trim().to_ascii_lowercase()[..] {
-					"y" | "Y" => return Some(true),
-					"n" | "N" | "" => return Some(false),
+					"y" => return Some(true),
+					"n" | "" => return Some(false),
 					_ => {}
 				}
 			}
