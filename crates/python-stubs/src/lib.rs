@@ -1,21 +1,23 @@
+#![doc = include_str!("../README.md")]
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-pub mod exports;
-pub mod guards;
-pub mod mounts;
-pub mod site;
-pub mod stub;
-pub mod stubs;
-pub mod typeshed;
+mod exports;
+mod guards;
+mod mounts;
+mod site;
+mod stub;
+mod stubs;
+mod typeshed;
 
-pub use exports::{ExportKind, ExportedName, ExportedNames, Provenance};
+pub use exports::precomputed::{has_tabulated_exports, serialize_export_table};
+pub use exports::{ExportKind, ExportedName, ExportedNames};
 pub use guards::Guards;
 pub use mounts::ModuleMounts;
-pub use site::{SiteModule, site_modules};
 pub use stub::{Class, Function, Import, Parameter, ParameterKind, StubModule, Symbol, TypeExpr};
 pub use stubs::{Ancestor, Declared, Stubs};
 pub use typeshed::{Typeshed, Version, embedded_typeshed};
@@ -59,18 +61,28 @@ print(json.dumps({
 }))"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A Python interpreter, reported from `sys` and `sysconfig`.
 pub struct Interpreter {
+	/// The probed executable.
 	pub executable: PathBuf,
+	/// The standard library directory, from `sysconfig.get_path("stdlib")`.
 	pub stdlib: PathBuf,
+	/// The `site-packages` directories, from `site.getsitepackages()`.
 	pub site: Vec<PathBuf>,
+	/// The major and minor version, `sys.version_info[:2]`.
 	pub version: (u8, u8),
+	/// `sys.platform`, such as `linux`, `darwin` or `win32`.
 	pub platform: String,
 }
 
+/// Hints to search for interpreters. See [`Interpreter::discover_executable`].
 #[derive(Default, Clone, Copy)]
 pub struct Discovery<'a> {
+	/// An explicit interpreter, relative to `root` if given.
 	pub interpreter: Option<&'a Path>,
+	/// A virtual environment, relative to `root` if given.
 	pub venv: Option<&'a Path>,
+	/// The workspace root, which may hold a `.venv`.
 	pub root: Option<&'a Path>,
 }
 
@@ -83,6 +95,9 @@ struct Probe {
 }
 
 impl Interpreter {
+	/// Finds an interpreter executable: the explicit interpreter or venv, then `$VIRTUAL_ENV`, then `root/.venv`.
+	///
+	/// Only the last two are checked for existence.
 	pub fn discover_executable(discovery: Discovery) -> Option<PathBuf> {
 		let Discovery {
 			interpreter,
@@ -102,6 +117,7 @@ impl Interpreter {
 			.chain(root.map(|root| root.join(".venv").join(VENV_PYTHON)))
 			.find(|candidate| candidate.exists())
 	}
+	/// Runs `executable` once to read its paths, version and platform.
 	pub fn probe_executable(executable: &Path) -> io::Result<Self> {
 		let (stream, mut sink) = io::pipe()?;
 		let child = Command::new(executable)
@@ -127,6 +143,7 @@ impl Interpreter {
 			platform,
 		})
 	}
+	/// The `.pyi` or `.py` file of module `dotted_path`, searched in the standard library, then `site-packages`.
 	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		module_file(core::iter::once(&self.stdlib).chain(&self.site), dotted_path)
 	}

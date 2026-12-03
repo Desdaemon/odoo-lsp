@@ -10,6 +10,8 @@ static ENCODED: &[u8] = include_bytes!("../../typeshed.exports.zst");
 const TABULATED_VERSIONS: [Version; 7] = [(3, 9), (3, 10), (3, 11), (3, 12), (3, 13), (3, 14), (3, 15)];
 const TABULATED_PLATFORMS: [&str; 3] = ["linux", "darwin", "win32"];
 
+/// Whether the built-in export table covers `version` on `platform`, so the standard library is indexed without
+/// parsing.
 pub fn has_tabulated_exports(version: Version, platform: &str) -> bool {
 	TABULATED_VERSIONS.contains(&version) && TABULATED_PLATFORMS.contains(&platform)
 }
@@ -44,6 +46,7 @@ pub(super) fn tabulated_declarations(version: Version, platform: &str) -> Option
 	None
 }
 
+/// The uncompressed export table of the built-in typeshed stubs, for each tabulated version and platform.
 pub fn serialize_export_table() -> Vec<u8> {
 	let mut pool = Pool::default();
 	let mut rows = Vec::new();

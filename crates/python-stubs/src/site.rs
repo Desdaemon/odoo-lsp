@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use crate::ModuleMounts;
 
-pub struct SiteModule {
+pub(crate) struct SiteModule {
 	pub dotted_path: Arc<str>,
 	pub file: PathBuf,
 	pub package: bool,
 	pub exports_indexed: bool,
 }
 
-pub fn site_modules(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<SiteModule> {
+pub(crate) fn site_modules(installed: &[PathBuf], workspaces: &[PathBuf], mounts: &ModuleMounts) -> Vec<SiteModule> {
 	let mut found = vec![];
 	let grafted = mounts.mounted_directories().into_iter().collect::<HashSet<_>>();
 	for directory in installed {

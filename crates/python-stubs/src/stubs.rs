@@ -11,6 +11,7 @@ use crate::{Guards, Interpreter, ModuleMounts, StubModule, embedded_typeshed, mo
 
 const RETAINED_MODULES: usize = 256;
 
+/// Cached module lookups for one interpreter, from typeshed, `site-packages`, mounts and workspace roots.
 pub struct Stubs {
 	interpreter: Interpreter,
 	mounts: Arc<ModuleMounts>,
@@ -32,9 +33,13 @@ struct ReadModule {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// A class on an inheritance path.
 pub struct Ancestor {
+	/// The dotted path of the declaring module.
 	pub module: Arc<str>,
+	/// The class name.
 	pub class: Arc<str>,
+	/// The type arguments passed to the next class on the path, such as `int` in `class A(Base[int])`.
 	pub base_arguments: Box<[TypeExpr]>,
 }
 
@@ -54,12 +59,21 @@ impl TraceTarget<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// The declaration a name resolves to.
 pub enum Declared {
-	Symbol { module: Arc<str>, name: Arc<str> },
+	/// A symbol declared in a module.
+	Symbol {
+		/// The dotted path of the declaring module.
+		module: Arc<str>,
+		/// The declared name.
+		name: Arc<str>,
+	},
+	/// A module, bound by an import.
 	Module(Arc<str>),
 }
 
 impl Declared {
+	/// The declaring module and name, for a symbol.
 	pub fn symbol(self) -> Option<(Arc<str>, Arc<str>)> {
 		match self {
 			Declared::Symbol { module, name } => Some((module, name)),
@@ -69,6 +83,7 @@ impl Declared {
 }
 
 impl Stubs {
+	/// Creates empty caches for `interpreter`, sharing `mounts` with the caller.
 	pub fn new(interpreter: Interpreter, mounts: Arc<ModuleMounts>) -> Self {
 		Self {
 			mounted: AtomicU64::new(mounts.generation()),
@@ -83,6 +98,7 @@ impl Stubs {
 			exported_names: RwLock::default(),
 		}
 	}
+	/// Adds `directory` to the module search path, after mounts and the interpreter.
 	pub fn add_workspace_root(&self, directory: &Path) {
 		let mut workspace_roots = self.workspace_roots.write().unwrap();
 		if workspace_roots.iter().any(|root| root == directory) {
@@ -97,12 +113,15 @@ impl Stubs {
 		self.resolved.clear();
 		self.members.retain(|_, found| found.is_some());
 	}
+	/// The interpreter the stubs are read for.
 	pub fn interpreter(&self) -> &Interpreter {
 		&self.interpreter
 	}
+	/// The last built index of exported names.
 	pub fn exported_names(&self) -> Option<Arc<ExportedNames>> {
 		self.exported_names.read().unwrap().clone()
 	}
+	/// Builds the index of exported names from the standard library only.
 	pub fn index_stdlib_names(&self) -> Arc<ExportedNames> {
 		self.publish_exported_names(ExportedNames::build_index(
 			self.interpreter.version,
@@ -112,6 +131,7 @@ impl Stubs {
 			&ModuleMounts::default(),
 		))
 	}
+	/// Builds the index of exported names from the standard library, `site-packages`, workspace roots and mounts.
 	pub fn index_installed_names(&self) -> Arc<ExportedNames> {
 		let workspaces = self.workspace_roots.read().unwrap().clone();
 		self.publish_exported_names(ExportedNames::build_index(
@@ -127,6 +147,7 @@ impl Stubs {
 		*self.exported_names.write().unwrap() = Some(indexed.clone());
 		indexed
 	}
+	/// The known modules starting with `prefix`, without deeper submodules.
 	pub fn modules_starting_with(&self, prefix: &str) -> Vec<Arc<str>> {
 		let mut found = self.mounts.modules_starting_with(prefix);
 		if let Some(exports) = self.exported_names() {
@@ -136,18 +157,22 @@ impl Stubs {
 		found.dedup();
 		found
 	}
+	/// The names of the direct submodules of `package` starting with `prefix`.
 	pub fn submodules_of(&self, package: &str, prefix: &str) -> Vec<Arc<str>> {
 		(self.modules_starting_with(&format!("{package}.{prefix}")).into_iter())
 			.map(|module| module[package.len() + 1..].into())
 			.collect()
 	}
+	/// Whether `dotted_path` is mounted or in the index of exported names.
 	pub fn has_module(&self, dotted_path: &str) -> bool {
 		self.mounts.has_module(dotted_path)
 			|| (self.exported_names()).is_some_and(|exports| exports.has_module(dotted_path))
 	}
+	/// The parsed module `dotted_path`, from typeshed first, then from disk.
 	pub fn module(&self, dotted_path: &str) -> Option<Arc<StubModule>> {
 		Some(self.cached_module(dotted_path)?.parsed)
 	}
+	/// The names exported by module `dotted_path` starting with `prefix`, star imports and `__all__` included.
 	pub fn members_of_module(&self, dotted_path: &str, prefix: &str) -> Vec<ExportedName> {
 		if let Some(exports) = self.exported_names()
 			&& exports.is_indexed(dotted_path)
@@ -235,11 +260,14 @@ impl Stubs {
 			package,
 		})
 	}
+	/// The file of module `dotted_path`, searched in mounts, the interpreter paths, then workspace roots.
 	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		(self.mounts.resolve_module(dotted_path))
 			.or_else(|| self.interpreter.resolve_module(dotted_path))
 			.or_else(|| module_file(self.workspace_roots.read().unwrap().iter(), dotted_path))
 	}
+	/// Follows `name` in module `dotted_path` through imports and star imports to the module that declares it, falling
+	/// back to `builtins`.
 	pub fn declaration_of(&self, dotted_path: &str, name: &str) -> Option<Declared> {
 		fn trace_declaration(
 			stubs: &Stubs,
@@ -283,6 +311,8 @@ impl Stubs {
 		trace_declaration(self, dotted_path, name, &mut HashSet::new())
 			.or_else(|| trace_declaration(self, "builtins", name, &mut HashSet::new()))
 	}
+	/// The base classes walked from `class` to the first one that declares `name`, depth-first in base order; the last
+	/// entry declares it.
 	pub fn member_of(&self, dotted_path: &str, class: &str, name: &str) -> Option<Box<[Ancestor]>> {
 		self.traced_ancestry(
 			dotted_path,
@@ -291,6 +321,8 @@ impl Stubs {
 			TraceTarget::Member(name),
 		)
 	}
+	/// The public members of `class` and its base classes starting with `prefix`; a subclass declaration shadows its
+	/// bases.
 	pub fn members_of_class(&self, dotted_path: &str, class: &str, prefix: &str) -> Vec<ExportedName> {
 		fn collect_members(
 			stubs: &Stubs,
@@ -346,6 +378,8 @@ impl Stubs {
 		members.sort_by(|left, right| left.name.cmp(&right.name));
 		members
 	}
+	/// The base classes walked from `class` to `ancestor`, given as a module and class name; the last entry is
+	/// `ancestor`.
 	pub fn ancestry(&self, dotted_path: &str, class: &str, ancestor: (&str, &str)) -> Option<Box<[Ancestor]>> {
 		let (module, name) = ancestor;
 		let key = format!("{dotted_path}.{class}={module}.{name}");
@@ -413,6 +447,8 @@ impl Stubs {
 		self.members.insert(key, found.clone());
 		found
 	}
+	/// The type parameter names of `class`, from its `Generic[...]` or `Protocol[...]` base, otherwise from the type
+	/// variables in its bases.
 	pub fn type_parameters(&self, dotted_path: &str, class: &str) -> Box<[Arc<str>]> {
 		let Some((module, name)) = self.declaration_of(dotted_path, class).and_then(Declared::symbol) else {
 			return Box::default();
@@ -450,6 +486,7 @@ impl Stubs {
 			}
 		}
 	}
+	/// Whether `name` in `module` resolves to a type variable.
 	pub fn declares_type_var(&self, module: &str, name: &str) -> bool {
 		let Some((module, name)) = self.declaration_of(module, name).and_then(Declared::symbol) else {
 			return false;

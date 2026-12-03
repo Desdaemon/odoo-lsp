@@ -40,7 +40,7 @@ typeshed revision:
 		tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -cf - --exclude='stdlib/@tests' stdlib \
 		| zstd -19 -q -o {{justfile_directory()}}/crates/python-stubs/typeshed.tar.zst -f
 	cp {{justfile_directory()}}/target/typeshed/LICENSE {{justfile_directory()}}/crates/python-stubs/LICENSE-typeshed
-	cd {{justfile_directory()}} && cargo run -q --release -p python-stubs --bin typeshed-exports \
+	cd {{justfile_directory()}} && cargo run -q --release -p python-stubs --example typeshed_exports \
 		| zstd -19 -q -o {{justfile_directory()}}/crates/python-stubs/typeshed.exports.zst -f
 	cd {{justfile_directory()}}/target/typeshed && git rev-parse HEAD \
 		> {{justfile_directory()}}/crates/python-stubs/typeshed.revision

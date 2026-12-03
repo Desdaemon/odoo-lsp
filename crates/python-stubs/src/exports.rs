@@ -9,16 +9,21 @@ use crate::stub::Import;
 use crate::stubs::package_of;
 use crate::{Guards, ModuleMounts, StubModule, Version, embedded_typeshed};
 
-pub mod precomputed;
+pub(crate) mod precomputed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The kind of a module-level name, as offered by completions.
 pub enum ExportKind {
+	/// A class.
 	Class,
+	/// A function, with its overloads.
 	Function,
+	/// A variable, an alias or a property.
 	Variable,
 }
 
 impl ExportKind {
+	/// Whether the name is called: a class or a function.
 	pub fn is_callable(self) -> bool {
 		match self {
 			ExportKind::Class | ExportKind::Function => true,
@@ -28,12 +33,17 @@ impl ExportKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A name exported by a module.
 pub struct ExportedName {
+	/// The exported name.
 	pub name: Arc<str>,
+	/// The dotted path of the exporting module.
 	pub module: Arc<str>,
+	/// The kind of the exported name.
 	pub kind: ExportKind,
 }
 
+/// An index of importable modules and their exported names, sorted for prefix lookups.
 pub struct ExportedNames {
 	by_name: Box<[ExportedName]>,
 	by_module: Box<[ExportedName]>,
@@ -42,7 +52,7 @@ pub struct ExportedNames {
 }
 
 impl ExportedNames {
-	pub fn build_index(
+	pub(crate) fn build_index(
 		version: Version,
 		platform: &str,
 		installed: &[PathBuf],
@@ -94,35 +104,41 @@ impl ExportedNames {
 			indexed: indexed.into_boxed_slice(),
 		}
 	}
+	/// The number of importable modules.
 	pub fn module_count(&self) -> usize {
 		self.modules.len()
 	}
-	pub fn is_indexed(&self, module: &str) -> bool {
+	pub(crate) fn is_indexed(&self, module: &str) -> bool {
 		(self.indexed)
 			.binary_search_by(|known| known.as_ref().cmp(module))
 			.is_ok()
 	}
+	/// Whether `module` is importable.
 	pub fn has_module(&self, module: &str) -> bool {
 		self.modules
 			.binary_search_by(|known| known.as_ref().cmp(module))
 			.is_ok()
 	}
+	/// The importable modules starting with `prefix`, without deeper submodules.
 	pub fn modules_starting_with(&self, prefix: &str) -> impl Iterator<Item = &Arc<str>> {
 		let start = self.modules.partition_point(|module| module.as_ref() < prefix);
 		let rest = &self.modules[start..];
 		let matching = &rest[..rest.partition_point(|module| module.starts_with(prefix))];
 		(matching.iter()).filter(move |module| !module[prefix.len()..].contains('.'))
 	}
+	/// The names of the direct submodules of `package` starting with `prefix`.
 	pub fn submodules_of(&self, package: &str, prefix: &str) -> Vec<&str> {
 		(self.modules_starting_with(&format!("{package}.{prefix}")))
 			.map(|module| &module[package.len() + 1..])
 			.collect()
 	}
+	/// The names exported by `module` starting with `prefix`, sorted by name.
 	pub fn members_of(&self, module: &str, prefix: &str) -> &[ExportedName] {
 		let start = (self.by_module).partition_point(|entry| (&*entry.module, &*entry.name) < (module, prefix));
 		let rest = &self.by_module[start..];
 		&rest[..rest.partition_point(|entry| &*entry.module == module && entry.name.starts_with(prefix))]
 	}
+	/// The names exported by any module starting with `prefix`, typeshed stubs ranked first.
 	pub fn names_starting_with(&self, prefix: &str) -> &[ExportedName] {
 		let start = self.by_name.partition_point(|entry| entry.name.as_ref() < prefix);
 		let rest = &self.by_name[start..];
@@ -133,14 +149,14 @@ impl ExportedNames {
 type Exposed = Arc<HashMap<Arc<str>, ExportKind>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Provenance {
+pub(crate) enum Provenance {
 	Typeshed,
 	SiteStub,
 	SiteRuntime,
 }
 
 #[derive(Clone)]
-pub struct Declaration {
+pub(crate) struct Declaration {
 	names: HashMap<Arc<str>, ExportKind>,
 	reexports: Vec<(Arc<str>, Arc<str>)>,
 	star_imports: Vec<Arc<str>>,
@@ -261,9 +277,9 @@ impl<'a> Declarations<'a> {
 	}
 }
 
-pub type ReadModule<'a> = dyn Fn(&str) -> Option<(Arc<StubModule>, Provenance, bool)> + 'a;
+pub(crate) type ReadModule<'a> = dyn Fn(&str) -> Option<(Arc<StubModule>, Provenance, bool)> + 'a;
 
-pub fn exposed_names(module: &str, read: &ReadModule) -> Vec<ExportedName> {
+pub(crate) fn exposed_names(module: &str, read: &ReadModule) -> Vec<ExportedName> {
 	let declare = |dotted_path: &str| {
 		let (parsed, provenance, package) = read(dotted_path)?;
 		Some(declaration_of(&parsed, package_of(dotted_path, package), provenance))
@@ -319,7 +335,7 @@ fn read_site_declarations(version: Version, platform: &str, installed: &[SiteMod
 }
 
 impl Provenance {
-	pub fn from_file_extension(path: &std::path::Path) -> Self {
+	pub(crate) fn from_file_extension(path: &std::path::Path) -> Self {
 		match path.extension().is_some_and(|extension| extension == "pyi") {
 			true => Provenance::SiteStub,
 			false => Provenance::SiteRuntime,

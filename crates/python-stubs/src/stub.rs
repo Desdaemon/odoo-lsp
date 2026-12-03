@@ -11,18 +11,28 @@ use crate::exports::ExportKind;
 use crate::guards::{python_nth_named_child, string_literal};
 
 #[derive(Debug, Clone, PartialEq)]
+/// A type annotation, read from stub source.
 pub enum TypeExpr {
+	/// A bare or dotted name, such as `int` or `os.PathLike`.
 	Name(Arc<str>),
+	/// A subscripted name, such as `list[int]`.
 	Generic(Arc<str>, Box<[TypeExpr]>),
+	/// A flattened union, such as `int | str`.
 	Union(Box<[TypeExpr]>),
+	/// A bracketed type list, such as the parameters of `Callable[[int], str]`.
 	Group(Box<[TypeExpr]>),
+	/// A forward reference, with its quotes removed.
 	Forward(Arc<str>),
+	/// A number or boolean literal, such as the argument of `Literal[3]`.
 	Literal(Arc<str>),
+	/// `None`.
 	NoneType,
+	/// `...`.
 	Ellipsis,
 }
 
 impl TypeExpr {
+	/// Whether the type is `None`.
 	pub fn is_none_type(&self) -> bool {
 		matches!(self, TypeExpr::NoneType)
 	}
@@ -56,16 +66,24 @@ impl Display for Joined<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+/// How a parameter is bound to arguments.
 pub enum ParameterKind {
+	/// A positional-or-keyword parameter without a default.
 	Required,
+	/// A positional-or-keyword parameter with a default.
 	Defaulted,
+	/// A positional-only parameter without a default.
 	Positional,
+	/// A positional-only parameter with a default.
 	PositionalDefaulted,
+	/// A `*args` parameter.
 	Star,
+	/// A `**kwargs` parameter.
 	DoubleStar,
 }
 
 impl ParameterKind {
+	/// Whether the parameter is bound by name.
 	pub fn accepts_keyword(self) -> bool {
 		match self {
 			Self::Required | Self::Defaulted => true,
@@ -78,12 +96,14 @@ impl ParameterKind {
 			Self::Required | Self::Positional | Self::Star | Self::DoubleStar => false,
 		}
 	}
+	/// Whether the parameter collects `*args` or `**kwargs`.
 	pub fn is_variadic(self) -> bool {
 		match self {
 			Self::Star | Self::DoubleStar => true,
 			Self::Required | Self::Defaulted | Self::Positional | Self::PositionalDefaulted => false,
 		}
 	}
+	/// Whether a call must pass an argument for the parameter.
 	pub fn requires_argument(self) -> bool {
 		match self {
 			Self::Required | Self::Positional => true,
@@ -101,9 +121,13 @@ impl ParameterKind {
 }
 
 #[derive(Debug)]
+/// A function parameter.
 pub struct Parameter {
+	/// The parameter name, without `*` or `**`.
 	pub name: Arc<str>,
+	/// The annotated type.
 	pub annotation: Option<TypeExpr>,
+	/// How the parameter is bound.
 	pub kind: ParameterKind,
 }
 
@@ -126,59 +150,83 @@ impl Display for Parameter {
 }
 
 #[derive(Debug)]
+/// One overload of a function or method.
 pub struct Function {
+	/// The parameters, `self` and `cls` included.
 	pub parameters: Box<[Parameter]>,
+	/// The annotated return type.
 	pub returns: Option<TypeExpr>,
+	/// The decorator names, such as `overload` or `property`.
 	pub decorators: Box<[Arc<str>]>,
+	/// The docstring.
 	pub docstring: Option<Arc<str>>,
+	/// The byte range of the definition.
 	pub range: Range<usize>,
 }
 
 #[derive(Debug)]
+/// A module or class variable, alias or type variable.
 pub struct Declaration {
+	/// The annotated type, or the assigned type of an alias.
 	pub type_expr: Option<TypeExpr>,
+	/// The byte range of the assignment.
 	pub range: Range<usize>,
 }
 
 #[derive(Debug)]
+/// A class definition.
 pub struct Class {
+	/// The base classes, in declaration order.
 	pub bases: Box<[TypeExpr]>,
+	/// The members declared in the class body.
 	pub members: HashMap<Arc<str>, Symbol>,
+	/// The docstring.
 	pub docstring: Option<Arc<str>>,
+	/// The byte range of the definition.
 	pub range: Range<usize>,
 }
 
 #[derive(Debug)]
+/// A name declared in a module or class body.
 pub enum Symbol {
+	/// A class definition.
 	Class(Class),
+	/// A function, with one entry per overload.
 	Functions(Vec<Function>),
+	/// An annotated variable.
 	Variable(Declaration),
+	/// An unannotated assignment or a `TypeAlias`.
 	Alias(Declaration),
+	/// A `TypeVar`, `ParamSpec` or `TypeVarTuple`.
 	TypeVar(Declaration),
 }
 
 impl Function {
+	/// Whether the function is decorated with `@property`.
 	pub fn is_property(&self) -> bool {
 		self.decorators.iter().any(|decorator| &**decorator == "property")
 	}
 }
 
 impl Symbol {
+	/// The class definition, for a class.
 	pub fn class(&self) -> Option<&Class> {
 		match self {
 			Symbol::Class(class) => Some(class),
 			Symbol::Functions(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
 		}
 	}
+	/// The overloads, for a function.
 	pub fn overloads(&self) -> Option<&[Function]> {
 		match self {
 			Symbol::Functions(overloads) => Some(overloads),
 			Symbol::Class(_) | Symbol::Variable(_) | Symbol::Alias(_) | Symbol::TypeVar(_) => None,
 		}
 	}
-	pub fn is_type_variable(&self) -> bool {
+	pub(crate) fn is_type_variable(&self) -> bool {
 		matches!(self, Symbol::TypeVar(_))
 	}
+	/// The byte range of the declaration; the first overload's for a function.
 	pub fn range(&self) -> Range<usize> {
 		match self {
 			Symbol::Class(class) => class.range.clone(),
@@ -191,6 +239,7 @@ impl Symbol {
 			}
 		}
 	}
+	/// The kind of the symbol as an export; `None` for a type variable.
 	pub fn export_kind(&self) -> Option<ExportKind> {
 		match self {
 			Symbol::Class(_) => Some(ExportKind::Class),
@@ -202,6 +251,7 @@ impl Symbol {
 			Symbol::TypeVar(_) => None,
 		}
 	}
+	/// The type of a variable or alias, or the return type of a property.
 	pub fn declared_type(&self) -> Option<&TypeExpr> {
 		match self {
 			Symbol::Variable(declaration) | Symbol::Alias(declaration) => declaration.type_expr.as_ref(),
@@ -216,14 +266,20 @@ impl Symbol {
 }
 
 #[derive(Debug)]
+/// An import statement, one per imported name.
 pub struct Import {
+	/// The dotted path of the imported module, resolved from a relative import.
 	pub module: Arc<str>,
+	/// The imported name of a `from` import.
 	pub name: Option<Arc<str>>,
+	/// The `as` alias.
 	pub alias: Option<Arc<str>>,
+	/// The byte range of the import statement.
 	pub range: Range<usize>,
 }
 
 impl Import {
+	/// The name bound in the importing module: the alias, the imported name, or the top-level package.
 	pub fn bound_name(&self) -> &str {
 		(self.alias.as_deref())
 			.or(self.name.as_deref())
@@ -232,18 +288,24 @@ impl Import {
 }
 
 #[derive(Debug, Default)]
+/// A parsed module, with branches under version and platform checks resolved.
 pub struct StubModule {
+	/// The names declared at module level.
 	pub symbols: HashMap<Arc<str>, Symbol>,
+	/// The imports at module level.
 	pub imports: Vec<Import>,
+	/// The modules imported with `from module import *`.
 	pub star_imports: Vec<Arc<str>>,
+	/// The names listed in `__all__`.
 	pub all: Option<Vec<Arc<str>>>,
 }
 
 impl StubModule {
+	/// Parses the source of `guards`; `None` without a Python parser.
 	pub fn parse(guards: &Guards) -> Option<Self> {
 		Self::parse_in_package(guards, None)
 	}
-	pub fn parse_in_package(guards: &Guards, package: Option<&str>) -> Option<Self> {
+	pub(crate) fn parse_in_package(guards: &Guards, package: Option<&str>) -> Option<Self> {
 		let mut parser = Parser::new();
 		parser.set_language(&tree_sitter_python::LANGUAGE.into()).ok()?;
 		let tree = parser.parse(guards.source, None)?;
@@ -256,6 +318,7 @@ impl StubModule {
 			.read_block(tree.root_node()),
 		)
 	}
+	/// Reads the single declaration at node `declaration` of the source of `guards`.
 	pub fn declaration_at(guards: &Guards, declaration: Node) -> Option<(Arc<str>, Symbol)> {
 		let mut read = StubModule::default();
 		Reader {

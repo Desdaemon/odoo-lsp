@@ -6,8 +6,10 @@ use std::sync::OnceLock;
 
 static ARCHIVE: &[u8] = include_bytes!("../typeshed.tar.zst");
 
+/// A Python major and minor version.
 pub type Version = (u8, u8);
 
+/// The typeshed standard library stubs, unpacked in memory.
 pub struct Typeshed {
 	sources: Box<[u8]>,
 	modules: HashMap<Box<str>, Module>,
@@ -19,13 +21,14 @@ struct Module {
 	package: bool,
 }
 
+/// The typeshed standard library stubs compiled into this crate, unpacked on first use.
 pub fn embedded_typeshed() -> &'static Typeshed {
 	static TYPESHED: OnceLock<Typeshed> = OnceLock::new();
 	TYPESHED.get_or_init(|| Typeshed::unpack_archive(ARCHIVE).expect("the embedded typeshed archive is corrupt"))
 }
 
 impl Typeshed {
-	pub fn unpack_archive(archive: &[u8]) -> io::Result<Self> {
+	pub(crate) fn unpack_archive(archive: &[u8]) -> io::Result<Self> {
 		let decoder = ruzstd::decoding::StreamingDecoder::new(archive).map_err(io::Error::other)?;
 		let mut entries = tar::Archive::new(decoder);
 
@@ -68,17 +71,18 @@ impl Typeshed {
 			.iter()
 			.filter_map(|(module, entry)| Some((&**module, str::from_utf8(&self.sources[entry.source.clone()]).ok()?)))
 	}
+	/// The dotted paths of every stub module.
 	pub fn modules(&self) -> impl Iterator<Item = &str> {
 		self.modules.keys().map(|module| &**module)
 	}
-	pub fn stub_text(&self, module: &str) -> Option<&str> {
+	pub(crate) fn stub_text(&self, module: &str) -> Option<&str> {
 		let entry = self.modules.get(module)?;
 		str::from_utf8(&self.sources[entry.source.clone()]).ok()
 	}
-	pub fn is_package(&self, module: &str) -> bool {
+	pub(crate) fn is_package(&self, module: &str) -> bool {
 		self.modules.get(module).is_some_and(|entry| entry.package)
 	}
-	pub fn has_module_in_version(&self, module: &str, version: Version) -> bool {
+	pub(crate) fn has_module_in_version(&self, module: &str, version: Version) -> bool {
 		let Some(&(since, until)) = self.nearest_availability_range(module) else {
 			return false;
 		};
@@ -97,6 +101,7 @@ impl Typeshed {
 			candidate = candidate.rsplit_once('.')?.0;
 		}
 	}
+	/// The stub source of `module`, if typeshed's `VERSIONS` lists it for `version`.
 	pub fn available_stub_text(&self, module: &str, version: Version) -> Option<&str> {
 		self.has_module_in_version(module, version)
 			.then(|| self.stub_text(module))

@@ -5,6 +5,11 @@ edition = "2024"
 description = "Python interpreter probing and typeshed stub resolution"
 license = "MIT AND Apache-2.0"
 repository = "https://github.com/Desdaemon/odoo-lsp"
+documentation = "https://docs.rs/python-stubs"
+readme = "README.md"
+keywords = ["python", "typeshed", "stubs", "language-server"]
+categories = ["development-tools", "parser-implementations"]
+exclude = ["examples/"]
 
 [dependencies]
 dashmap = "6.2.1"

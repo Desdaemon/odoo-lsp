@@ -4,14 +4,18 @@ use tree_sitter::Node;
 
 use crate::Version;
 
+/// A stub source, with the version and platform its `sys.version_info` and `sys.platform` checks are evaluated against.
 pub struct Guards<'a> {
+	/// The stub source.
 	pub source: &'a str,
+	/// The Python version; version checks are left unevaluated without one.
 	pub version: Option<Version>,
+	/// The `sys.platform` value; platform checks are left unevaluated without one.
 	pub platform: Option<&'a str>,
 }
 
 impl<'a> Guards<'a> {
-	pub fn evaluate_guard(&self, condition: Node) -> Option<bool> {
+	pub(crate) fn evaluate_guard(&self, condition: Node) -> Option<bool> {
 		match condition.kind() {
 			"parenthesized_expression" => self.evaluate_guard(python_nth_named_child(condition, 0)?),
 			"not_operator" => Some(!self.evaluate_guard(condition.child_by_field_name("argument")?)?),
@@ -56,7 +60,7 @@ impl<'a> Guards<'a> {
 				.child_by_field_name("attribute")
 				.is_some_and(|attribute| self.node_text(attribute) == name)
 	}
-	pub fn node_text(&self, node: Node) -> &'a str {
+	pub(crate) fn node_text(&self, node: Node) -> &'a str {
 		&self.source[node.byte_range()]
 	}
 }

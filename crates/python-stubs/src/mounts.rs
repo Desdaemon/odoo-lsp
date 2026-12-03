@@ -8,6 +8,7 @@ use crate::exports::is_public;
 use crate::module_file;
 
 #[derive(Default)]
+/// Directories mounted as modules outside any `site-packages`, such as Odoo addons under `odoo.addons`.
 pub struct ModuleMounts {
 	directories: DashMap<Arc<str>, PathBuf>,
 	packages: DashSet<Arc<str>>,
@@ -16,6 +17,7 @@ pub struct ModuleMounts {
 }
 
 impl ModuleMounts {
+	/// Mounts `directory` as module `dotted_path`, its parent packages included.
 	pub fn mount(&self, dotted_path: &str, directory: PathBuf) {
 		if (self.directories.get(dotted_path)).is_some_and(|mounted| *mounted == directory) {
 			return;
@@ -32,15 +34,17 @@ impl ModuleMounts {
 		self.directories.insert(mounted, directory);
 		self.generation.fetch_add(1, Ordering::Release);
 	}
-	pub fn generation(&self) -> u64 {
+	pub(crate) fn generation(&self) -> u64 {
 		self.generation.load(Ordering::Acquire)
 	}
-	pub fn mounted_directories(&self) -> Vec<PathBuf> {
+	pub(crate) fn mounted_directories(&self) -> Vec<PathBuf> {
 		(self.directories.iter()).map(|entry| entry.value().clone()).collect()
 	}
+	/// Whether `dotted_path` is a mounted module, its parent package, or a module under either.
 	pub fn has_module(&self, dotted_path: &str) -> bool {
 		self.packages.contains(dotted_path) || self.resolve_module(dotted_path).is_some()
 	}
+	/// The `.pyi` or `.py` file of module `dotted_path`, searched under the mounted directories.
 	pub fn resolve_module(&self, dotted_path: &str) -> Option<PathBuf> {
 		let Some((mounted, below)) = self.mount_of(dotted_path) else {
 			return module_file(self.package_roots().iter(), dotted_path);
@@ -50,6 +54,7 @@ impl ModuleMounts {
 	fn package_roots(&self) -> Vec<PathBuf> {
 		(self.package_roots.iter()).map(|root| root.clone()).collect()
 	}
+	/// The mounted modules starting with `prefix`, without deeper submodules.
 	pub fn modules_starting_with(&self, prefix: &str) -> Vec<Arc<str>> {
 		let named = (self.packages.iter().map(|package| package.clone()))
 			.chain(self.directories.iter().map(|entry| entry.key().clone()))

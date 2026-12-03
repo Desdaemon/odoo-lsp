@@ -187,7 +187,7 @@ impl Index {
 			return;
 		};
 		let interpreter = stubs.interpreter();
-		if !python_stubs::exports::precomputed::has_tabulated_exports(interpreter.version, &interpreter.platform) {
+		if !python_stubs::has_tabulated_exports(interpreter.version, &interpreter.platform) {
 			info!(
 				"No precomputed export table for Python {}.{} on {}; parsing typeshed instead",
 				interpreter.version.0, interpreter.version.1, interpreter.platform
