@@ -45,6 +45,7 @@ async fn fixture_test(
 	#[dirs]
 	root: PathBuf,
 ) -> ExitCode {
+	let root = odoo_lsp::utils::strict_canonicalize(&root).unwrap();
 	std::env::set_current_dir(&root).unwrap();
 	let mut server = server::setup_lsp_server(Some(2));
 	init_tracing();
@@ -953,10 +954,16 @@ async fn expected_definitions(
 fn declaration_label(root: &Path, location: &Location) -> String {
 	let path = location.uri.to_file_path();
 	let path = path.as_deref().unwrap_or(Path::new(location.uri.path()));
-	let path = path.strip_prefix(root).unwrap_or(path);
+	let path = match path.strip_prefix(root) {
+		Ok(relative) => (relative.components())
+			.map(|component| component.as_os_str().to_string_lossy())
+			.collect::<Vec<_>>()
+			.join("/"),
+		Err(_) => path.display().to_string(),
+	};
 	format!(
 		"{}:{}:{}",
-		path.display(),
+		path,
 		location.range.start.line + 1,
 		location.range.start.character + 1
 	)

@@ -48,8 +48,8 @@ class Almond(models.Model):
         #      ^hover None
 
     def strained(self):
-        return os.path.join
-        #              ^hover (function) def join(a: LiteralString, *paths: LiteralString) -> LiteralString +2 overloads
+        return os.path.commonpath
+        #              ^hover (function) def commonpath(paths: Iterable[LiteralString]) -> LiteralString +2 overloads
 
     def steeped(self):
         return re.search
