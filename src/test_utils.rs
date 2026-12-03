@@ -56,7 +56,6 @@ pub mod index {
 		use std::sync::atomic::{AtomicU64, Ordering};
 		static TEST_ID: AtomicU64 = AtomicU64::new(0);
 		let test_id = TEST_ID.fetch_add(1, Ordering::SeqCst);
-		use crate::model::ModelEntry;
 		use crate::prelude::*;
 		use std::path::Path;
 
@@ -77,27 +76,35 @@ pub mod index {
 		} else {
 			panic!("can't modify test_utils::fs::TEST_FS");
 		}
-		// Index the model from the file
 		let py = py.expect("Python source required");
 		let models = crate::index::index_models(py).unwrap();
-		for model in models {
+		let path = crate::index::PathSymbol::strip_root(_I(&root), Path::new(&py_path));
+		index.models.append(path, true, &models);
+		for model in &models {
 			if let crate::model::ModelType::Base { name, .. } = &model.type_ {
-				let entry = ModelEntry {
-					base: Some(crate::model::ModelLocation(
-						crate::utils::MinLoc {
-							path: crate::index::PathSymbol::strip_root(_I(&root), Path::new(&py_path)),
-							range: Range::default(),
-						},
-						ByteOffset(0)..ByteOffset(0),
-					)),
-					..Default::default()
-				};
-				index.models.insert(_I(name.as_str()).into(), entry);
-				let _ = index.models.populate_properties(_I(name.as_str()).into(), &[]);
+				_ = index.models.populate_properties(_I(name.as_str()).into(), None);
 			}
 		}
 		// Optionally index JS and XML if needed by your backend (add logic here)
 		// e.g. index_js, index_xml, or append to index.components, index.templates, etc.
+	}
+
+	#[cfg(test)]
+	pub fn index_with_embedded_stubs(version: (u8, u8)) -> Index {
+		let index = Index::default();
+		let stubs = std::sync::Arc::new(python_stubs::Stubs::new(
+			python_stubs::Interpreter {
+				executable: Default::default(),
+				stdlib: Default::default(),
+				site: vec![],
+				version,
+				platform: "linux".into(),
+			},
+			index.addon_packages.clone(),
+		));
+		stubs.index_stdlib_names();
+		_ = index.stubs.set(stubs);
+		index
 	}
 }
 
@@ -109,14 +116,33 @@ pub mod cases {
 	use std::path::Path;
 
 	pub mod foo {
-		use crate::index::_I;
+		use crate::index::{_I, index_base_model};
 
 		use super::*;
+		pub const BASE_MODEL_PY: &str = r#"
+class BaseModel(metaclass=MetaModel):
+	_auto = False
+
+	@property
+	def ids(self):
+		return list(origin_ids(self._ids))
+
+	@property
+	def _origin(self):
+		return self.browse(origin_ids(self._ids))
+
+	def browse(self, ids=None):
+		return self._browse(self.env, ids, ids)
+"#;
 		pub const FOO_PY: &str = r#"
 class Foo(Model):
 	_name = 'foo'
 
 	bar = Char()
+
+	@property
+	def label(self):
+		return self.bar
 
 class Bar(Model):
 	_name = 'bar'
@@ -134,6 +160,9 @@ class Quux(Model):
 	def test(self):
 		return super().test()
 
+	def search(self, domain):
+		return self.env['bar']
+
 	def _identity(self, foo=123):
 		return foo
 
@@ -146,18 +175,22 @@ class Quux(Model):
 		pub fn prepare_foo_index() -> ModelIndex {
 			const ROOT: &str = "/addons";
 			const FOO_PY_PATH: &str = "/addons/foo.py";
+			const BASE_MODEL_PY_PATH: &str = "/addons/models.py";
 			if let Ok(mut fs) = test_utils::fs::TEST_FS.write() {
 				fs.insert(FOO_PY_PATH.into(), FOO_PY.as_bytes());
+				fs.insert(BASE_MODEL_PY_PATH.into(), BASE_MODEL_PY.as_bytes());
 			} else {
 				panic!("can't modify FS");
 			}
 
 			let index = ModelIndex::default();
-			let foo_models = index_models(FOO_PY).unwrap();
-
 			let root = _I(ROOT);
+
 			let path = PathSymbol::strip_root(root, Path::new(FOO_PY_PATH));
-			index.append(path, false, &foo_models[..]);
+			index.append(path, false, &index_models(FOO_PY).unwrap()[..]);
+
+			let path = PathSymbol::strip_root(root, Path::new(BASE_MODEL_PY_PATH));
+			index.append(path, false, &index_base_model(BASE_MODEL_PY).unwrap()[..]);
 			index
 		}
 	}

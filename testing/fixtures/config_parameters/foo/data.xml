@@ -2,7 +2,7 @@
 
 	<record id="config_param_test" model="ir.config_parameter">
 		<field name="key">foo.from_xml</field>
-		<!--              ^def -->
+		<!--              ^def foo/data.xml:4:21 -->
 		<field name="value">1</field>
 	</record>
 

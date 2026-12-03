@@ -1,3 +1,6 @@
+from odoo import api
+import cachetools
+
 class Foo(Model):
     _name = "foo"
 
@@ -10,7 +13,7 @@ class Foo(Model):
     #                           ^complete bar derived.bar foo foob
 
     def completions(self):
-        #^type Method(Symbol<ModelEntry>("foo"), "completions")
+        #^type Method(Model("foo"), "completions")
         self.env["bar"]
         #         ^complete bar derived.bar foo foob
         self.env['bogus']
@@ -23,7 +26,7 @@ class Foo(Model):
         #            ^complete bar foo_m2m foo_m2o foo_o2m
         for foo in self:
             foo.
-        #      ^complete _where_calc bar browse completions create diagnostics ensure_one exists filtered flush_model foo_m2m foo_m2o foo_o2m grouped mapped read search sudo unlink write
+        #      ^complete _where_calc bar browse completions create diagnostics ensure_one exists filtered flush_model foo_m2m foo_m2o foo_o2m grouped ids mapped read search sudo unlink write
 
     def diagnostics(self):
         self.foo
@@ -52,6 +55,7 @@ class Foob(Model):
     hoeh = fields.Char('Hoeh', compute="_wunderbar")
     #                                   ^diag Model `foob` has no method `_wunderbar`
 
+    @api.depends_context("uid")
     @api.depends("foo_id")
     #             ^complete barb foo_id hoeh
     @api.constrains("foo_id.wah")
@@ -68,7 +72,16 @@ class Foob(Model):
             #^complete barb foo_id hoeh
         })
         self.
-        #   ^complete _where_calc barb browse create ensure_one exists filtered flush_model foo_id grouped handler hoeh mapped missing_depends read search sudo unlink write
+        #   ^complete _where_calc barb browse cached create duplicated ensure_one exists filtered flush_model foo_id grouped handler hoeh ids mapped missing_depends read search sudo unlink write
+
+    @cachetools.depends("bogus")
+    def cached(self):
+        pass
+
+    @api.depends("bogus")
+    #             ^diag Model `foob` has no field `bogus`
+    def duplicated(self):
+        pass
 
     @api.depends("barb")
     def missing_depends(self):

@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Configuration is changed via [`on_change_config`][crate::backend::Backend::on_change_config].
+use crate::lint::Ruleset;
+
+/// Configuration is changed via [`on_change_config`][crate::backend::BackendInner::on_change_config].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
 	pub module: Option<ModuleConfig>,
@@ -11,6 +13,10 @@ pub struct Config {
 	pub completions: Option<CompletionsConfig>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub xml: Option<XmlConfig>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub python: Option<PythonConfig>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lint: Option<Ruleset>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -41,4 +47,10 @@ pub struct XmlConfig {
 	/// extension in VSCode.
 	#[serde(rename = "schemaCompletions")]
 	pub schema_completions: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PythonConfig {
+	pub interpreter: Option<String>,
+	pub venv: Option<String>,
 }

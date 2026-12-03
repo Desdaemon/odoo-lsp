@@ -11,10 +11,13 @@
 //! so the multi-threaded runtime actually runs handlers in parallel and a heavy
 //! `did_open` no longer blocks completion/hover/goto for other files.
 
+use std::collections::HashMap;
 use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::Map;
+use serde_json::Value;
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tower::Service;
 use tower_lsp_server::jsonrpc::{Request, Response};
@@ -27,7 +30,38 @@ type HandlerResult<E> = Result<Option<Response>, E>;
 /// The inner service's future must be `Send + 'static` (it is — the `tower-lsp`
 /// router hands out `BoxFuture<'static, _>` built from an `Arc<Backend>`), which
 /// is exactly what `tokio::spawn` requires.
-pub struct Spawn<S>(pub S);
+///
+/// Everything naming a document is ordered against that document: a notification waits out the
+/// notifications before it, and a request waits out every notification that arrived before it.
+pub struct Spawn<S> {
+	inner: S,
+	document_tails: HashMap<Box<str>, watch::Receiver<()>>,
+}
+
+impl<S> Spawn<S> {
+	pub fn new(inner: S) -> Self {
+		Self {
+			inner,
+			document_tails: HashMap::new(),
+		}
+	}
+}
+
+fn document_uris_of(req: &Request) -> Vec<&str> {
+	let Some(params) = req.params() else {
+		return vec![];
+	};
+	match req.method() {
+		"workspace/didChangeWatchedFiles" => (params.get("changes").and_then(Value::as_array).into_iter().flatten())
+			.filter_map(|change| change.get("uri")?.as_str())
+			.collect(),
+		_ => (params
+			.get("textDocument")
+			.and_then(|document| document.get("uri")?.as_str())
+			.into_iter())
+		.collect(),
+	}
+}
 
 impl<S> Service<Request> for Spawn<S>
 where
@@ -44,11 +78,37 @@ where
 
 	#[inline]
 	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-		self.0.poll_ready(cx)
+		self.inner.poll_ready(cx)
 	}
 
 	fn call(&mut self, req: Request) -> Self::Future {
-		tokio::spawn(self.0.call(req)).map(|res| {
+		let uris = document_uris_of(&req);
+		let (preceding, handled) = match req.id() {
+			None if uris.is_empty() => (vec![], None),
+			None => {
+				let (handled, tail) = watch::channel(());
+				let preceding = (uris.iter())
+					.filter_map(|uri| self.document_tails.insert((*uri).into(), tail.clone()))
+					.collect::<Vec<_>>();
+				(preceding, Some(handled))
+			}
+			Some(_) => (
+				uris.iter()
+					.filter_map(|uri| self.document_tails.get(*uri).cloned())
+					.collect(),
+				None,
+			),
+		};
+		let call = self.inner.call(req);
+		let handler = async move {
+			for mut notification in preceding {
+				_ = notification.changed().await;
+			}
+			let response = call.await;
+			drop(handled);
+			response
+		};
+		tokio::spawn(handler).map(|res| {
 			res.unwrap_or_else(|join_err| {
 				error!("handler task failed to join: {join_err}");
 				Ok(None)

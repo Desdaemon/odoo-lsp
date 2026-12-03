@@ -1,17 +1,19 @@
-use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator};
+use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator, sync::Arc};
 
 use tracing::instrument;
 
-use super::Type;
+use super::{Series, SourceNames, Type, TypeId, type_cache};
 use crate::ImStr;
 
 /// The current environment, populated from the AST statement by statement.
 #[derive(Default, Clone)]
 pub struct Scope {
-	variables: HashMap<String, Type>,
+	variables: HashMap<String, TypeId>,
 	pub parent: Option<Box<Scope>>,
 	/// TODO: Allow super(_, \<self>)
 	pub super_: Option<ImStr>,
+	pub series: Option<Series>,
+	names: Option<Arc<SourceNames>>,
 }
 
 impl Debug for Scope {
@@ -23,30 +25,55 @@ impl Debug for Scope {
 impl Scope {
 	pub fn new(parent: Option<Scope>) -> Self {
 		Self {
+			names: parent.as_ref().and_then(|parent| parent.names.clone()),
+			series: parent.as_ref().and_then(|parent| parent.series),
 			parent: parent.map(Box::new),
 			..Default::default()
 		}
 	}
-	#[inline]
-	pub fn get(&self, key: impl Borrow<str>) -> Option<&Type> {
-		fn impl_<'me>(self_: &'me Scope, key: &str) -> Option<&'me Type> {
-			self_.variables.get(key).or_else(|| self_.parent.as_ref()?.get(key))
+	pub fn parse_source_names_once(&mut self, source: &str) {
+		if self.names.is_none() {
+			self.names = Some(SourceNames::parse(source));
 		}
-		impl_(self, key.borrow())
+	}
+	pub fn names(&self) -> Option<&SourceNames> {
+		self.names.as_deref()
 	}
 	#[inline]
-	pub fn get_mut(&mut self, key: impl Borrow<str>) -> Option<&mut Type> {
-		fn impl_<'me>(self_: &'me mut Scope, key: &str) -> Option<&'me mut Type> {
+	pub fn get(&self, key: impl Borrow<str>) -> Option<TypeId> {
+		fn impl_(self_: &Scope, key: &str) -> Option<TypeId> {
 			self_
 				.variables
-				.get_mut(key)
-				.or_else(|| self_.parent.as_mut()?.get_mut(key))
+				.get(key)
+				.copied()
+				.or_else(|| self_.parent.as_ref()?.get(key))
 		}
 		impl_(self, key.borrow())
 	}
+	#[inline]
+	pub fn resolve(&self, key: impl Borrow<str>) -> Option<&'static Type> {
+		self.get(key).map(|tid| type_cache().resolve(tid))
+	}
 	#[instrument(level = "trace", ret, skip(self))]
-	pub fn insert(&mut self, key: String, value: Type) {
+	pub fn insert(&mut self, key: String, value: TypeId) {
 		self.variables.insert(key, value);
+	}
+	pub fn edit_variable(&mut self, key: &str, edit: impl FnOnce(&mut Type) -> bool) -> bool {
+		fn nearest_variable_type_mut<'me>(self_: &'me mut Scope, key: &str) -> Option<&'me mut TypeId> {
+			if self_.variables.contains_key(key) {
+				return self_.variables.get_mut(key);
+			}
+			nearest_variable_type_mut(self_.parent.as_mut()?, key)
+		}
+		let Some(binding) = nearest_variable_type_mut(self, key) else {
+			return false;
+		};
+		let mut type_ = type_cache().resolve(*binding).clone();
+		if !edit(&mut type_) {
+			return false;
+		}
+		*binding = type_cache().get_or_intern(type_);
+		true
 	}
 	pub fn enter(&mut self, inherit_super: bool) {
 		*self = Scope::new(Some(core::mem::take(self)));
@@ -62,7 +89,7 @@ impl Scope {
 	/// Iterates over the current scope and its parents.
 	/// If the same variable is defined multiple times in the tree,
 	/// each definition is returned from innermost to outermost.
-	pub fn iter(&self) -> impl Iterator<Item = (&str, &Type)> {
+	pub fn iter(&self) -> impl Iterator<Item = (&str, TypeId)> {
 		Iter {
 			variables: self.variables.iter(),
 			parent: self.parent.as_deref(),
@@ -71,23 +98,23 @@ impl Scope {
 }
 
 struct Iter<'a> {
-	variables: std::collections::hash_map::Iter<'a, String, Type>,
+	variables: std::collections::hash_map::Iter<'a, String, TypeId>,
 	parent: Option<&'a Scope>,
 }
 
 impl FusedIterator for Iter<'_> {}
 
 impl<'a> Iterator for Iter<'a> {
-	type Item = (&'a str, &'a Type);
+	type Item = (&'a str, TypeId);
 	fn next(&mut self) -> Option<Self::Item> {
 		if let Some((key, value)) = self.variables.next() {
-			return Some((key.as_str(), value));
+			return Some((key.as_str(), *value));
 		}
 
 		let parent = self.parent.take()?;
 		self.parent = parent.parent.as_deref();
 		self.variables = parent.variables.iter();
 		let (key, value) = self.variables.next()?;
-		Some((key.as_str(), value))
+		Some((key.as_str(), *value))
 	}
 }

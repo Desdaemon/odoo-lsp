@@ -4,7 +4,7 @@ odoo-lsp \- Language server for Odoo Python/XML/JS
 
 .SH SYNOPSIS
 .B odoo-lsp
-[init|tsconfig|self-update] [options...]
+[init|tsconfig|self-update|check] [options...]
 
 .SH USAGE
 .TP
@@ -25,6 +25,14 @@ Generates a `tsconfig.json` file for TypeScript support.
 .TP
 .B odoo-lsp self-update [--nightly]
 Updates to the latest version available.
+
+.TP
+.B odoo-lsp check [--addons-path PATHS] [TARGETS...]
+.nf
+Reports mistakes in the Python files under TARGETS, or under the current directory.
+Reads `.odoo_lsp` in the current directory; \-\-addons\-path adds roots to it.
+Exits with 1 on any error, or on any warning \-\-deny covers.
+.fi
 
 
 .SH OPTIONS
@@ -56,6 +64,25 @@ Prints the current version and exit.
 [self-update] Selects the latest nightly available.
 
 .TP
+.B \-\-pedantic
+[check] Also reports pedantic rules: patterns that may be intentional.
+
+.TP
+.B \-\-tui
+.nf
+[check] Browses the findings in a terminal UI, grouped by module or by rule,
+with a key to rescan. Enter opens a finding in $VISUAL or $EDITOR at its line.
+Needs a build with the `tui` feature.
+.fi
+
+.TP
+.B \-\-deny warnings|pedantic
+.nf
+[check] Also fails on warnings, or on warnings and pedantic rules.
+`# noqa: CODE` does not silence a rule that \-\-deny covers.
+.fi
+
+.TP
 .B \-j, \-\-threads NUMBER
 .nf
 Specifies the number of threads to use. Defaults to four threads, or half
@@ -66,5 +93,4 @@ of the core count if it is less than four, minimum of one.
 .B \-\-log-format json
 .nf
 Emits machine-readable JSON logs, useful for LSP clients and middleware.
-To omit escape codes from the usual log, pass NO_COLOR=1 as an environment variable.
 .fi

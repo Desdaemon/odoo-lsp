@@ -6,7 +6,7 @@ use tree_sitter::{QueryCursor, Tree};
 
 use crate::prelude::*;
 
-use crate::backend::Backend;
+use crate::backend::BackendInner;
 use crate::backend::Text;
 use crate::index::{_G, JsQuery};
 use crate::model::PropertyKind;
@@ -37,7 +37,7 @@ query! {
 }
 
 /// Javascript extensions.
-impl Backend {
+impl BackendInner {
 	pub fn on_change_js(
 		&self,
 		text: &Text,
@@ -280,7 +280,7 @@ impl Backend {
 						method_arg_node = Some(capture.node);
 					}
 					Some(JsCompletions::XmlId) if range.contains_end(offset) => {
-						let current_module = some!(self.index.find_module_of(&path));
+						let current_module = self.index.find_module_of(&path);
 						let (needle, range) = extract_string_needle_at_offset(rope, range, offset)?;
 						let mut items = MaxVec::new(completions_limit);
 						self.index.complete_xml_id(

@@ -1,86 +1,136 @@
-use std::{borrow::Cow, cmp::Ordering, ops::ControlFlow, path::Path};
+use std::str::FromStr;
+use std::{borrow::Cow, cmp::Ordering, path::Path};
 
-use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location, Uri};
 use tracing::{debug, warn};
 use tree_sitter::{Node, QueryCursor, QueryMatch};
 
-use crate::analyze::type_cache;
-use crate::index::{_R, Index};
+use crate::index::{_G, _R};
 use crate::prelude::*;
 
 use crate::{
-	analyze::{FORM_METHODS, Scope, Type, determine_scope},
-	backend::Backend,
+	analyze::{MethodMembers, ModelCall, UnknownMember},
+	backend::{BackendInner, Damage},
+	lint::{Rule, Strictness},
 	model::{ModelName, ResolveMappedError},
 };
 
-use super::{Mapped, PyCompletions, PyImports, ThisModel, top_level_stmt};
+use super::{FieldDescriptors, Mapped, MappedSite, PropertyKind, PyCompletions, PyImports, ThisModel, top_level_stmt};
 
 /// Python extensions.
-impl Backend {
+impl BackendInner {
+	pub fn refresh_python_diagnostics(&self, uri: &Uri) -> Vec<Diagnostic> {
+		let key = uri.path().as_str();
+		let Some(file_path) = uri.to_file_path() else {
+			return vec![];
+		};
+		let Some((damage, rope, mut diagnostics, revision)) = self.documents.get(key).map(|document| {
+			(
+				document.damage.clone(),
+				document.rope.clone(),
+				document.diagnostics_cache.clone(),
+				document.revision,
+			)
+		}) else {
+			return vec![];
+		};
+		let strictness = self.editor_strictness(&file_path);
+		self.diagnose_python(
+			&file_path.to_string_lossy(),
+			rope.slice(..),
+			damage,
+			&mut diagnostics,
+			strictness,
+		);
+		diagnostics.sort_by_key(|diagnostic| diagnostic.range.start);
+		with_entry_mut(&self.documents, key, |document| {
+			document.store_diagnostics(revision, &diagnostics)
+		});
+		diagnostics
+	}
 	pub fn diagnose_python(
 		&self,
 		path: &str,
 		rope: RopeSlice<'_>,
-		damage_zone: Option<ByteRange>,
+		damage: Damage,
 		diagnostics: &mut Vec<Diagnostic>,
+		strictness: Strictness,
 	) {
-		let Some(ast) = self.ast_map.get(path) else {
+		let Some(ast) = self.ast_map.get(path).map(|ast| ast.clone()) else {
 			warn!("Did not build AST for {path}");
 			return;
 		};
 		let contents = Cow::from(rope);
 		let query = PyCompletions::query();
-		let mut root = ast.root_node();
-		// TODO: Limit range of diagnostics with new heuristics
-		if let Some(zone) = damage_zone.as_ref() {
-			root = top_level_stmt(root, zone.end.0).unwrap_or(root);
-			let before_count = diagnostics.len();
-			diagnostics.retain(|diag| {
-				// If we couldn't get a range here, rope has changed significantly so just toss the diag.
-				let ByteOffset(start) = rope_conv(diag.range.start, rope);
-				!root.byte_range().contains(&start)
-			});
-			debug!(
-				"Retained {}/{} diagnostics after damage zone check",
-				diagnostics.len(),
-				before_count
-			);
-		} else {
-			// There is no damage zone, assume everything has been reset.
-			debug!("Clearing all diagnostics - no damage zone");
-			diagnostics.clear();
+		let root = ast.root_node();
+		let region = match damage {
+			Damage::Zone(zone) => {
+				let region = damaged_region(root, zone.start.0..zone.end.0);
+				diagnostics.retain(|diag| {
+					let ByteOffset(start_byte) = rope_conv(diag.range.start, rope);
+					!(region.start..=region.end).contains(&start_byte)
+				});
+				region
+			}
+			Damage::Clean | Damage::Whole => {
+				diagnostics.clear();
+				root.byte_range()
+			}
+		};
+		if region.is_empty() {
+			return;
 		}
-		let in_active_root =
-			|range: core::ops::Range<usize>| damage_zone.as_ref().map(|zone| zone.intersects(range)).unwrap_or(true);
-
 		let module = self.index.find_module_of(Path::new(path));
 
-		// Diagnose missing imports
-		self.diagnose_python_imports(diagnostics, &contents, ast.root_node());
-
-		// Diagnose manifest dependencies if this is a __manifest__.py file
+		self.diagnose_python_imports(diagnostics, &contents, root, region.clone());
 		if path.ends_with("__manifest__.py") {
-			self.diagnose_manifest_dependencies(diagnostics, &contents, ast.root_node());
+			self.diagnose_manifest_dependencies(diagnostics, &contents, root, region.clone());
 		}
 		let top_level_ranges = root
 			.named_children(&mut root.walk())
 			.map(|node| node.byte_range())
 			.collect::<Vec<_>>();
-		let mut cursor = QueryCursor::new();
 		let mut this_model = ThisModel::default();
+		let declarations =
+			top_level_stmt(root, region.start).map_or(region.start, |stmt| stmt.start_byte())..region.start;
+		if !declarations.is_empty() {
+			let mut cursor = QueryCursor::new();
+			cursor.set_byte_range(declarations.clone());
+			let mut matches = cursor.matches(query, root, contents.as_bytes());
+			while let Some(match_) = matches.next() {
+				for capture in match_.captures {
+					let Some(PyCompletions::Model) = PyCompletions::from(capture.index) else {
+						continue;
+					};
+					if !declarations.contains(&capture.node.start_byte()) {
+						continue;
+					}
+					match model_mention(capture.node, match_) {
+						ModelMention::Declaration => {
+							let Some(class) = top_level_range_of(&top_level_ranges, capture.node.end_byte()) else {
+								continue;
+							};
+							this_model.tag_model(capture.node, match_, class, &contents);
+						}
+						ModelMention::EnvSubscript | ModelMention::Comodel(_) => {}
+					}
+				}
+			}
+		}
+		let mut cursor = QueryCursor::new();
+		cursor.set_byte_range(region.clone());
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
+			let match_start = match_.captures.iter().map(|capture| capture.node.start_byte()).min();
+			if !match_start.is_some_and(|start| region.contains(&start)) {
+				continue;
+			}
 			let mut field_descriptors = vec![];
 			let mut field_model = None;
 
 			for capture in match_.captures {
 				match PyCompletions::from(capture.index) {
 					Some(PyCompletions::XmlId) => {
-						if !in_active_root(capture.node.byte_range()) {
-							continue;
-						}
-
 						let range = capture.node.byte_range().shrink(1);
 						let mut slice = &contents[range.clone()];
 
@@ -107,45 +157,33 @@ impl Backend {
 								id_found = self.index.records.contains_key(&id);
 							}
 
-							let message = if !id_found {
-								format!("No XML record with ID `{xmlid}` found")
+							let rule = if !id_found {
+								Rule::MissingXmlId(xmlid)
 							} else if let Some(owner) = self.index.module_of_record(xmlid)
 								&& let Some(module) = module
 								&& self.index.lacks_dependency(module, owner)
 							{
-								format!("`{}` is not a dependency of `{}`", _R(owner), _R(module))
+								Rule::MissingDependency {
+									owner: _R(owner),
+									module: _R(module),
+								}
 							} else {
 								continue;
 							};
-							diagnostics.push(Diagnostic {
-								range: rope_conv(range.map_unit(ByteOffset), rope),
-								message,
-								severity: Some(DiagnosticSeverity::WARNING),
-								..Default::default()
-							})
+							diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)))
 						}
 					}
-					Some(PyCompletions::Model) => {
-						match capture.node.parent() {
-							Some(subscript) if subscript.kind() == "subscript" => {
-								// diagnose only, do not tag
-								let range = capture.node.byte_range().shrink(1);
-								let model = &contents[range.clone()];
-								let model_key = _G(model);
-								let has_model = model_key.map(|model| self.index.models.contains_key(&model));
-								if !has_model.unwrap_or(false) {
-									diagnostics.push(Diagnostic {
-										range: rope_conv(range.map_unit(ByteOffset), rope),
-										message: format!("`{model}` is not a valid model name"),
-										severity: Some(DiagnosticSeverity::ERROR),
-										..Default::default()
-									})
-								}
-								continue;
+					Some(PyCompletions::Model) => match model_mention(capture.node, match_) {
+						ModelMention::EnvSubscript => {
+							let range = capture.node.byte_range().shrink(1);
+							let model = &contents[range.clone()];
+							let has_model = _G(model).is_some_and(|model| self.index.models.contains_key(&model));
+							if !has_model {
+								let rule = Rule::UnknownModel(model);
+								diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 							}
-							_ => {}
 						}
-						if let Some(field_type) = match_.nodes_for_capture_index(PyCompletions::FieldType as _).next() {
+						ModelMention::Comodel(field_type) => {
 							if !matches!(
 								&contents[field_type.byte_range()],
 								"One2many" | "Many2one" | "Many2many"
@@ -154,35 +192,22 @@ impl Backend {
 							}
 							let range = capture.node.byte_range().shrink(1);
 							let model = &contents[range.clone()];
-							let model_key = _G(model);
-							let has_model = model_key.map(|model| self.index.models.contains_key(&model));
-							if !has_model.unwrap_or(false) {
-								diagnostics.push(Diagnostic {
-									range: rope_conv(range.map_unit(ByteOffset), rope),
-									message: format!("`{model}` is not a valid model name"),
-									severity: Some(DiagnosticSeverity::ERROR),
-									..Default::default()
-								})
+							let has_model = _G(model).is_some_and(|model| self.index.models.contains_key(&model));
+							if !has_model {
+								let rule = Rule::UnknownModel(model);
+								diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 							} else if field_model.is_none() {
 								field_model = Some(&contents[range]);
 							}
-							continue;
 						}
-						let Ok(idx) = top_level_ranges.binary_search_by(|range| {
-							let needle = capture.node.end_byte();
-							if needle < range.start {
-								Ordering::Greater
-							} else if needle > range.end {
-								Ordering::Less
-							} else {
-								Ordering::Equal
-							}
-						}) else {
-							debug!("binary search for top-level range failed");
-							continue;
-						};
-						this_model.tag_model(capture.node, match_, top_level_ranges[idx].clone(), &contents);
-					}
+						ModelMention::Declaration => {
+							let Some(class) = top_level_range_of(&top_level_ranges, capture.node.end_byte()) else {
+								debug!("binary search for top-level range failed");
+								continue;
+							};
+							this_model.tag_model(capture.node, match_, class, &contents);
+						}
+					},
 					Some(PyCompletions::FieldDescriptor) => {
 						// fields.Many2one(field_descriptor=...)
 						let Some(desc_value) = capture.node.python_next_named_sibling() else {
@@ -197,29 +222,28 @@ impl Backend {
 							field_descriptors.push((descriptor, desc_value));
 						}
 					}
-					Some(PyCompletions::Mapped) => self.diagnose_mapped(
-						rope,
-						diagnostics,
-						&contents,
-						root,
-						this_model.inner,
-						match_,
-						capture.node.byte_range(),
-						true,
-					),
-					Some(PyCompletions::Scope) => {
-						if !in_active_root(capture.node.byte_range()) {
-							continue;
+					Some(PyCompletions::Mapped) => {
+						if let Some(span) = mapped_ids_span(capture.node, &contents) {
+							diagnostics.push(Rule::MappedIds.diagnostic_at(span_conv(span)));
 						}
+						self.diagnose_mapped(
+							rope,
+							diagnostics,
+							&contents,
+							root,
+							this_model.inner,
+							capture.node.byte_range(),
+							MappedSite::Argument,
+						)
+					}
+					Some(PyCompletions::Scope) => {
 						self.diagnose_python_scope(root, capture.node, &contents, diagnostics, path);
 					}
 					Some(PyCompletions::Request)
 					| Some(PyCompletions::ForXmlId)
 					| Some(PyCompletions::HasGroups)
 					| Some(PyCompletions::MappedTarget)
-					| Some(PyCompletions::Depends)
 					| Some(PyCompletions::Prop)
-					| Some(PyCompletions::ReadFn)
 					| Some(PyCompletions::FieldType)
 					| Some(PyCompletions::ConfigParameter)
 					| None => {}
@@ -229,15 +253,21 @@ impl Backend {
 			// post-process for field_descriptors
 			for &(descriptor, node) in &field_descriptors {
 				match descriptor {
+					"compute" | "search" | "inverse" | "related" | "comodel_name" if node.kind() != "string" => {}
 					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(
 						rope,
 						diagnostics,
 						&contents,
 						root,
 						this_model.inner,
-						match_,
 						node.byte_range(),
-						descriptor == "related",
+						match FieldDescriptors::from_str(descriptor)
+							.ok()
+							.and_then(|it| it.mapped_site())
+						{
+							Some(site) => site,
+							None => continue,
+						},
 					),
 					"comodel_name" => {
 						let range = node.byte_range().shrink(1);
@@ -245,12 +275,8 @@ impl Backend {
 						let model_key = _G(model);
 						let has_model = model_key.map(|model| self.index.models.contains_key(&model));
 						if !has_model.unwrap_or(false) {
-							diagnostics.push(Diagnostic {
-								range: rope_conv(range.map_unit(ByteOffset), rope),
-								message: format!("`{model}` is not a valid model name"),
-								severity: Some(DiagnosticSeverity::ERROR),
-								..Default::default()
-							})
+							let rule = Rule::UnknownModel(model);
+							diagnostics.push(rule.diagnostic_at(rope_conv(range.map_unit(ByteOffset), rope)));
 						}
 					}
 					"domain" => {
@@ -292,9 +318,8 @@ impl Backend {
 								&contents,
 								root,
 								Some(comodel_name),
-								match_,
 								mapped.byte_range(),
-								true,
+								MappedSite::FieldPath,
 							);
 						}
 					}
@@ -302,6 +327,7 @@ impl Backend {
 				}
 			}
 		}
+		strictness.retain_reported_diagnostics(diagnostics, rope);
 	}
 	fn diagnose_python_scope(
 		&self,
@@ -311,90 +337,65 @@ impl Backend {
 		diagnostics: &mut Vec<Diagnostic>,
 		path: &str,
 	) {
-		// Most of these steps are similar to what is done inside model_of_range.
-		let offset = node.start_byte();
-		let Some((self_type, fn_scope, self_param)) = determine_scope(root, contents, offset) else {
+		let members = self.index.unknown_members(root, node, contents, None);
+		let Some(MethodMembers { owner, unknown, calls }) = members else {
 			return;
 		};
-		let mut scope = Scope::default();
-		let self_type = match self_type {
-			Some(type_) => &contents[type_.byte_range().shrink(1)],
-			None => "",
-		};
-		scope.super_ = Some(self_param.into());
-		scope.insert(self_param.to_string(), Type::Model(self_type.into()));
-		let scope_end = fn_scope.end_byte();
-		Index::walk_scope(fn_scope, Some(scope), |scope, node| {
-			let entered = (self.index).build_scope(scope, node, scope_end, contents)?;
-
-			let attribute = node.child_by_field_name("attribute");
-			if node.kind() != "attribute" || attribute.as_ref().unwrap().kind() != "identifier" {
-				return ControlFlow::Continue(entered);
+		let deferred = _G(owner)
+			.map(ModelName::from)
+			.filter(|owner| self.relies_on_inheritors(*owner));
+		for UnknownMember { model, member, range } in unknown {
+			if deferred == Some(model) {
+				continue;
 			}
-
-			let attribute = attribute.unwrap();
-			#[rustfmt::skip]
-			static MODEL_BUILTINS: phf::Set<&str> = phf::phf_set!(
-				"env", "id", "ids", "display_name", "create_date", "write_date",
-				"create_uid", "write_uid", "pool",
-			);
-			let prop = &contents[attribute.byte_range()];
-			if prop.starts_with('_') || MODEL_BUILTINS.contains(prop) || FORM_METHODS.contains(prop) {
-				return ControlFlow::Continue(entered);
-			}
-
-			let Some(lhs_t) = (self.index).type_of(node.child_by_field_name("object").unwrap(), scope, contents) else {
-				return ControlFlow::Continue(entered);
+			let related_information = (self.index.stranded_bridge_extending(_R(model)))
+				.and_then(|bridge| self.stranded_bridge_hints(bridge, model, member, path));
+			let rule = Rule::UnknownMember {
+				model: _R(model),
+				kind: PropertyKind::Property,
+				member,
 			};
-			let lhs_t = type_cache().resolve(lhs_t);
-
-			let Some(model_name) = (self.index).try_resolve_model(lhs_t, scope) else {
-				return ControlFlow::Continue(entered);
-			};
-
-			if (self.index).has_attribute(lhs_t, &contents[attribute.byte_range()], scope) {
-				return ControlFlow::Continue(entered);
-			}
-
-			// Check if the attribute might belong to an unloaded auto_install module
-			let attr_name = &contents[attribute.byte_range()];
-			debug!(
-				"Checking unloaded auto_install for model: {} attribute: {}",
-				_R(model_name),
-				attr_name
-			);
-			let diagnostic_message = format!("Model `{}` has no property `{}`", _R(model_name), attr_name);
-
-			// Build related information if this is an auto_install issue
-			let related_information = if let Some((module_name, missing_deps_with_chains)) =
-				self.index.get_unloaded_auto_install_for_model(_R(model_name))
-			{
-				self.build_auto_install_related_info(
-					module_name,
-					&missing_deps_with_chains,
-					model_name,
-					attr_name,
-					path,
-				)
-			} else {
-				None
-			};
-
 			diagnostics.push(Diagnostic {
-				range: span_conv(attribute.range()),
-				severity: Some(DiagnosticSeverity::ERROR),
-				message: diagnostic_message,
 				related_information,
-				..Default::default()
+				..rule.diagnostic_at(span_conv(range))
 			});
-
-			ControlFlow::Continue(entered)
-		});
+		}
+		for ModelCall { model, method, range } in calls {
+			if self.relies_on_inheritors(model) {
+				continue;
+			}
+			for gap in self.index.mixin_gaps(model, method).iter() {
+				let rule = Rule::MixinMember {
+					model: _R(model),
+					mixin: _R(gap.mixin),
+					method: &gap.method,
+					member: &gap.member,
+				};
+				diagnostics.push(Diagnostic {
+					related_information: Some(vec![DiagnosticRelatedInformation {
+						location: gap.location.clone().into(),
+						message: format!("`{}` is used here", gap.member),
+					}]),
+					..rule.diagnostic_at(span_conv(range))
+				});
+			}
+		}
 	}
 
-	fn diagnose_python_imports(&self, diagnostics: &mut Vec<Diagnostic>, contents: &str, root: Node) {
+	fn relies_on_inheritors(&self, model: ModelName) -> bool {
+		(self.index.models.get(&model)).is_some_and(|entry| entry.storage.relies_on_inheritors())
+	}
+
+	fn diagnose_python_imports(
+		&self,
+		diagnostics: &mut Vec<Diagnostic>,
+		contents: &str,
+		root: Node,
+		region: core::ops::Range<usize>,
+	) {
 		let query = PyImports::query();
 		let mut cursor = tree_sitter::QueryCursor::new();
+		cursor.set_byte_range(region);
 
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
@@ -434,12 +435,7 @@ impl Backend {
 
 				// Try to resolve the module path
 				if self.index.resolve_py_module(&full_module_path).is_none() {
-					diagnostics.push(Diagnostic {
-						range: span_conv(node.range()),
-						message: format!("Cannot resolve import '{name}'"),
-						severity: Some(DiagnosticSeverity::ERROR),
-						..Default::default()
-					});
+					diagnostics.push(Rule::UnresolvedImport(&name).diagnostic_at(span_conv(node.range())));
 				}
 			}
 		}
@@ -451,25 +447,15 @@ impl Backend {
 		contents: &str,
 		root: Node<'_>,
 		model: Option<&str>,
-		match_: &QueryMatch<'_, '_>,
 		mapped_range: std::ops::Range<usize>,
-		expect_field: bool,
+		site: MappedSite,
 	) {
 		let Some(Mapped {
 			mut needle,
 			model,
 			single_field,
 			mut range,
-		}) = self.gather_mapped(
-			root,
-			match_,
-			None,
-			mapped_range,
-			model,
-			contents,
-			false,
-			(!expect_field).then_some(true),
-		)
+		}) = self.gather_mapped(root, None, mapped_range, model, contents, false, site)
 		else {
 			return;
 		};
@@ -477,12 +463,7 @@ impl Backend {
 		if single_field {
 			if let Some(dot) = needle.find('.') {
 				let message_range = range.start.0 + dot..range.end.0;
-				diagnostics.push(Diagnostic {
-					range: rope_conv(message_range.map_unit(ByteOffset), rope),
-					severity: Some(DiagnosticSeverity::ERROR),
-					message: "Dotted access is not supported in this context".to_string(),
-					..Default::default()
-				});
+				diagnostics.push(Rule::DottedAccess.diagnostic_at(rope_conv(message_range.map_unit(ByteOffset), rope)));
 				needle = &needle[..dot];
 				range = (range.start.0..range.start.0 + dot).map_unit(ByteOffset);
 			}
@@ -490,12 +471,7 @@ impl Backend {
 			match (self.index.models).resolve_mapped(&mut model, &mut needle, Some(&mut range)) {
 				Ok(()) => {}
 				Err(ResolveMappedError::NonRelational) => {
-					diagnostics.push(Diagnostic {
-						range: rope_conv(range, rope),
-						severity: Some(DiagnosticSeverity::ERROR),
-						message: format!("`{needle}` is not a relational field"),
-						..Default::default()
-					});
+					diagnostics.push(Rule::NonRelational(needle).diagnostic_at(rope_conv(range, rope)));
 					return;
 				}
 			}
@@ -506,7 +482,7 @@ impl Backend {
 		}
 		let mut has_property = false;
 		if self.index.models.contains_key(&model) {
-			let Some(entry) = self.index.models.populate_properties(model.into(), &[]) else {
+			let Some(entry) = self.index.models.populate_properties(model.into(), None) else {
 				return;
 			};
 			static MAPPED_BUILTINS: phf::Set<&str> = phf::phf_set!(
@@ -521,30 +497,35 @@ impl Backend {
 				return;
 			}
 			if let Some(key) = _G(needle) {
-				if expect_field {
-					let Some(fields) = entry.fields.as_ref() else { return };
-					has_property = fields.contains_key(&key)
-				} else {
-					let Some(methods) = entry.methods.as_ref() else { return };
-					has_property = methods.contains_key(&key);
+				match site.expected_property_kind() {
+					PropertyKind::Field => {
+						let Some(fields) = entry.fields.as_ref() else { return };
+						has_property = fields.contains_key(&key)
+					}
+					PropertyKind::Method | PropertyKind::Property | PropertyKind::ClassAttribute => {
+						let Some(methods) = entry.methods.as_ref() else { return };
+						has_property = methods.contains_key(&key);
+					}
 				}
 			}
 		}
 		if !has_property {
-			diagnostics.push(Diagnostic {
-				range: rope_conv(range, rope),
-				severity: Some(DiagnosticSeverity::ERROR),
-				message: format!(
-					"Model `{}` has no {} `{needle}`",
-					_R(model),
-					if expect_field { "field" } else { "method" }
-				),
-				..Default::default()
-			});
+			let rule = Rule::UnknownMember {
+				model: _R(model),
+				kind: site.expected_property_kind(),
+				member: needle,
+			};
+			diagnostics.push(rule.diagnostic_at(rope_conv(range, rope)));
 		}
 	}
 
-	fn diagnose_manifest_dependencies(&self, diagnostics: &mut Vec<Diagnostic>, contents: &str, root: Node) {
+	fn diagnose_manifest_dependencies(
+		&self,
+		diagnostics: &mut Vec<Diagnostic>,
+		contents: &str,
+		root: Node,
+		region: core::ops::Range<usize>,
+	) {
 		use ts_macros::query;
 
 		query! {
@@ -564,6 +545,7 @@ impl Backend {
 		let all_available_modules = self.index.get_all_available_modules();
 
 		let mut cursor = QueryCursor::new();
+		cursor.set_byte_range(region);
 		let mut captures = cursor.captures(ManifestDepsQuery::query(), root, contents.as_bytes());
 
 		while let Some((match_, idx)) = captures.next() {
@@ -591,12 +573,7 @@ impl Backend {
 						range.start_point.column += 2; // Skip quote and following space
 						range.end_point.column -= 1;
 
-						diagnostics.push(Diagnostic {
-							range: span_conv(range),
-							severity: Some(DiagnosticSeverity::ERROR),
-							message: format!("Module '{dep_name}' is not available in your path"),
-							..Default::default()
-						});
+						diagnostics.push(Rule::UnavailableModule(dep_name).diagnostic_at(span_conv(range)));
 					}
 				}
 				None => {}
@@ -604,11 +581,9 @@ impl Backend {
 		}
 	}
 
-	/// Build related information for auto_install module diagnostics
-	fn build_auto_install_related_info(
+	fn stranded_bridge_hints(
 		&self,
 		module_name: crate::index::ModuleName,
-		_missing_deps_with_chains: &[(crate::index::ModuleName, Vec<crate::index::ModuleName>)],
 		model_name: ModelName,
 		attr_name: &str,
 		current_path: &str,
@@ -683,11 +658,6 @@ impl Backend {
 			});
 		}
 
-		debug!("Total related information entries: {}", related_info.len());
-		for (i, info) in related_info.iter().enumerate() {
-			debug!("  {}. {}", i + 1, info.message);
-		}
-
 		(!related_info.is_empty()).then_some(related_info)
 	}
 
@@ -726,7 +696,6 @@ impl Backend {
 	fn find_manifest_depends_location(&self, current_path: &str) -> Option<Location> {
 		use tree_sitter::Parser;
 		use ts_macros::query;
-		tracing::warn!("find_manifest_depends_location called with path: {}", current_path);
 
 		// Define a simple query for finding the depends list
 		query! {
@@ -742,7 +711,6 @@ impl Backend {
 
 		let path_buf = std::path::PathBuf::from(current_path);
 		if let Some(current_module) = self.index.find_module_of(&path_buf) {
-			tracing::warn!("Found module: {:?}", current_module);
 			// Find the module's manifest
 			for root_entry in self.index.roots.iter() {
 				let (root_path, modules) = root_entry.pair();
@@ -750,7 +718,6 @@ impl Backend {
 					let mut manifest_path = root_path.clone();
 					manifest_path.push(module_entry.path.as_str());
 					manifest_path.push("__manifest__.py");
-					tracing::warn!("Manifest path: {:?}, exists: {}", manifest_path, manifest_path.exists());
 
 					if let Ok(contents) = crate::test_utils::fs::read_to_string(&manifest_path) {
 						let uri = Uri::from_file_path(&manifest_path).unwrap();
@@ -841,5 +808,79 @@ impl Backend {
 			}
 		}
 		None
+	}
+}
+
+fn mapped_ids_span(argument: Node, contents: &str) -> Option<tree_sitter::Range> {
+	let arguments = argument
+		.parent()
+		.filter(|arguments| arguments.named_child_count() == 1)?;
+	let method = (arguments.parent()?.child_by_field_name("function")?).child_by_field_name("attribute")?;
+	if &contents[method.byte_range()] != "mapped" || &contents[argument.byte_range().shrink(1)] != "id" {
+		return None;
+	}
+	Some(tree_sitter::Range {
+		start_byte: method.start_byte(),
+		end_byte: arguments.end_byte(),
+		start_point: method.start_position(),
+		end_point: arguments.end_position(),
+	})
+}
+
+enum ModelMention<'tree> {
+	EnvSubscript,
+	Comodel(Node<'tree>),
+	Declaration,
+}
+
+fn model_mention<'tree>(model: Node<'tree>, match_: &QueryMatch<'_, 'tree>) -> ModelMention<'tree> {
+	if model.parent().is_some_and(|parent| parent.kind() == "subscript") {
+		return ModelMention::EnvSubscript;
+	}
+	match match_.nodes_for_capture_index(PyCompletions::FieldType as _).next() {
+		Some(field_type) => ModelMention::Comodel(field_type),
+		None => ModelMention::Declaration,
+	}
+}
+
+fn top_level_range_of(top_level_ranges: &[core::ops::Range<usize>], offset: usize) -> Option<core::ops::Range<usize>> {
+	let index = top_level_ranges
+		.binary_search_by(|range| {
+			if offset < range.start {
+				Ordering::Greater
+			} else if offset > range.end {
+				Ordering::Less
+			} else {
+				Ordering::Equal
+			}
+		})
+		.ok()?;
+	Some(top_level_ranges[index].clone())
+}
+
+fn damaged_region(root: Node, zone: core::ops::Range<usize>) -> core::ops::Range<usize> {
+	let first = top_level_stmt(root, zone.start);
+	let last = top_level_stmt(root, zone.end);
+	if let (Some(first), Some(last)) = (first, last)
+		&& first.id() == last.id()
+		&& let Some(body) = class_body(first)
+		&& let Some(first_member) = top_level_stmt(body, zone.start)
+		&& let Some(last_member) = top_level_stmt(body, zone.end)
+	{
+		return first_member.start_byte()..last_member.end_byte();
+	}
+	let start = first.map_or(zone.start, |stmt| stmt.start_byte());
+	let end = last.map_or(zone.end, |stmt| stmt.end_byte());
+	start..end
+}
+
+fn class_body(statement: Node) -> Option<Node> {
+	let class = match statement.kind() {
+		"decorated_definition" => statement.child_by_field_name("definition")?,
+		_ => statement,
+	};
+	match class.kind() {
+		"class_definition" => class.child_by_field_name("body"),
+		_ => None,
 	}
 }

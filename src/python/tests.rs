@@ -26,20 +26,28 @@ class Foo(models.Model):
 		...
 
 	html = fields.Html(related='asd', foo=123, help='asdf')
+	LIMIT: int = 3
+	BARE: int
 "#;
 	let ast = parser.parse(&contents[..], None).unwrap();
 	let query = ModelProperties::query();
 	let mut cursor = QueryCursor::new();
 	let expected: &[&[&str]] = &[
+		&["foo"],
 		&["foo", "fields", "Char", "'asd'", "help", "'asd'"],
+		&["bar"],
 		&["bar", "fields", "Many2one", "comodel_name", "'asd'", "help", "'asd'"],
 		&["def foobs(self):\n\t\t...", "foobs"],
+		&["haha"],
 		&["haha", "fields", "Many2many", "'asd'"],
+		&["what"],
 		&["what", "fields", "What"],
 		&["def passer(self):\n\t\t...", "passer"],
+		&["html"],
 		&[
 			"html", "fields", "Html", "related", "'asd'", "foo", "123", "help", "'asdf'",
 		],
+		&["LIMIT"],
 	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
@@ -69,8 +77,10 @@ foo = fields.Char()
 	let mut cursor = QueryCursor::new();
 	let expected = vec![
 		(0, vec!["env", "ref", "'ref'"]),
+		(3, vec!["self.env", "'ref'"]),
 		(1, vec!["env", "'model'"]),
 		(0, vec!["request", "render", "'template'"]),
+		(3, vec!["request", "'template'"]),
 	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
@@ -152,12 +162,10 @@ class Foo(models.AbstractModel):
 			(None, "domain"),
 		],
 		// api.constrains('mapped', 'meh')
-		&[(None, "api"), (None, "constrains"), (None, "'mapped'")],
-		&[(None, "api"), (None, "constrains"), (None, "'meh'")],
-		// scope detection with no .depends
-		// note that it goes later
-		&[(None, "self.sudo()"), (None, "mapped"), (None, "'ha.ha'")],
-		&[(None, "api.constrains('mapped', 'meh')"), (None, "<scope>")],
+		&[(None, "api"), (None, "'mapped'")],
+		&[(None, "api"), (None, "'meh'")],
+		&[(None, "<scope>")],
+		&[(None, "self.sudo()"), (None, "'ha.ha'")],
 		&[
 			(Some(PyCompletions::Prop), "foo"),
 			(None, "fields"),
@@ -165,16 +173,10 @@ class Foo(models.AbstractModel):
 		],
 		// scope detection with both .depends and non-.depends
 		// first, each of the original MAPPED rules are triggered
-		&[(None, "api"), (None, "depends"), (None, "'mapped2'")],
-		&[(None, "api"), (None, "depends"), (None, "'mapped3'")],
-		&[
-			(None, "api"),
-			(None, "depends"),
-			(None, "'mapped2'"),
-			(None, "'mapped3'"),
-			(None, "<scope>"),
-		],
-		// no decorators
+		&[(None, "api"), (None, "'uid'")],
+		&[(None, "api"), (None, "'mapped2'")],
+		&[(None, "api"), (None, "'mapped3'")],
+		&[(None, "<scope>")],
 		&[(None, "<scope>")],
 	];
 	let actual = cursor
@@ -207,7 +209,13 @@ icp.set_param('other.key', '1')
 	let ast = parser.parse(&contents[..], None).unwrap();
 	let query = PyCompletions::query();
 	let mut cursor = QueryCursor::new();
-	let expected: &[&[&str]] = &[&["get_param", "'some.key'"], &["set_param", "'other.key'"]];
+	let expected: &[&[&str]] = &[
+		&["icp.sudo()", "'some.key'"],
+		&["get_param", "'some.key'"],
+		&["icp", "'other.key'"],
+		&["set_param", "'other.key'"],
+		&["icp", "'1'"],
+	];
 	let actual = cursor
 		.matches(query, ast.root_node(), &contents[..])
 		.map(|match_| {
@@ -228,7 +236,7 @@ fn test_attribute_node_at_offset() {
 	let contents = "foo.mapped(lambda f: f.bar)";
 	let offset = contents.find("bar").unwrap();
 	let ast = parser.parse(contents, None).unwrap();
-	let (object, field, range) = Backend::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
+	let (object, field, range) = BackendInner::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
 	assert_eq!(&contents[object.byte_range()], "f");
 	assert_eq!(field, "bar");
 	assert_eq!(&contents[range], "bar");
@@ -241,7 +249,7 @@ fn test_attribute_at_offset_2() {
 	let contents = "super().powerful()";
 	let offset = contents.find("powerful").unwrap();
 	let ast = parser.parse(contents, None).unwrap();
-	let (object, field, range) = Backend::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
+	let (object, field, range) = BackendInner::attribute_node_at_offset(offset, ast.root_node(), contents).unwrap();
 	assert_eq!(&contents[object.byte_range()], "super()");
 	assert_eq!(field, "powerful");
 	assert_eq!(&contents[range], "powerful");
@@ -572,4 +580,181 @@ fn test_extract_comodel_name() {
 		}
 	}
 	assert_eq!(matched, 2);
+}
+
+#[test]
+fn inlay_hints_name_only_what_the_value_hides() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+	use tower_lsp_server::ls_types::InlayHintKind;
+
+	let py: &'static str = r#"
+class Line(models.Model):
+    _name = 'sale.order.line'
+    price = fields.Float()
+
+class Order(models.Model):
+    _name = 'sale.order'
+    order_line = fields.One2many('sale.order.line')
+
+    def check(self):
+        first = self.order_line[0]
+        for line in self.order_line:
+            pass
+        partner = self.env['sale.order.line']
+        total: int = 1
+        left, right = self.order_line, 2
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let actual = hints
+		.into_iter()
+		.map(|(ByteOffset(at), _, label)| (&py[..at], label))
+		.map(|(before, label)| (before.rsplit_once('\n').unwrap().1.trim().to_string(), label))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		actual,
+		vec![
+			("first".to_string(), r#": Model["sale.order.line"]"#.to_string()),
+			("for line".to_string(), r#": Model["sale.order.line"]"#.to_string()),
+		]
+	);
+
+	let loop_ = py.find("for line").unwrap();
+	let narrowed = index.python_inlay_hints(ast.root_node(), py, (loop_..loop_ + 8).map_unit(ByteOffset));
+	assert_eq!(
+		narrowed,
+		vec![(
+			ByteOffset(py.find("line in").unwrap() + 4),
+			InlayHintKind::TYPE,
+			r#": Model["sale.order.line"]"#.to_string()
+		)]
+	);
+}
+
+#[test]
+fn inlay_hints_reach_every_receiver_bound_to_a_model() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+
+	let py: &'static str = r#"
+class Line(models.Model):
+    _name = 'sale.order.line'
+
+class Order(models.Model):
+    _name = 'sale.order'
+    order_line = fields.One2many('sale.order.line')
+
+    def plain(self):
+        bound_plain = self.order_line
+
+    @api.model
+    def decorated(self):
+        bound_decorated = self.order_line
+
+    @staticmethod
+    def detached(records):
+        bound_detached = records.order_line
+
+    def outer(self):
+        def nested():
+            bound_nested = self.order_line
+
+    def renamed(rec):
+        bound_renamed = rec.order_line
+
+class Plain:
+    def method(self):
+        bound_plain_class = self.order_line
+
+def freestanding(order):
+    bound_freestanding = order.order_line
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let hinted = hints
+		.into_iter()
+		.map(|(ByteOffset(at), _, _)| py[..at].rsplit_once(' ').unwrap().1.to_string())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		hinted,
+		vec!["bound_plain", "bound_decorated", "bound_nested", "bound_renamed"]
+	);
+}
+
+#[test]
+fn argument_hints_name_the_positionals_a_model_method_declares() {
+	use crate::index::Index;
+	use crate::test_utils::index::index_models_with_properties;
+	use crate::utils::{ByteOffset, RangeExt};
+	use tower_lsp_server::ls_types::InlayHintKind;
+
+	let py: &'static str = r#"
+class Order(models.Model):
+    _name = 'sale.order'
+
+    def plain(self, alpha, beta):
+        pass
+
+    def defaulted(self, alpha, beta=3):
+        pass
+
+    def variadic(self, alpha, *rest):
+        pass
+
+    def nothing(self):
+        pass
+
+    def caller(self):
+        self.plain(1, 2)
+        self.plain(alpha, 2)
+        self.plain(1, beta=2)
+        self.defaulted(1, 2)
+        self.variadic(1, 2, 3)
+        self.nothing()
+        self.plain(*args)
+        len('abc')
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let ast = parser.parse(py, None).unwrap();
+	let hints = index.python_inlay_hints(ast.root_node(), py, (0..py.len()).map_unit(ByteOffset));
+
+	let named = hints
+		.into_iter()
+		.map(|(ByteOffset(at), kind, label)| {
+			assert_eq!(kind, InlayHintKind::PARAMETER);
+			let call = py[..at].rsplit_once('\n').unwrap().1.trim().to_string();
+			(call, label)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(
+		named,
+		vec![
+			("self.plain(".to_string(), "alpha:".to_string()),
+			("self.plain(1,".to_string(), "beta:".to_string()),
+			("self.plain(alpha,".to_string(), "beta:".to_string()),
+			("self.plain(".to_string(), "alpha:".to_string()),
+			("self.defaulted(".to_string(), "alpha:".to_string()),
+			("self.defaulted(1,".to_string(), "beta:".to_string()),
+			("self.variadic(".to_string(), "alpha:".to_string()),
+		]
+	);
 }

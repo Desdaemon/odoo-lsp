@@ -6,6 +6,7 @@ class first(Model):
     def action_test(self):
         self.mapped("second_id")
         #            ^complete second_id
+       #^mapped
         self.mapped("second_id.name")
         #                      ^complete name
         self.mapped("second_id.dont_exist")

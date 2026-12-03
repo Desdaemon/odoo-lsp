@@ -11,14 +11,15 @@ use tower_lsp_server::ls_types::*;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::xml::add_xml_snippets;
-use crate::{GITVER, NAME, VERSION, await_did_open_document, format_loc, loc};
+use crate::{GITVER, NAME, VERSION, await_did_open_document, loc};
 
 use crate::backend::{Backend, Document, Language, Text};
 use crate::index::{_G, _R};
-use crate::{backend, some, utils::*};
+use crate::utils::with_entry_mut;
+use crate::{backend, some};
 
 impl LanguageServer for Backend {
-	#[instrument(skip_all, fields(params), ret)]
+	#[instrument(skip_all, fields(params), ret(level = "debug"))]
 	async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
 		self.init_workspaces(&params);
 
@@ -106,6 +107,7 @@ impl LanguageServer for Backend {
 						label_details_support: Some(true),
 					}),
 				}),
+				inlay_hint_provider: Some(OneOf::Left(true)),
 				signature_help_provider: Some(SignatureHelpOptions {
 					trigger_characters: Some(['('].iter().map(char::to_string).collect()),
 					retrigger_characters: Some([','].iter().map(char::to_string).collect()),
@@ -126,7 +128,7 @@ impl LanguageServer for Backend {
 	async fn shutdown(&self) -> Result<()> {
 		Ok(())
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_close(&self, params: DidCloseTextDocumentParams) {
 		let path = params.text_document.uri.path().as_str();
 		await_did_open_document!(self, path);
@@ -141,7 +143,7 @@ impl LanguageServer for Backend {
 			.publish_diagnostics(params.text_document.uri, vec![], None)
 			.await;
 	}
-	#[instrument(skip_all, ret)]
+	#[instrument(skip_all, ret(level = "debug"))]
 	async fn initialized(&self, _: InitializedParams) {
 		let mut registrations = vec![];
 		if self.capabilities.can_notify_changed_config.load(Relaxed) {
@@ -157,10 +159,16 @@ impl LanguageServer for Backend {
 				method: notification::DidChangeWatchedFiles::METHOD.to_string(),
 				register_options: Some(
 					serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
-						watchers: vec![FileSystemWatcher {
-							glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
-							kind: Some(WatchKind::Create | WatchKind::Change),
-						}],
+						watchers: vec![
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
+								kind: Some(WatchKind::Create | WatchKind::Change),
+							},
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/*.py".to_string()),
+								kind: Some(WatchKind::Create | WatchKind::Change),
+							},
+						],
 					})
 					.unwrap(),
 				),
@@ -185,15 +193,12 @@ impl LanguageServer for Backend {
 				error!("could not add root {}:\n{err}", ws.display());
 			}
 		}
+		self.index.index_importable_names();
 	}
-	#[instrument(skip_all, ret, fields(uri=params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri=params.text_document.uri.as_str()))]
 	async fn did_open(&self, params: DidOpenTextDocumentParams) {
-		// NB: fixes a race condition where completions are requested even before
-		// did_open had a chance to put in a blocker for the document, leading to
-		// flaky tests and the first completion request yielding nothing (super minor issue).
-		// `block_wait` acquires atomically — a plain `wait().await` + `block()` races
-		// with other concurrent `did_open`s and panics in `block`, killing the service.
-		let _blocker = self.root_setup.acquire(loc!()).await;
+		// Held until this document has a blocker of its own, so no request reads it as ready.
+		let root_gate = self.root_setup.acquire(loc!()).await;
 
 		let file_path = params.text_document.uri.to_file_path().unwrap();
 		let file_path_str = file_path.to_str().unwrap();
@@ -229,11 +234,13 @@ impl LanguageServer for Backend {
 			);
 		}
 
-		let rope = Rope::from_str(&params.text_document.text);
-		self.documents.insert(
-			params.text_document.uri.path().as_str().to_string(),
-			Document::new(rope.clone()),
-		);
+		let document = Document::new(Rope::from_str(&params.text_document.text));
+		let document_setup = document.setup.clone();
+		self.documents
+			.insert(params.text_document.uri.path().as_str().to_string(), document);
+
+		let _document_blocker = document_setup.acquire(loc!()).await;
+		drop(root_gate);
 
 		self.index.add_root_for_file(&file_path).await;
 
@@ -253,7 +260,7 @@ impl LanguageServer for Backend {
 			tokio::spawn(progress.finish());
 		}
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
 		self.root_setup.wait(loc!()).await;
 		if let [single] = params.content_changes.as_mut_slice()
@@ -274,34 +281,14 @@ impl LanguageServer for Backend {
 			return;
 		}
 
-		let old_rope;
 		let path = params.text_document.uri.path().as_str();
-		{
-			await_did_open_document!(self, path);
-			let mut document = self
-				.documents
-				.try_get_mut(params.text_document.uri.path().as_str())
-				.expect(format_loc!("deadlock"))
-				.expect("Did not build a document");
-			old_rope = document.rope.clone();
-			// Update the rope
-			// TODO: Refactor into method
-			// Per the spec (https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_didChange),
-			// deltas are applied SEQUENTIALLY so we don't have to do any extra processing.
-			for change in &params.content_changes {
-				if change.range.is_none() && change.range_length.is_none() {
-					document.rope = ropey::Rope::from_str(&change.text);
-				} else {
-					let range = change.range.expect("LSP change event must have a range");
-					let range: CharRange = rope_conv(range, document.rope.slice(..));
-					let rope = &mut document.rope;
-					rope.remove(range.erase());
-					if !change.text.is_empty() {
-						rope.insert(range.start.0, &change.text);
-					}
-				}
-			}
-		}
+		await_did_open_document!(self, path);
+		let old_rope = with_entry_mut(&self.documents, path, |document| {
+			let old_rope = document.rope.clone();
+			document.apply_content_changes(&params.text_document.uri, &params.content_changes);
+			old_rope
+		})
+		.expect("Did not build a document");
 		_ = self
 			.on_change(backend::TextDocumentItem {
 				uri: params.text_document.uri,
@@ -314,7 +301,7 @@ impl LanguageServer for Backend {
 			.await
 			.inspect_err(|err| warn!("{err}"));
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn did_save(&self, params: DidSaveTextDocumentParams) {
 		self.root_setup.wait(loc!()).await;
 		_ = self.did_save_impl(params).await.inspect_err(|err| warn!("{err}"));
@@ -354,7 +341,7 @@ impl LanguageServer for Backend {
 			.flatten();
 		Ok(location.map(GotoDefinitionResponse::Scalar))
 	}
-	#[instrument(skip_all, ret, fields(path))]
+	#[instrument(skip_all, ret(level = "debug"), fields(path))]
 	async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
 		self.root_setup.wait(loc!()).await;
 
@@ -395,8 +382,11 @@ impl LanguageServer for Backend {
 
 		let path = uri.path().as_str();
 		await_did_open_document!(self, path);
-		let module_key = some!(self.index.find_module_of(&some!(uri.to_file_path())));
-		self.index.load_modules_dependent_on(module_key).await;
+		if let Some(file_path) = uri.to_file_path()
+			&& let Some(module_key) = self.index.find_module_of(&file_path)
+		{
+			self.index.load_modules_dependent_on(module_key).await;
+		}
 		let rope = {
 			let Some(document) = self.documents.get(uri.path().as_str()) else {
 				debug!("Bug: did not build a document for {}", uri.path().as_str());
@@ -477,12 +467,9 @@ impl LanguageServer for Backend {
 					let Some(model) = _G(&completion.label) else {
 						break 'resolve;
 					};
-					let Some(mut entry) = self.index.models.try_get_mut(&model).expect(format_loc!("deadlock")) else {
+					let Some(entry) = self.index.models.resolve_details(model.into()) else {
 						break 'resolve;
 					};
-					if let Err(err) = entry.resolve_details() {
-						error!("resolving details: {err}");
-					}
 					completion.documentation = Some(Documentation::MarkupContent(MarkupContent {
 						kind: MarkupKind::Markdown,
 						value: self.index.model_docstring(&entry, None, None),
@@ -501,6 +488,9 @@ impl LanguageServer for Backend {
 	}
 	#[instrument(skip_all, fields(uri = params.text_document_position_params.text_document.uri.as_str()))]
 	async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+		self.root_setup.wait(loc!()).await;
+		let path = params.text_document_position_params.text_document.uri.path().as_str();
+		await_did_open_document!(self, path);
 		match self.python_signature_help(params) {
 			Ok(ret) => Ok(ret),
 			Err(err) => {
@@ -515,16 +505,9 @@ impl LanguageServer for Backend {
 
 		let uri = &params.text_document_position_params.text_document.uri;
 		let path = uri.path().as_str();
-		if let Some(document) = self.documents.get_blocking(path, loc!()).await
-			&& document.setup.should_wait()
-		{
-			return Ok(Some(Hover {
-				contents: HoverContents::Scalar(MarkedString::String("Loading...".to_string())),
-				range: None,
-			}));
-		}
+		await_did_open_document!(self, path);
 
-		let document = some!(self.documents.get(uri.path().as_str()));
+		let document = some!(self.documents.get(path));
 		let (_, ext) = some!(uri.path().as_str().rsplit_once('.'));
 		let rope = document.rope.slice(..);
 		let hover = match ext {
@@ -538,6 +521,26 @@ impl LanguageServer for Backend {
 		};
 		match hover {
 			Ok(ret) => Ok(ret),
+			Err(err) => {
+				error!("{err}");
+				Ok(None)
+			}
+		}
+	}
+	#[instrument(skip_all)]
+	async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+		self.root_setup.wait(loc!()).await;
+
+		let path = params.text_document.uri.path().as_str();
+		if !path.ends_with(".py") {
+			return Ok(None);
+		}
+		await_did_open_document!(self, path);
+
+		let document = some!(self.documents.get(path));
+		let rope = document.rope.slice(..);
+		match self.python_inlay_hints(params, rope) {
+			Ok(hints) => Ok(hints),
 			Err(err) => {
 				error!("{err}");
 				Ok(None)
@@ -609,6 +612,11 @@ impl LanguageServer for Backend {
 	async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
 		for FileEvent { uri, .. } in params.changes {
 			let Some(file_path) = uri.to_file_path() else { continue };
+			if file_path.extension().is_some_and(|extension| extension == "py") {
+				self.root_setup.wait(loc!()).await;
+				_ = self.did_change_python_on_disk(&uri).inspect_err(|err| warn!("{err}"));
+				continue;
+			}
 			let Some(".odoo_lsp") = file_path.file_stem().and_then(|ostr| ostr.to_str()) else {
 				continue;
 			};
@@ -717,19 +725,8 @@ impl LanguageServer for Backend {
 		await_did_open_document!(self, path);
 
 		let mut diagnostics = vec![];
-		if let Some((_, "py")) = path.rsplit_once('.')
-			&& let Some(mut document) = self.documents.try_get_mut(path).expect(format_loc!("deadlock"))
-		{
-			let damage_zone = document.damage_zone.take();
-			let rope = document.rope.clone();
-			let file_path = params.text_document.uri.to_file_path().unwrap();
-			self.diagnose_python(
-				file_path.to_str().unwrap(),
-				rope.slice(..),
-				damage_zone,
-				&mut document.diagnostics_cache,
-			);
-			diagnostics.clone_from(&document.diagnostics_cache);
+		if let Some((_, "py")) = path.rsplit_once('.') {
+			diagnostics = self.refresh_python_diagnostics(&params.text_document.uri);
 		} else if let Some((_, "xml")) = path.rsplit_once('.')
 			&& let Some(document) = self.documents.get(path)
 			&& let Some(file_path) = params.text_document.uri.to_file_path()
@@ -747,7 +744,7 @@ impl LanguageServer for Backend {
 			},
 		)))
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
+	#[instrument(skip_all, ret(level = "debug"), fields(uri = params.text_document.uri.as_str()))]
 	async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
 		if self.root_setup.should_wait() {
 			return Ok(None);
@@ -774,7 +771,7 @@ impl LanguageServer for Backend {
 			_ => unreachable!(),
 		}
 	}
-	#[instrument(skip_all, ret)]
+	#[instrument(skip_all, ret(level = "debug"))]
 	async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
 		if self.root_setup.should_wait() {
 			return Ok(None);

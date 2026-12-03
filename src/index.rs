@@ -4,23 +4,26 @@ use mini_moka::sync::Cache;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 use derive_more::Deref;
 use globwalk::FileType;
-use ignore::Match;
-use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
+use python_stubs::{ModuleMounts, Stubs};
 use smart_default::SmartDefault;
+use tokio::sync::watch;
 use tower_lsp_server::{Client, ls_types::*};
 use xmlparser::{Token, Tokenizer};
 
 use crate::prelude::*;
 
+const ODOO_ADDONS: &str = "odoo.addons";
+
+use crate::analyze::{MixinDefinition, MixinGap, Series, series_of_release};
 pub use crate::component::{Component, ComponentName};
-use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelType};
+use crate::model::{BASE_MODEL, Model, ModelIndex, ModelLocation, ModelName, ModelType, Storage};
 use crate::record::{Record, RecordMetadata};
 use crate::template::{NewTemplate, gather_templates};
 pub use crate::template::{Template, TemplateName};
@@ -74,15 +77,23 @@ pub struct Index {
 	/// ir.config_parameter key -> definition sites (XML records, config_parameter= kwargs, set_param() calls)
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub config_parameters: DashMap<ImStr, Vec<MinLoc>>,
-	/// Tracks auto_install modules that couldn't be loaded due to missing dependencies
-	/// Maps module_name -> list of missing dependencies with their dependency chains
-	#[default(_code = "DashMap::with_shard_amount(4)")]
-	pub unloaded_auto_install: DashMap<ModuleName, Vec<(ModuleName, Vec<ModuleName>)>>,
 	/// Cache for transitive dependencies to avoid recalculation
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) extended_models_cache: DashMap<ModuleName, Arc<HashSet<ImStr>>>,
+	pub(crate) stranded_bridges_cache: std::sync::RwLock<Option<Arc<[ModuleName]>>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) mixin_gaps_cache: DashMap<(ModelName, Spur), Arc<[MixinGap]>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) mixin_definitions_cache: DashMap<(PathSymbol, usize), Arc<MixinDefinition>>,
 	#[default(_code = "Cache::new(16)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) loading_modules: DashMap<ModuleName, watch::Receiver<()>>,
+	pub stubs: OnceLock<Arc<Stubs>>,
+	pub addon_packages: Arc<ModuleMounts>,
+	pub(crate) odoo_series: OnceLock<Series>,
 }
 
 pub struct AstCacheItem {
@@ -137,52 +148,83 @@ impl Index {
 			if model.ancestors.len() != before {
 				model.fields = None;
 				model.methods = None;
+				model.class_attributes = None;
 			}
 		}
 	}
-	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret)]
+	pub fn install_stubs(&self, interpreter: python_stubs::Interpreter) {
+		let stubs = Arc::new(Stubs::new(interpreter, self.addon_packages.clone()));
+		for root in self.roots.iter() {
+			stubs.add_workspace_root(root.key());
+		}
+		_ = self.stubs.set(stubs);
+		self.detect_odoo_series();
+	}
+	pub fn odoo_series(&self) -> Option<Series> {
+		self.odoo_series.get().copied()
+	}
+	pub(crate) fn detect_odoo_series(&self) {
+		if self.odoo_series.get().is_some() {
+			return;
+		}
+		let detected = (self.stubs.get())
+			.and_then(|stubs| stubs.resolve_module("odoo.release"))
+			.and_then(|release| std::fs::read_to_string(release).ok())
+			.and_then(|source| series_of_release(&source));
+		let Some(series) = detected else {
+			return;
+		};
+		info!("Detected Odoo {series:?}");
+		_ = self.odoo_series.set(series);
+	}
+	pub fn index_importable_names(&self) {
+		let Some(stubs) = self
+			.stubs
+			.get()
+			.cloned()
+			.filter(|stubs| stubs.exported_names().is_none())
+		else {
+			return;
+		};
+		let interpreter = stubs.interpreter();
+		if !python_stubs::has_tabulated_exports(interpreter.version, &interpreter.platform) {
+			info!(
+				"No precomputed export table for Python {}.{} on {}; parsing typeshed instead",
+				interpreter.version.0, interpreter.version.1, interpreter.platform
+			);
+		}
+		stubs.index_stdlib_names();
+		std::thread::spawn(move || {
+			let started = std::time::Instant::now();
+			let indexed = stubs.index_installed_names();
+			info!(
+				"Indexed {} importable modules in {:?}",
+				indexed.module_count(),
+				started.elapsed()
+			);
+		});
+	}
+	#[tracing::instrument(skip_all, fields(root=format!("{}", root.display())), ret(level = "debug"))]
 	pub async fn add_root(&self, root: &Path, client: Option<Client>) -> anyhow::Result<()> {
 		if self.roots.contains_key(root) {
 			return Ok(());
 		}
+		if let Some(stubs) = self.stubs.get() {
+			stubs.add_workspace_root(root);
+			self.detect_odoo_series();
+		}
 
-		let manifests = ok!(
-			globwalk::glob_builder(root.join("**/__manifest__.py").to_string_lossy())
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build(),
-			"Could not glob into {:?}",
-			root
-		);
-		let mut gitignore = ignore::gitignore::GitignoreBuilder::new(root);
-		gitignore
-			.add(".gitignore")
-			.inspect(|err| warn!("error adding {root:?}/.gitignore: {err:?}"));
-		let gitignore = gitignore
+		let manifests = ignore::WalkBuilder::new(root)
+			.follow_links(true)
+			.require_git(false)
 			.build()
-			.inspect_err(|err| warn!("gitignore error for {root:?}: {err:?}"))
-			.ok();
+			.filter_map(Result::ok)
+			.filter(|entry| entry.file_name() == "__manifest__.py");
 
 		for manifest in manifests {
-			let Ok(manifest) = manifest else { continue };
 			let Some(module_dir) = manifest.path().parent() else {
 				continue;
 			};
-			fn matched_top_to_bottom(gitignore: &Gitignore, path: &Path) -> bool {
-				let ancestors = path.ancestors().collect::<Vec<_>>();
-				for ancestor in ancestors.into_iter().rev() {
-					if let Match::Ignore(_) = gitignore.matched(ancestor, true) {
-						return true;
-					}
-				}
-				false
-			}
-			if let Some(true) = gitignore
-				.as_ref()
-				.map(|g| matched_top_to_bottom(g, module_dir.strip_prefix(root).unwrap()))
-			{
-				continue;
-			}
 			let module_name = module_dir.file_name().unwrap().to_string_lossy().to_string();
 			let module_key = _I(&module_name);
 			let module_path = ok!(
@@ -213,6 +255,8 @@ impl Index {
 						loaded_dependents: Default::default(),
 					};
 					entry.insert(module);
+					self.addon_packages
+						.mount(&format!("{ODOO_ADDONS}.{module_name}"), module_dir.to_path_buf());
 				}
 				std::collections::hash_map::Entry::Occupied(preexisting) => {
 					if let (Some(client), "base") = (client.clone(), module_name.as_str()) {
@@ -230,19 +274,15 @@ impl Index {
 		// Add implicit base dependencies to all modules
 		self.add_implicit_base_dependencies();
 
-		// Clear transitive dependencies cache since modules have been added/modified
 		self.transitive_deps_cache.clear();
-
-		// After adding all modules in the root, check for auto_install modules with unsatisfied dependencies
-		// We pass an empty set because no modules are loaded yet, this will identify all auto_install
-		// modules and track those with missing dependencies
-		debug!("Checking for auto_install modules after adding root");
-		let auto_install_check = self.find_auto_install_modules(&HashSet::new());
-		debug!("Found {} auto_install modules to check", auto_install_check.len());
+		*self
+			.stranded_bridges_cache
+			.write()
+			.expect(format_loc!("stranded bridges lock poisoned")) = None;
 
 		Ok(())
 	}
-	#[instrument(skip(self), ret)]
+	#[instrument(skip(self), ret(level = "debug"))]
 	pub async fn add_root_for_file(&self, path: &Path) {
 		if self.find_module_of(path).is_some() {
 			return;
@@ -265,8 +305,8 @@ impl Index {
 			path = path_.parent();
 		}
 	}
-	#[instrument(skip_all, ret, fields(path = path.display().to_string()))]
-	pub(crate) async fn load_modules_for_document(&self, path: &Path) -> Option<()> {
+	#[instrument(skip_all, ret(level = "debug"), fields(path = path.display().to_string()))]
+	pub async fn load_modules_for_document(&self, path: &Path) -> Option<()> {
 		let module_name = self.find_module_of(path)?;
 
 		self.load_module(module_name).await
@@ -328,38 +368,6 @@ impl Index {
 		self.find_module_of(&location)
 	}
 
-	/// Find the dependency chain from source module to target module
-	/// Returns None if no path exists, or Some(path) where path includes both source and target
-	fn find_dependency_chain(&self, source: ModuleName, target: ModuleName) -> Option<Vec<ModuleName>> {
-		let mut visited = HashSet::new();
-		let mut stack = vec![(source, vec![source])];
-
-		while let Some((current, path)) = stack.pop() {
-			if current == target {
-				return Some(path);
-			}
-
-			if !visited.insert(current) {
-				continue;
-			}
-
-			// Find the module in any root
-			for root in self.roots.iter() {
-				if let Some(module_entry) = root.get(&current) {
-					for &dep in module_entry.dependencies.iter() {
-						if !visited.contains(&dep) {
-							let mut new_path = path.clone();
-							new_path.push(dep);
-							stack.push((dep, new_path));
-						}
-					}
-					break;
-				}
-			}
-		}
-
-		None
-	}
 	/// Get all modules that are physically present in the filesystem
 	pub fn get_all_available_modules(&self) -> HashSet<ModuleName> {
 		let mut modules = HashSet::new();
@@ -404,172 +412,87 @@ impl Index {
 		}
 	}
 
-	/// Find all auto_install modules whose dependencies are satisfied by the given set of modules
-	fn find_auto_install_modules(&self, loaded_modules: &HashSet<ModuleName>) -> Vec<ModuleName> {
-		let mut auto_install_modules = Vec::new();
-
-		// Get all available modules (not just loaded ones)
-		let all_available_modules = self.get_all_available_modules();
-
+	fn installable_bridges(&self) -> Vec<ModuleName> {
+		let is_loaded = |module: &ModuleName| {
+			(self.roots.iter()).any(|root| root.get(module).is_some_and(|entry| entry.loaded.load(Relaxed)))
+		};
+		let mut bridges = vec![];
 		for root in self.roots.iter() {
-			debug!("Checking root: {:?}", root.key());
-			for (&module_key, module_entry) in root.iter() {
-				debug!(
-					"Checking module: {} auto_install={}",
-					_R(module_key),
-					module_entry.auto_install
-				);
-				if module_entry.auto_install && !loaded_modules.contains(&module_key) {
-					// Get all transitive dependencies for this module
-					let transitive_deps = self.resolve_transitive_dependencies(module_key);
-
-					// Check if all transitive dependencies are available (not necessarily loaded)
-					let missing_deps: Vec<ModuleName> = transitive_deps
-						.iter()
-						.filter(|&dep| *dep != module_key && !all_available_modules.contains(dep))
-						.cloned()
-						.collect();
-
-					if missing_deps.is_empty() {
-						// Now check if all transitive dependencies are loaded
-						let unloaded_deps: Vec<ModuleName> = transitive_deps
-							.iter()
-							.filter(|&dep| *dep != module_key && !loaded_modules.contains(dep))
-							.cloned()
-							.collect();
-
-						if unloaded_deps.is_empty() {
-							debug!(
-								"Module {} is auto_install and all transitive dependencies are loaded",
-								_R(module_key)
-							);
-							auto_install_modules.push(module_key);
-						} else {
-							debug!(
-								"Module {} is auto_install but not all transitive dependencies are loaded. Unloaded: {:?}",
-								_R(module_key),
-								unloaded_deps
-							);
-						}
-					} else {
-						debug!(
-							"Module {} is auto_install but some transitive dependencies are not available. Missing: {:?}",
-							_R(module_key),
-							missing_deps
-						);
-						// Track this module as unloaded with its missing dependencies and their chains
-						let missing_with_chains: Vec<(ModuleName, Vec<ModuleName>)> = missing_deps
-							.into_iter()
-							.map(|missing_dep| {
-								let chain = self
-									.find_dependency_chain(module_key, missing_dep)
-									.unwrap_or_else(|| vec![module_key, missing_dep]);
-								(missing_dep, chain)
-							})
-							.collect();
-						self.unloaded_auto_install.insert(module_key, missing_with_chains);
-					}
+			for (&module, entry) in root.iter() {
+				if entry.auto_install && !entry.loaded.load(Relaxed) && entry.dependencies.iter().all(is_loaded) {
+					bridges.push(module);
 				}
 			}
 		}
-
-		auto_install_modules
+		bridges
 	}
 
-	/// Check if there are any unloaded auto_install modules that might extend a model
-	/// Returns the first unloaded auto_install module with its missing dependencies and chains
-	pub fn get_unloaded_auto_install_for_model(
-		&self,
-		model_name: &str,
-	) -> Option<(ModuleName, Vec<(ModuleName, Vec<ModuleName>)>)> {
-		// Check each unloaded auto_install module to see if it extends the given model
-		for entry in self.unloaded_auto_install.iter() {
-			let module_name = *entry.key();
-
-			// Find the module's root and path
-			let Some(root_path) = self.find_root_from_module(module_name) else {
-				continue;
-			};
-
-			let Some(root) = self.roots.get(&root_path) else {
-				continue;
-			};
-
-			let Some(module_entry) = root.get(&module_name) else {
-				continue;
-			};
-
-			// Check if this module extends the given model by scanning its Python files
-			let module_path = root_path.join(module_entry.path.as_str());
-			if self.check_module_extends_model(&module_path, model_name) {
-				return Some((module_name, entry.value().clone()));
-			}
+	fn stranded_bridges(&self) -> Arc<[ModuleName]> {
+		if let Some(bridges) = &*self
+			.stranded_bridges_cache
+			.read()
+			.expect(format_loc!("stranded bridges lock poisoned"))
+		{
+			return bridges.clone();
 		}
-		None
-	}
-
-	/// Check if a module extends a specific model by scanning its Python files
-	fn check_module_extends_model(&self, module_path: &Path, target_model: &str) -> bool {
-		// Look for Python files in the module
-		let models_path = module_path.join("models");
-		let py_files = if models_path.exists() {
-			// Check models directory
-			std::fs::read_dir(&models_path).ok()
-		} else {
-			// Check module root
-			std::fs::read_dir(module_path).ok()
-		};
-
-		let Some(entries) = py_files else {
-			return false;
-		};
-
-		for entry in entries.flatten() {
-			let path = entry.path();
-			if path.extension().and_then(|s| s.to_str()) != Some("py") {
-				continue;
-			}
-
-			// Read and parse the Python file
-			let Ok(contents) = test_utils::fs::read_to_string(&path) else {
-				continue;
-			};
-
-			// Parse models from the file
-			let Ok(models) = index_models(&contents) else {
-				continue;
-			};
-
-			// Check if any model inherits from the target model
-			for model in models {
-				match &model.type_ {
-					ModelType::Base { ancestors, .. } => {
-						if ancestors.iter().any(|ancestor| ancestor.as_str() == target_model) {
-							return true;
-						}
-					}
-					ModelType::Inherit(inherits) => {
-						if inherits.iter().any(|inherit| inherit.as_str() == target_model) {
-							return true;
-						}
-					}
+		let mut bridges = vec![];
+		for root in self.roots.iter() {
+			for (&module, entry) in root.iter() {
+				let stranded = entry.auto_install
+					&& (self.resolve_transitive_dependencies(module).into_iter())
+						.any(|dependency| !self.is_module_available(dependency));
+				if stranded {
+					bridges.push(module);
 				}
 			}
 		}
+		let bridges = Arc::<[ModuleName]>::from(bridges);
+		*self
+			.stranded_bridges_cache
+			.write()
+			.expect(format_loc!("stranded bridges lock poisoned")) = Some(bridges.clone());
+		bridges
+	}
 
-		false
+	pub fn stranded_bridge_extending(&self, model: &str) -> Option<ModuleName> {
+		let model = ImStr::from(model);
+		(self.stranded_bridges().iter().copied()).find(|&bridge| {
+			let Some(root) = self.find_root_from_module(bridge) else {
+				return false;
+			};
+			let Some(module_path) = self.roots.get(&root).and_then(|modules| {
+				let entry = modules.get(&bridge)?;
+				Some(root.join(entry.path.as_str()))
+			}) else {
+				return false;
+			};
+			self.models_extended_by(bridge, &module_path).contains(&model)
+		})
+	}
+
+	fn models_extended_by(&self, module_name: ModuleName, module_path: &Path) -> Arc<HashSet<ImStr>> {
+		if let Some(extended) = self.extended_models_cache.get(&module_name) {
+			return extended.clone();
+		}
+		let extended = Arc::new(scan_extended_models(module_path));
+		self.extended_models_cache.insert(module_name, extended.clone());
+		extended
 	}
 
 	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
-		{
+		let claimed = {
 			let root = self.find_root_from_module(module_name)?;
 			let root = self.roots.get(&root)?;
-			let path_module = root.get(&module_name)?;
-
-			if path_module.loaded.load(Relaxed) {
-				return None;
+			root.get(&module_name)?.loaded.load(Relaxed)
+		};
+		if claimed {
+			let in_flight = self.loading_modules.get(&module_name).map(|load| load.clone());
+			if let Some(mut in_flight) = in_flight {
+				_ = in_flight.changed().await;
 			}
+			return None;
 		}
+		let (loaded_all, loading) = watch::channel(());
 
 		let mut visited = std::collections::HashSet::new();
 		// (module_key, root_key, module_dir) for modules that still need loading.
@@ -609,6 +532,7 @@ impl Index {
 					let root_display = root.key().to_string_lossy();
 					let root_key = _I(&root_display);
 					let module_dir = Path::new(&*root_display).join(&module.path);
+					self.loading_modules.insert(module_key, loading.clone());
 					work.push((module_key, root_key, module_dir));
 					break;
 				}
@@ -718,37 +642,11 @@ impl Index {
 			}
 		}
 
-		// After loading all requested modules, check for auto_install modules
-		let mut all_loaded_modules = HashSet::new();
-		for root in self.roots.iter() {
-			for (&module_key, module_entry) in root.iter() {
-				if module_entry.loaded.load(Relaxed) {
-					all_loaded_modules.insert(module_key);
-				}
-			}
-		}
-		trace!(
-			"Currently loaded modules: {:?}",
-			all_loaded_modules.iter().map(|m| _R(*m)).collect::<Vec<_>>()
-		);
+		drop(loaded_all);
+		self.loading_modules.retain(|_, load| !load.same_channel(&loading));
 
-		// Find and load auto_install modules
-		let auto_install_candidates = self.find_auto_install_modules(&all_loaded_modules);
-		if !auto_install_candidates.is_empty() {
-			debug!(
-				"Found {} auto_install candidates after loading modules",
-				auto_install_candidates.len()
-			);
-			for auto_module in auto_install_candidates {
-				trace!(
-					"Auto-installing module {} because all dependencies are satisfied",
-					_R(auto_module)
-				);
-				// Remove from unloaded_auto_install since it's now being loaded
-				self.unloaded_auto_install.remove(&auto_module);
-				// Recursively load auto_install modules
-				Box::pin(self.load_module(auto_module)).await;
-			}
+		for bridge in self.installable_bridges() {
+			Box::pin(self.load_module(bridge)).await;
 		}
 
 		Some(())
@@ -813,13 +711,9 @@ impl Index {
 	/// Inverse of [Index::load_module], useful for requests that work in the context of the larger codebase.
 	pub(crate) async fn load_modules_dependent_on(&self, module_name: ModuleName) -> Option<()> {
 		let root = self.find_root_from_module(module_name)?;
-		{
-			let root = self.roots.try_get_mut(&root).try_unwrap()?;
-			let module = root.get(&module_name)?;
-			if module.loaded_dependents.load(Relaxed) {
-				return None;
-			}
-		}
+		(self.roots)
+			.get(&root)
+			.and_then(|modules| (!modules.get(&module_name)?.loaded_dependents.load(Relaxed)).then_some(()))?;
 
 		let mut tasks = self
 			.discover_dependents_of(module_name)
@@ -930,7 +824,7 @@ impl Index {
 		None
 	}
 
-	#[tracing::instrument(skip_all, ret)]
+	#[tracing::instrument(skip_all, ret(level = "debug"))]
 	pub fn find_root_of(&self, path: &Path) -> Option<PathBuf> {
 		for root_ in self.roots.iter() {
 			if path.starts_with(root_.key()) {
@@ -950,58 +844,11 @@ impl Index {
 		None
 	}
 
-	/// Resolves a Python module path like "odoo.addons.some_module.controllers.main" to its file path
-	pub fn resolve_py_module(&self, module_path: &str) -> Option<PathBuf> {
-		use tracing::debug;
-
-		debug!("Resolving module path: {}", module_path);
-		let parts: Vec<&str> = module_path.split('.').map(|s| s.trim()).collect();
-		debug!("Module parts: {:?}", parts);
-
-		// Handle odoo.addons.module_name.* pattern
-		if parts.len() >= 3 && parts[0] == "odoo" && parts[1] == "addons" {
-			let module_name = parts[2];
-			let module_key = _G(module_name)?;
-			debug!("Looking for module: {}", module_name);
-
-			// Find the root and module entry
-			for root_entry in self.roots.iter() {
-				debug!("Checking root: {}", root_entry.key().display());
-				if let Some(module_entry) = root_entry.get(&module_key) {
-					let root_path = root_entry.key();
-					let module_dir = root_path.join(&module_entry.path);
-					debug!("Found module at: {}", module_dir.display());
-
-					// Build the file path from remaining parts
-					if parts.len() > 3 {
-						let mut file_path = module_dir;
-						for part in &parts[3..] {
-							file_path = file_path.join(part);
-						}
-						file_path.set_extension("py");
-						debug!("Checking file path: {}", file_path.display());
-
-						if file_path.exists() {
-							debug!("Found file: {}", file_path.display());
-							return Some(file_path);
-						} else {
-							debug!("File does not exist: {}", file_path.display());
-						}
-					} else {
-						// Just the module itself - look for __init__.py
-						let init_path = module_dir.join("__init__.py");
-						debug!("Checking init path: {}", init_path.display());
-						if init_path.exists() {
-							debug!("Found init file: {}", init_path.display());
-							return Some(init_path);
-						}
-					}
-				}
-			}
+	pub fn resolve_py_module(&self, dotted_path: &str) -> Option<PathBuf> {
+		match self.stubs.get() {
+			Some(stubs) => stubs.resolve_module(dotted_path),
+			None => self.addon_packages.resolve_module(dotted_path),
 		}
-
-		debug!("Module resolution failed for: {}", module_path);
-		None
 	}
 }
 
@@ -1154,7 +1001,7 @@ query! {
     (expression_statement
       (assignment (identifier) @NAME)) )) @MODEL
   (#eq? @_models "models")
-  (#match? @_Model "^(Transient|Abstract)?Model$")
+  (#match? @_Model "^(Transient|Abstract|Cached)?Model$")
   (#match? @NAME "^_(name|inherits?)$"))
 }
 
@@ -1178,6 +1025,37 @@ query! {
   (identifier) @_config_parameter
   (string) @KEY)
   (#eq? @_config_parameter "config_parameter"))
+}
+
+fn scan_extended_models(module_path: &Path) -> HashSet<ImStr> {
+	let models_path = module_path.join("models");
+	let source_dir = if models_path.exists() {
+		&models_path
+	} else {
+		module_path
+	};
+	let Ok(entries) = std::fs::read_dir(source_dir) else {
+		return HashSet::new();
+	};
+	let mut extended = HashSet::new();
+	for path in entries.flatten().map(|entry| entry.path()) {
+		if path.extension().and_then(|extension| extension.to_str()) != Some("py") {
+			continue;
+		}
+		let Ok(contents) = test_utils::fs::read_to_string(&path) else {
+			continue;
+		};
+		let Ok(models) = index_models(&contents) else {
+			continue;
+		};
+		for model in models {
+			match model.type_ {
+				ModelType::Base { ancestors, .. } => extended.extend(ancestors),
+				ModelType::Inherit(inherits) => extended.extend(inherits),
+			}
+		}
+	}
+	extended
 }
 
 fn add_root_py(root: Spur, path: PathBuf) -> anyhow::Result<Output> {
@@ -1221,7 +1099,7 @@ fn add_base_model(path: PathBuf) -> anyhow::Result<Output> {
 	})
 }
 
-fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
+pub fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
 	let mut parser = tree_sitter::Parser::new();
 	parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
 	let ast = parser
@@ -1241,6 +1119,22 @@ fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
 		}
 	}
 	Ok(models)
+}
+
+fn storage_of_class(class: tree_sitter::Node<'_>, contents: &str) -> Storage {
+	let Some(superclasses) = class.child_by_field_name("superclasses") else {
+		return Storage::Table;
+	};
+	let mut cursor = superclasses.walk();
+	let mut bases = superclasses.named_children(&mut cursor).map(|base| match base.kind() {
+		"attribute" => base.child_by_field_name("attribute").unwrap_or(base),
+		_ => base,
+	});
+	if bases.any(|base| &contents[base.byte_range()] == "AbstractModel") {
+		Storage::Abstract
+	} else {
+		Storage::Table
+	}
 }
 
 pub fn index_models(contents: &str) -> anyhow::Result<Vec<Model>> {
@@ -1268,6 +1162,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 		byte_range: ByteRange,
 		name: Option<&'a str>,
 		inherits: Vec<&'a str>,
+		storage: Storage,
 	}
 	let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 	while let Some(match_) = matches.next() {
@@ -1284,6 +1179,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 			range: model_node.range(),
 			byte_range: model_node.byte_range().map_unit(ByteOffset),
 			inherits: vec![],
+			storage: storage_of_class(model_node, contents),
 		});
 		match &contents[capture.byte_range()] {
 			"_name" => {
@@ -1379,6 +1275,7 @@ pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Ve
 						type_: ModelType::Base {
 							name: base.into(),
 							ancestors: inherits,
+							storage: model.storage,
 						},
 						range,
 						byte_range,
@@ -2034,6 +1931,7 @@ mod tests {
 			type_: ModelType::Base {
 				name: "test_model".into(),
 				ancestors: vec![],
+				storage: crate::model::Storage::Table,
 			},
 			range: Default::default(),
 			byte_range: Default::default(),
@@ -2144,6 +2042,9 @@ class Base(models.Model):
 	_description = 'What?'
 	_order = 'foo, bar'
 
+class Company(models.CachedModel):
+	_name = 'res.company'
+
 "#;
 		let ast = parser.parse(&contents[..], None).unwrap();
 		let query = ModelQuery::query();
@@ -2154,6 +2055,7 @@ class Base(models.Model):
 			&["models", "Model", "_name"],
 			&["models", "Model", "_inherit"],
 			&["models", "Model", "_name"],
+			&["models", "CachedModel", "_name"],
 		];
 		let actual = cursor
 			.matches(query, ast.root_node(), &contents[..])

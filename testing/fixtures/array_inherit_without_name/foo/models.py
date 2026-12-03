@@ -16,6 +16,7 @@ class Bar(Model):
     def main(self):
         self.mapped("age")
         #            ^complete age bar
+       #^mapped
         self.mapped("aged")
         #            ^diag Model `foo` has no field `aged`
 

@@ -76,7 +76,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use tower_lsp_server::{LspService, Server};
-use tracing_subscriber::fmt::writer::MakeWriterExt;
+use tracing_subscriber::Layer;
+use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
@@ -97,15 +98,7 @@ fn main() {
 	let args = std::env::args().collect::<Vec<_>>();
 	let args = parse_args_and_init_logger(&args);
 
-	// at least 4 threads for decent performance
-	let mut threads = args.threads.unwrap_or(2);
-	match std::thread::available_parallelism() {
-		Ok(value) if value.get() <= 4 => {
-			threads = 2usize.max(threads / 2);
-		}
-		_ => {}
-	}
-	let threads = threads.max(1);
+	let threads = args.threads.unwrap_or_else(default_thread_count).max(1);
 
 	let rt = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(threads)
@@ -135,7 +128,7 @@ fn main() {
 
 		let service = tower::ServiceBuilder::new()
 			.layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(30)))
-			.layer_fn(Spawn)
+			.layer_fn(Spawn::new)
 			.layer_fn(CatchPanic)
 			.service(service);
 		Server::new(stdin, stdout, socket)
@@ -145,46 +138,50 @@ fn main() {
 	})
 }
 
+fn default_thread_count() -> usize {
+	match std::thread::available_parallelism() {
+		Ok(cores) if cores.get() < 4 => (cores.get() / 2).max(1),
+		_ => 4,
+	}
+}
+
 fn parse_args_and_init_logger(args: &[String]) -> cli::Args<'_> {
 	let args = args.iter().skip(1).map(String::as_str).collect::<Vec<_>>();
 	let args = cli::parse_args(&args[..]);
 
-	let outlog = std::env::var("ODOO_LSP_LOG").ok().and_then(|var| {
-		let path = match var.as_str() {
-			#[cfg(unix)]
-			"1" => Path::new("/tmp/odoo_lsp.log"),
-			_ => Path::new(&var),
-		};
-		std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
-	});
-	let registry = tracing_subscriber::registry().with(EnvFilter::from_default_env());
+	let stderr = match args.logs_to_stderr() {
+		true => BoxMakeWriter::new(std::io::stderr),
+		false => BoxMakeWriter::new(std::io::sink),
+	};
+	let writer = match log_file() {
+		Some(file) => BoxMakeWriter::new(stderr.and(file)),
+		None => stderr,
+	};
 	let layer = tracing_fmt::layer()
 		.without_time()
-		.with_writer(std::io::stderr)
+		.with_writer(writer)
 		.with_file(true)
 		.with_line_number(true)
 		.with_ansi(false)
 		.with_target(true);
-
-	match args.log_format {
-		cli::LogFormat::Compact => {
-			let layer = layer.compact();
-			match outlog {
-				Some(outlog) => registry.with(layer.map_writer(|stderr| stderr.and(outlog))).init(),
-				None => registry.with(layer).init(),
-			}
-		}
-		cli::LogFormat::Json => {
-			// both must be specified, ref https://github.com/tokio-rs/tracing/issues/1365#issuecomment-828845393
-			let layer = layer
-				.event_format(tracing_fmt::format().json())
-				.fmt_fields(tracing_fmt::format::JsonFields::new());
-			match outlog {
-				Some(outlog) => registry.with(layer.map_writer(|stderr| stderr.and(outlog))).init(),
-				None => registry.with(layer).init(),
-			}
-		}
-	}
+	let layer = match args.log_format {
+		cli::LogFormat::Compact => layer.compact().boxed(),
+		cli::LogFormat::Json => layer.json().boxed(),
+	};
+	tracing_subscriber::registry()
+		.with(EnvFilter::from_default_env())
+		.with(layer)
+		.init();
 
 	args
+}
+
+fn log_file() -> Option<std::fs::File> {
+	let path = std::env::var("ODOO_LSP_LOG").ok()?;
+	let path = match path.as_str() {
+		#[cfg(unix)]
+		"1" => Path::new("/tmp/odoo_lsp.log"),
+		_ => Path::new(&path),
+	};
+	std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }

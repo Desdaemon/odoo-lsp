@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from odoo import models, fields
 
 
@@ -6,16 +8,16 @@ class Bread(models.Model):
 
     def _test(self):
         items = {item: item for item in self}
-        #^type Dict(Model("bakery.bread"), Model("bakery.bread"))
+        #^type dict[Model("bakery.bread"), Model("bakery.bread")]
 
         foobar = {'a': self, 'b': 123}
-        #^type DictBag([("a", Model("bakery.bread")), ("b", PyBuiltin("int"))])
+        #^type DictBag([("a", Model("bakery.bread")), ("b", int)])
 
         aaaa = foobar['a']
         #^type Model("bakery.bread")
 
         bbbb = foobar['b']
-        #^type PyBuiltin("int")
+        #^type int
 
         return foobar
 
@@ -27,7 +29,7 @@ class Bread(models.Model):
         aaaa = foobar['a']
         #^type Model("bakery.bread")
         bbbb = foobar['b']
-        #^type PyBuiltin("int")
+        #^type int
 
         baz = self.identity(self)
         cccc = baz['c']
@@ -35,17 +37,17 @@ class Bread(models.Model):
 
     def test_variable_append(self):
         foo = []
-        #^type List(...)
+        #^type list
         for _ in range(123):
             foo.append(self)
         foo
-        #^type List(Model("bakery.bread"))
+        #^type list[Model("bakery.bread")]
 
     def test_dictkey_append(self):
         foo = self.identity([])
         foo['c'].append(self)
         cccc = foo['c']
-        #^type List(Model("bakery.bread"))
+        #^type list[Model("bakery.bread")]
         elem = cccc[12]
         #^type Model("bakery.bread")
 
@@ -56,24 +58,62 @@ class Bread(models.Model):
         #^type Model("bakery.bread")
         foobar['b'] = nonexistent
         foobar
-        #^type DictBag([("a", Model("bakery.bread")), ("b", Value)])
+        #^type dict[str, Model("bakery.bread")]
+
+    def test_dict_literal_keys(self):
+        empty = {}
+        #^type dict[Value, Value]
+        counted = {self: 123}
+        #^type dict[Model("bakery.bread"), int]
+        numbered = {1: 'a'}
+        #^type dict[int, str]
+        spelled = {'a': 123, self: self}
+        #^type DictBag([("a", int), (Model("bakery.bread"), Model("bakery.bread"))])
+
+    def test_dict_set_by_key_type(self):
+        foobar = {}
+        foobar[self] = 123
+        foobar
+        #^type dict[Model("bakery.bread"), int]
+        keyed = foobar[self]
+        #^type int
+
+    def test_dict_setdefault(self):
+        foobar = {}
+        returned = foobar.setdefault(self, 123)
+        foobar
+        #^type dict[Model("bakery.bread"), int]
+        returned
+        #^type int
+
+        spelled = {'a': self}
+        spelled.setdefault('b', 123)
+        bbbb = spelled['b']
+        #^type int
+        spelled[self] = 456
+        keyed = spelled[self]
+        #^type int
 
     def test_dict_update(self):
         foobar = {}
         foobar.update({'a': self})
         aaaa = foobar['a']
         #^type Model("bakery.bread")
+        foobar
+        #^type dict[str, Model("bakery.bread")]
 
     def test_sanity(self):
         foobar = ['what']
-        #^type List(PyBuiltin("str"))
+        #^type list[str]
         self._fields
-             #^type Dict(PyBuiltin("str"), Model("ir.model.fields"))
+             #^type dict[str, Field]
+        self._fields['name'].string
+                             #^type None
 
     def test_builtins(self):
         for aaaa, bbbb in enumerate(self):
             aaaa
-            #^type PyBuiltin("int")
+            #^type int
             bbbb
             #^type Model("bakery.bread")
 
@@ -82,14 +122,14 @@ class Bread(models.Model):
             aaaa
             #^type Model("bakery.bread")
             bbbb
-            #^type PyBuiltin("int")
+            #^type int
         
         what = [
             123 for
             cccc,
             #^type Model("bakery.bread")
             dddd
-            #^type PyBuiltin("int")
+            #^type int
             in zip(self, ints)
         ]
 
@@ -100,7 +140,7 @@ class Bread(models.Model):
         foo, bar = self._identity_tuple(123)
         #^type Model("bakery.bread")
         bar
-        #^type PyBuiltin("int")
+        #^type int
 
     def test_subscript(self):
         foobar = {'abcde': 123, 'fool': 234}
@@ -112,34 +152,34 @@ class Bread(models.Model):
     def test_update(self):
         foobar = {'abc': 123}
         abc = foobar['abc']
-        #^type PyBuiltin("int")
+        #^type int
         foobar['abc'] = True
         abc = foobar['abc']
-        #^type PyBuiltin("bool")
+        #^type bool
 
         foobar.update({'abc': 'some string'})
         abc = foobar['abc']
-        #^type PyBuiltin("str")
+        #^type str
 
         foobar.update(abc=123)
         abc = foobar['abc']
-        #^type PyBuiltin("int")
+        #^type int
 
         another = {'ddd': 123}
         foobar.update(**another)
         ddd = foobar['ddd']
-        #^type PyBuiltin("int")
+        #^type int
 
         nested = {'ddd': 'another string'}
         foobar.update({'cake': 123, **nested})
         cake = foobar['cake']
-        #^type PyBuiltin("int")
+        #^type int
         ddd = foobar['ddd']
-        #^type PyBuiltin("str")
+        #^type str
 
     def test_misc(self):
         foo = [self.env.ref('bakery.baba')]
-        #^type List(Model("bakery.bread"))
+        #^type list[Model("bakery.bread")]
 
         for aaa, bbb in self:
             #^type Model("bakery.bread")
@@ -152,7 +192,7 @@ class Bread(models.Model):
     def test_default_arguments(self):
         what = self._make_dict(food='asd')
         food = what['food']
-        #^type PyBuiltin("str")
+        #^type str
 
 
 class Wine(models.Model):
@@ -165,38 +205,73 @@ class Wine(models.Model):
     def _test_read_group(self):
         domain = []
         for name, make, value in self._read_group(domain, ['name', 'make'], ['value:sum']):
-            #^type PyBuiltin("str")
+            #^type str
             make
-            #^type PyBuiltin("str")
+            #^type str
             value
-            #^type PyBuiltin("float")
+            #^type float
 
         for name, make, value in self._read_group(domain=domain, groupby=['name', 'make'], aggregates=['value:sum']):
-            #^type PyBuiltin("str")
+            #^type str
             make
-            #^type PyBuiltin("str")
+            #^type str
             value
-            #^type PyBuiltin("float")
+            #^type float
+
+    def _test_read_group_aggregates(self):
+        for group, count, average, names, bunch in self._read_group(
+            [], ['id'], ['__count', 'value:avg', 'name:array_agg', 'value:recordset']
+        ):
+            group
+            #^type Model("bakery.wine")
+            count
+            #^type int
+            average
+            #^type float
+            names
+            #^type list[str]
+            bunch
+            #^type Model("bakery.wine")
+
+    def _test_read_group_unknown(self):
+        for total, in self._read_group([], [], ['value:stddev']):
+            total
+            #^type Value
+
+    def _test_read_group_alias(self):
+        self.read_group([], ['total:sum(value)'], ['name'])
+        self.read_group([], ['total:sum(bogus)'], ['name'])
+        #                               ^diag Model `bakery.wine` has no field `bogus`
 
     def _test_mapped(self):
         foo = self.mapped('make')
-        #^type List(PyBuiltin("str"))
+        #^type list[str]
 
         bar = self.mapped(lambda obj: obj)
         #^type Model("bakery.wine")
 
     def test_grouped(self):
         for name, records in self.grouped('name').items():
-            #^type PyBuiltin("str")
+            #^type str
             records
             #^type Model("bakery.wine")
         for (some, thing), _records in self.grouped(lambda mov: (mov.name, mov.value)).items():
-            #^type PyBuiltin("str")
+            #^type str
             thing
-            #^type PyBuiltin("float")
+            #^type float
 
     def test_read(self):
         what = self.read(['name', 'make'])
-        #^type List(DictBag([("name", PyBuiltin("str")), ("make", PyBuiltin("str"))]))
+        #^type list[DictBag([("name", str), ("make", str)])]
         name = what[0].get('name', None)
-        #^type PyBuiltin("str")
+        #^type str
+
+    def test_defaultdict(self):
+        by_name = defaultdict(list)
+        #^type dict[Value, list]
+        counts = defaultdict(int)
+        #^type dict[Value, int]
+        labels = defaultdict(str)
+        #^type dict[Value, str]
+        records = defaultdict(lambda: self)
+        #^type dict[Value, Model("bakery.wine")]

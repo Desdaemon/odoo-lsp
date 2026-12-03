@@ -1,13 +1,14 @@
-use tree_sitter::{Node, QueryMatch};
+use tree_sitter::Node;
 
 use std::borrow::Cow;
 use std::sync::atomic::Ordering::Relaxed;
 
-use tracing::debug;
 use tree_sitter::Tree;
 
-use crate::analyze::{DictKey, Type, type_cache};
-use crate::backend::Backend;
+use std::sync::Arc;
+
+use crate::analyze::{DictKey, FunctionParam, Type, type_cache};
+use crate::backend::BackendInner;
 use crate::index::{_G, _I, _R, symbol::Symbol};
 use crate::model::{FieldKind, ModelEntry, ModelName, PropertyKind};
 use crate::some;
@@ -15,10 +16,11 @@ use crate::utils::MaxVec;
 use crate::utils::*;
 use crate::xml::determine_csv_xmlid_subgroup;
 
+use super::imports::{ParsedSource, completion_list};
 use super::*;
 
 /// Python extensions for item completions.
-impl Backend {
+impl BackendInner {
 	pub(crate) fn python_completions(
 		&self,
 		params: CompletionParams,
@@ -27,10 +29,7 @@ impl Backend {
 	) -> anyhow::Result<Option<CompletionResponse>> {
 		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
 		let path = some!(params.text_document_position.text_document.uri.to_file_path());
-		let Some(current_module) = self.index.find_module_of(&path) else {
-			debug!("no current module");
-			return Ok(None);
-		};
+		let current_module = self.index.find_module_of(&path);
 		let contents = Cow::from(rope);
 		let query = PyCompletions::query();
 		let completions_limit = self
@@ -40,7 +39,8 @@ impl Backend {
 		let mut cursor = tree_sitter::QueryCursor::new();
 		let mut this_model = ThisModel::default();
 
-		let root = some!(top_level_stmt(ast.root_node(), offset));
+		let trimmed_offset = contents[..offset].trim_end_matches([' ', '\t']).len();
+		let root = some!(top_level_stmt(ast.root_node(), trimmed_offset));
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut model_filter = None;
@@ -180,8 +180,9 @@ impl Backend {
 											if parent.kind() == "dictionary" {
 												// Found the dictionary, now look for the field assignment
 												if let Some(list_parent) = parent.parent()
-													&& list_parent.kind() == "list" && let Some(pair_parent) =
-													list_parent.parent() && pair_parent.kind() == "pair"
+													&& list_parent.kind() == "list"
+													&& let Some(pair_parent) = list_parent.parent()
+													&& pair_parent.kind() == "pair"
 													&& let Some(key) = pair_parent.child_by_field_name("key")
 													&& key.kind() == "string"
 												{
@@ -191,10 +192,10 @@ impl Backend {
 														let model_key = ModelName::from(_I(model_str));
 
 														if let Some(props) =
-															self.index.models.populate_properties(model_key, &[])
-															&& let Some(fields) = &props.fields && let Some(field_key) =
-															_G(field_name) && let Some(field_info) =
-															fields.get(&field_key)
+															self.index.models.populate_properties(model_key, None)
+															&& let Some(fields) = &props.fields
+															&& let Some(field_key) = _G(field_name)
+															&& let Some(field_info) = fields.get(&field_key)
 														{
 															// Check if this field has a relational type
 															if let FieldKind::Relational(relation) = &field_info.kind {
@@ -243,9 +244,8 @@ impl Backend {
 							}
 
 							// Normal case - not an ERROR node
-							return self.python_completions_for_prop(
+							if let Some(completions) = self.python_completions_for_prop(
 								root,
-								match_,
 								offset,
 								capture.node,
 								this_model.inner,
@@ -254,19 +254,16 @@ impl Backend {
 								Some(PropertyKind::Field),
 								None,
 								rope,
-							);
+								MappedSite::Argument,
+							)? {
+								return Ok(Some(completions));
+							}
+							continue;
 						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
-							&& Backend::is_commandlist(cmdlist, offset)
-							&& let Some((needle, range, model)) = self.gather_commandlist(
-								cmdlist,
-								root,
-								match_,
-								offset,
-								range,
-								this_model.inner,
-								&contents,
-								true,
-							) {
+							&& BackendInner::is_commandlist(cmdlist, offset)
+							&& let Some((needle, range, model)) =
+								self.gather_commandlist(cmdlist, root, offset, range, this_model.inner, &contents, true)
+						{
 							let mut items = MaxVec::new(completions_limit);
 							self.index.complete_property_name(
 								needle,
@@ -318,7 +315,6 @@ impl Backend {
 									};
 									return self.python_completions_for_prop(
 										root,
-										match_,
 										offset,
 										desc_value,
 										mapped_model,
@@ -327,6 +323,7 @@ impl Backend {
 										Some(prop_kind),
 										field_model_filter,
 										rope,
+										some!(descriptor.mapped_site()),
 									);
 								}
 								Ok(FD::ComodelName) => {
@@ -404,12 +401,10 @@ impl Backend {
 							items: items.into_inner(),
 						})));
 					}
-					Some(PyCompletions::Depends)
-					| Some(PyCompletions::MappedTarget)
+					Some(PyCompletions::MappedTarget)
 					| Some(PyCompletions::XmlId)
 					| Some(PyCompletions::Prop)
 					| Some(PyCompletions::Scope)
-					| Some(PyCompletions::ReadFn)
 					| Some(PyCompletions::FieldType)
 					| Some(PyCompletions::ConfigParameter)
 					| None => {}
@@ -448,7 +443,6 @@ impl Backend {
 
 				return self.python_completions_for_prop(
 					root,
-					match_,
 					offset,
 					mapped,
 					comodel_name,
@@ -457,6 +451,7 @@ impl Backend {
 					Some(PropertyKind::Field),
 					None,
 					rope,
+					MappedSite::FieldPath,
 				);
 			}
 		}
@@ -484,14 +479,15 @@ impl Backend {
 								&& list_parent.kind() == "pair"
 							{
 								if let Some(key) = list_parent.child_by_field_name("key")
-									&& key.kind() == "string" && let Some(model_str) = &this_model.inner
+									&& key.kind() == "string"
+									&& let Some(model_str) = &this_model.inner
 								{
 									let field_name = &contents[key.byte_range().shrink(1)];
 
 									let model_key = ModelName::from(_I(model_str));
 
 									// Check if this field has a relational type
-									if let Some(props) = self.index.models.populate_properties(model_key, &[])
+									if let Some(props) = self.index.models.populate_properties(model_key, None)
 										&& let Some(fields) = &props.fields
 										&& let Some(field_key) = _G(field_name)
 										&& let Some(field_info) = fields.get(&field_key)
@@ -544,7 +540,7 @@ impl Backend {
 					&& let Some(lhs) = parent.python_nth_named_child::<0>()
 					&& let Some((tid, _)) =
 						self.index
-							.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents)
+							.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
 					&& let Type::DictBag(dict) = type_cache().resolve(tid)
 				{
 					let mut items = MaxVec::new(completions_limit);
@@ -578,24 +574,109 @@ impl Backend {
 			}
 		}
 
-		// Fallback to regular attribute completion
-		let (model, needle, range) = some!(self.attribute_at_offset(offset, root, &contents));
-		let mut items = MaxVec::new(completions_limit);
-		self.index.complete_property_name(
-			needle,
-			range.map_unit(ByteOffset),
-			ImStr::from(model),
+		// fallback to general parsing
+
+		let file = ast.root_node();
+		let source = ParsedSource {
+			file,
+			contents: &contents,
 			rope,
-			None,
-			None,
-			false,
-			false,
-			&mut items,
-		)?;
-		Ok(Some(CompletionResponse::List(CompletionList {
-			is_incomplete: !items.has_space(),
-			items: items.into_inner(),
-		})))
+		};
+		let names = SourceNames::parse(&contents);
+		match some!(self.resolved_site_at(offset, file, root, &contents, &names)) {
+			ResolvedSite::ImportedName { alias: Some(_), .. } => Ok(None),
+			ResolvedSite::ImportedName {
+				site,
+				needle,
+				replaced,
+				alias: None,
+			} => Ok(self.complete_imported_name(&site, needle, replaced, rope, completions_limit)),
+			ResolvedSite::ModelMember {
+				model,
+				member,
+				replaced,
+			} => {
+				let mut items = MaxVec::new(completions_limit);
+				self.index.complete_property_name(
+					member,
+					replaced.map_unit(ByteOffset),
+					ImStr::from(model),
+					rope,
+					None,
+					None,
+					false,
+					false,
+					&mut items,
+				)?;
+				Ok(Some(completion_list(items)))
+			}
+			ResolvedSite::ModuleMember {
+				module,
+				import,
+				member,
+				replaced,
+			} => Ok(self.complete_module_member(&module, import, member, replaced, source, completions_limit)),
+			ResolvedSite::ValueMember {
+				value,
+				member,
+				replaced,
+			} => match type_cache().resolve(value).accessed_class() {
+				Some((class, _)) => Ok(self.complete_class_member(class, member, replaced, rope, completions_limit)),
+				// TODO: complete a dict bag by its keys, and a tuple by its members
+				None => Ok(None),
+			},
+			ResolvedSite::NamedArgument {
+				callee,
+				needle,
+				replaced,
+			} => {
+				let mut items = MaxVec::new(completions_limit);
+				self.complete_keyword_argument(callee, needle, replaced.clone(), root, source, &mut items);
+				self.push_importable_completions(needle, replaced, source, &mut items);
+				Ok(Some(completion_list(items)))
+			}
+			ResolvedSite::Identifier { needle, replaced } => {
+				Ok(self.complete_importable_name(needle, replaced, source, completions_limit))
+			}
+		}
+	}
+	fn complete_keyword_argument(
+		&self,
+		callee: Node,
+		needle: &str,
+		replaced: core::ops::Range<usize>,
+		root: Node,
+		source: ParsedSource,
+		items: &mut MaxVec<CompletionItem>,
+	) {
+		let ParsedSource { contents, rope, .. } = source;
+		let already_named = named_arguments(callee, contents);
+		let range = rope_conv(replaced.map_unit(ByteOffset), rope);
+		let mut offered = self.keyword_parameter_names(callee, root, contents);
+		offered.sort_unstable();
+		offered.dedup();
+		items.extend(
+			(offered.into_iter())
+				.filter(|name| name.starts_with(needle) && !already_named.contains(&&**name))
+				.map(|name| keyword_argument_completion(&name, range)),
+		);
+	}
+	fn keyword_parameter_names(&self, callee: Node, root: Node, contents: &str) -> Vec<Arc<str>> {
+		let typed = (self.index).type_of_range(root, callee.byte_range().map_unit(ByteOffset), contents);
+		if let Some((callee_type, _)) = typed
+			&& let Some((.., method)) = self.index.called_method(callee_type)
+		{
+			let parameters = method.arguments.as_deref().unwrap_or_default();
+			return (FunctionParam::keyword_names(parameters).into_iter())
+				.map(|name| Arc::from(&**name))
+				.collect();
+		}
+		let overloads = (typed.and_then(|(callee_type, _)| self.callee_overloads(callee_type)))
+			.or_else(|| self.declared_signatures_at(callee, root, contents))
+			.unwrap_or_default();
+		(overloads.into_iter())
+			.flat_map(|overload| overload.keyword_parameters.into_vec())
+			.collect()
 	}
 	/// `range` is the entire range of the mapped **string**, quotes included.
 	///
@@ -603,7 +684,6 @@ impl Backend {
 	fn python_completions_for_prop(
 		&self,
 		root: Node,
-		match_: &QueryMatch,
 		offset: usize,
 		node: Node,
 		this_model: Option<&str>,
@@ -612,22 +692,14 @@ impl Backend {
 		prop_type: Option<PropertyKind>,
 		field_model_filter: Option<&str>,
 		rope: RopeSlice<'_>,
+		site: MappedSite,
 	) -> anyhow::Result<Option<CompletionResponse>> {
 		let Mapped {
 			mut needle,
 			model,
 			single_field,
 			range,
-		} = some!(self.gather_mapped(
-			root,
-			match_,
-			Some(offset),
-			node.byte_range(),
-			this_model,
-			contents,
-			true,
-			matches!(prop_type, Some(PropertyKind::Method)).then_some(true)
-		));
+		} = some!(self.gather_mapped(root, Some(offset), node.byte_range(), this_model, contents, true, site));
 
 		// range:  foo.bar.baz
 		// needle: foo.ba
@@ -658,5 +730,28 @@ impl Backend {
 			is_incomplete: !items.has_space(),
 			items: items.into_inner(),
 		})))
+	}
+}
+
+fn named_arguments<'out>(callee: Node, contents: &'out str) -> Vec<&'out str> {
+	let Some(arguments) = callee.python_next_named_sibling() else {
+		return vec![];
+	};
+	let mut cursor = arguments.walk();
+	(arguments.named_children(&mut cursor))
+		.filter(|argument| argument.kind() == "keyword_argument")
+		.filter_map(|argument| Some(&contents[argument.child_by_field_name("name")?.byte_range()]))
+		.collect()
+}
+
+fn keyword_argument_completion(name: &str, range: Range) -> CompletionItem {
+	CompletionItem {
+		label: format!("{name}="),
+		kind: Some(CompletionItemKind::VARIABLE),
+		text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+			range,
+			new_text: format!("{name}="),
+		})),
+		..Default::default()
 	}
 }

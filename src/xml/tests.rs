@@ -156,9 +156,9 @@ class ProjectTask(models.Model):
 		refs.ref_kind
 	);
 	assert!(
-		matches!(refs.scope.get("records"), Some(Type::Model(model)) if model.as_str() == "project.task"),
+		matches!(refs.scope.resolve("records"), Some(Type::Model(model)) if model.as_str() == "project.task"),
 		"expected `records` to be typed as project.task, got {:?}",
-		refs.scope.get("records")
+		refs.scope.resolve("records")
 	);
 }
 

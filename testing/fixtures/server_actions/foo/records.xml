@@ -6,7 +6,7 @@
 		<field name="state">code</field>
 		<field name="code">
 			action = records.action_button()
-			<!--             ^def -->
+			<!--             ^def foo/models.py:4:5 -->
 		</field>
 	</record>
 
@@ -16,7 +16,7 @@
 		<field name="state">code</field>
 		<field name="code">
 			action = env.ref("foo.action_server_code").sudo().read()[0]
-			<!--                  ^def -->
+			<!--                  ^def foo/records.xml:3:2 -->
 		</field>
 	</record>
 
@@ -26,9 +26,8 @@
 		<field name="state">code</field>
 		<field name="code">
 			action = env['clean.log.wizard'].display_wizard(records)
-			<!--            ^def -->
-			action = env['clean.log.wizard'].display_wizard(records)
-			<!--                                 ^def -->
+			<!--            ^def foo/models.py:8:1 -->
+			<!--                                 ^def foo/models.py:11:5 -->
 		</field>
 	</record>
 

@@ -9,11 +9,11 @@ license = "MIT"
 build = "build.rs"
 
 [dependencies]
-async-lsp = { version = "0.2.2", features = ["tokio", "forward"] }
-tokio-util = { version = "0.7.14", features = ["compat"] }
+async-lsp = { version = "0.2.4", features = ["tokio", "forward"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
 tree-sitter-xml = "0.7.0"
-tree-sitter-javascript = "0.23.1"
-rstest = { version = "0.25.0", features = ["async-timeout"] }
+tree-sitter-javascript = "0.25.0"
+rstest = { version = "0.28.0", features = ["async-timeout"] }
 ts-macros.workspace = true
 pretty_assertions.workspace = true
 tower.workspace = true
@@ -23,14 +23,15 @@ tree-sitter-python.workspace = true
 tokio.workspace = true
 futures.workspace = true
 globwalk.workspace = true
+serde_json.workspace = true
 tracing-subscriber.workspace = true
 odoo-lsp.path = ".."
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gungraun = { version = "0.17.2", features = ["client_requests"] }
+gungraun = { version = "0.20.0", features = ["valgrind-requests", "act"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-gungraun = "0.17.2"
+gungraun = "0.20.0"
 
 [[bench]]
 name = "standard"

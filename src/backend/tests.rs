@@ -116,6 +116,27 @@ class Foo(models.Model):
 }
 
 #[test]
+fn hovering_a_property_shows_its_value_and_docstring() {
+	let py: &'static str = r#"
+class Crate(models.Model):
+    _name = 'crate.model'
+
+    @property
+    def ids(self):
+        """The ids this recordset holds."""
+        return list(self._ids)
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+	let hover = index.hover_property_name("ids", "crate.model", None).unwrap().unwrap();
+	let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+		panic!("expected markup");
+	};
+	assert!(value.contains("(property) ids: list[Id]"), "{value}");
+	assert!(value.contains("The ids this recordset holds."), "{value}");
+}
+
+#[test]
 fn test_model_docstring() {
 	let py = r#"
 class Foo(models.Model):
@@ -149,17 +170,34 @@ class Foo(models.Model):
 	assert!(!refs.is_empty());
 }
 
+fn declaration_marker_position(source: &str) -> (&'static str, Position) {
+	let target = source.find('^').expect("the declaration is marked with ^");
+	let source: &'static str = format!("{}{}", &source[..target], &source[target + 1..]).leak();
+	(source, rope_conv(ByteOffset(target), Rope::from_str(source).slice(..)))
+}
+
 #[test]
-fn test_jump_def_property_name_field() {
-	let py = r#"
-class Foo(models.Model):
-    _name = 'foo.model'
-    foo_field = fields.Char()
-"#;
+fn jumps_to_the_field_a_model_declares() {
+	let (py, declaration) = declaration_marker_position(
+		"class Foo(models.Model):\n    _name = 'foo.model'\n    ^foo_field = fields.Char()\n",
+	);
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let loc = index.jump_def_property_name("foo_field", "foo.model").unwrap();
-	assert!(loc.is_some());
+	let located = index.jump_def_property_name("foo_field", "foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
+}
+
+#[test]
+fn jumps_to_the_method_a_model_declares() {
+	let (py, declaration) = declaration_marker_position(
+		"class Foo(models.Model):\n    _name = 'foo.model'\n\n    ^def heat(self):\n        pass\n",
+	);
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+	let located = index.jump_def_property_name("heat", "foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
 }
 
 #[test]
@@ -183,16 +221,53 @@ class Foo(models.Model):
 }
 
 #[test]
-fn test_jump_def_model() {
-	let py = r#"
-class Foo(models.Model):
-    _name = 'foo.model'
-    foo_field = fields.Char()
-"#;
+fn jumps_to_the_class_that_declares_a_model() {
+	let (py, declaration) = declaration_marker_position(
+		"^class Foo(models.Model):\n    _name = 'foo.model'\n    foo_field = fields.Char()\n",
+	);
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let loc = index.jump_def_model("foo.model").unwrap();
-	assert!(loc.is_some());
+	let located = index.jump_def_model("foo.model").unwrap();
+
+	assert_eq!(located.map(|located| located.range.start), Some(declaration));
+}
+
+#[test]
+fn jumps_to_a_declaration_of_an_indexed_module() {
+	let (oven, declaration) = declaration_marker_position("import abc\n\n\n^class Oven:\n\tdef heat(self): ...\n");
+	let root = std::env::temp_dir().join("odoo_lsp_indexed_declaration");
+	let module = root.join("bakery_oven.py");
+	std::fs::create_dir_all(&root).unwrap();
+	std::fs::write(&module, oven).unwrap();
+	crate::test_utils::fs::TEST_FS
+		.write()
+		.unwrap()
+		.insert(module.clone(), oven.as_bytes());
+
+	let index = Index::default();
+	index.install_stubs(Interpreter {
+		executable: Default::default(),
+		stdlib: Default::default(),
+		site: vec![],
+		version: (3, 12),
+		platform: "linux".into(),
+	});
+	index.stubs.get().unwrap().add_workspace_root(&root);
+	let jump_to_module = |module| index.jump_def_module(module).map(|located| located.range);
+	let jump_to_symbol = |module, name| index.jump_def_declaration(module, name).map(|located| located.range);
+
+	assert_eq!(
+		jump_to_module("bakery_oven"),
+		Some(Range::default()),
+		"the module itself"
+	);
+	assert_eq!(
+		jump_to_symbol("bakery_oven", "Oven").map(|range| range.start),
+		Some(declaration),
+		"the class it declares"
+	);
+	assert_eq!(jump_to_symbol("bakery_oven", "Pantry"), None);
+	assert_eq!(jump_to_module("bakery_pantry"), None);
 }
 
 #[test]
@@ -234,96 +309,123 @@ fn test_complete_widget() {
 	assert!(items.iter().any(|item| item.label == "WidgetA"));
 }
 
-#[test]
-fn test_damage_zone() {
-	use crate::backend::Text;
-	use ropey::Rope;
+fn file_uri(file_name: &str) -> Uri {
+	format!("file:///{file_name}").parse().unwrap()
+}
 
-	let rope = Rope::from_str("hello world");
-	let delta = Text::Delta(vec![TextDocumentContentChangeEvent {
-		range: Some(Range {
-			start: Position { line: 0, character: 0 },
-			end: Position { line: 0, character: 5 },
-		}),
-		text: String::from(""),
-		range_length: None,
-	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_some());
+fn damage_after(text: &str, damage: Damage, changes: &[TextDocumentContentChangeEvent]) -> Damage {
+	let mut document = Document::new(Rope::from_str(text));
+	document.damage = damage;
+	document.apply_content_changes(&file_uri("oven.py"), changes);
+	document.damage
+}
+
+fn zone(range: core::ops::Range<usize>) -> Damage {
+	Damage::Zone(range.map_unit(ByteOffset))
 }
 
 #[test]
-fn test_damage_zone_cases() {
-	use crate::backend::Text;
-	use ropey::Rope;
+fn damages_the_point_of_a_deletion() {
+	let deletion = content_change(Position::new(0, 0), Position::new(0, 5), "");
+	assert_eq!(damage_after("hello world", Damage::Clean, &[deletion]), zone(0..0));
+}
 
-	let rope = Rope::from_str("abcdefghij");
+#[test]
+fn spans_every_change_of_a_delta() {
+	let changes = [
+		content_change(Position::new(0, 1), Position::new(0, 3), ""),
+		content_change(Position::new(0, 6), Position::new(0, 8), ""),
+	];
+	assert_eq!(damage_after("abcdefghij", Damage::Clean, &changes), zone(1..6));
+}
 
-	// Single delta
-	let delta = Text::Delta(vec![TextDocumentContentChangeEvent {
-		range: Some(Range {
-			start: Position { line: 0, character: 2 },
-			end: Position { line: 0, character: 5 },
-		}),
-		text: String::from(""),
-		range_length: None,
-	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_some(), "Single delta should produce a zone");
+#[test]
+fn moves_an_earlier_zone_through_a_change() {
+	let deletion = content_change(Position::new(0, 4), Position::new(0, 6), "");
+	assert_eq!(damage_after("abcdefghij", zone(2..5), &[deletion]), zone(2..4));
+}
 
-	// Multiple deltas
-	let delta = Text::Delta(vec![
-		TextDocumentContentChangeEvent {
-			range: Some(Range {
-				start: Position { line: 0, character: 1 },
-				end: Position { line: 0, character: 3 },
-			}),
-			text: String::from(""),
-			range_length: None,
-		},
-		TextDocumentContentChangeEvent {
-			range: Some(Range {
-				start: Position { line: 0, character: 6 },
-				end: Position { line: 0, character: 8 },
-			}),
-			text: String::from(""),
-			range_length: None,
-		},
-	]);
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_some(), "Multiple deltas should produce a zone");
-
-	// Full variant
-	let delta = Text::Full("abcdefghij".to_string());
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_none(), "Full variant should return None");
-
-	// Delta with None range
-	let delta = Text::Delta(vec![TextDocumentContentChangeEvent {
+#[test]
+fn damages_the_whole_text_on_a_replacement() {
+	let replacement = TextDocumentContentChangeEvent {
 		range: None,
-		text: String::from(""),
 		range_length: None,
-	}]);
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_none(), "Delta with None range should return None");
+		text: String::new(),
+	};
+	assert_eq!(damage_after("abcdefghij", Damage::Clean, &[replacement]), Damage::Whole);
+}
 
-	// Delta with seed
-	let delta = Text::Delta(vec![TextDocumentContentChangeEvent {
-		range: Some(Range {
-			start: Position { line: 0, character: 4 },
-			end: Position { line: 0, character: 6 },
-		}),
-		text: String::from(""),
-		range_length: None,
-	}]);
-	let seed = Some(2..5); // ByteRange
-	let zone = delta.damage_zone(rope.slice(..), seed.map(|r| r.map_unit(crate::utils::ByteOffset)));
-	assert!(zone.is_some(), "Delta with seed should produce a zone");
+#[test]
+fn keeps_whole_damage_whole() {
+	let insertion = content_change(Position::new(0, 0), Position::new(0, 0), "x");
+	assert_eq!(damage_after("abcdefghij", Damage::Whole, &[insertion]), Damage::Whole);
+}
 
-	// Empty deltas
-	let delta = Text::Delta(vec![]);
-	let zone = delta.damage_zone(rope.slice(..), None);
-	assert!(zone.is_none(), "Empty deltas should return None");
+#[test]
+fn stays_clean_without_changes() {
+	assert_eq!(damage_after("abcdefghij", Damage::Clean, &[]), Damage::Clean);
+}
+
+#[test]
+fn widens_damage_to_cover_a_restructured_range() {
+	let mut document = Document::new(Rope::from_str("abcdefghij"));
+	document.damage = zone(2..4);
+	document.widen_damage(3..8);
+	assert_eq!(document.damage, zone(2..8));
+	document.damage = Damage::Clean;
+	document.widen_damage(5..6);
+	assert_eq!(document.damage, zone(5..6));
+	document.damage = Damage::Whole;
+	document.widen_damage(5..6);
+	assert_eq!(document.damage, Damage::Whole);
+}
+
+#[test]
+fn drops_diagnostics_of_a_pass_that_an_edit_overtook() {
+	let uri = file_uri("oven.py");
+	let mut document = Document::new(Rope::from_str("heat\n"));
+	let revision = document.revision;
+
+	document.apply_content_changes(&uri, &[content_change(Position::new(0, 0), Position::new(0, 0), "\n")]);
+	document.store_diagnostics(revision, &[Diagnostic::default()]);
+
+	assert!(document.diagnostics_cache.is_empty());
+	assert_eq!(document.damage, Damage::Whole);
+
+	let revision = document.revision;
+	document.store_diagnostics(revision, &[]);
+	document.apply_content_changes(&uri, &[content_change(Position::new(0, 0), Position::new(0, 0), "\n")]);
+	document.store_diagnostics(revision, &[Diagnostic::default()]);
+
+	assert!(document.diagnostics_cache.is_empty());
+	assert_eq!(document.damage, zone(0..1));
+}
+
+#[test]
+fn moves_cached_diagnostics_and_their_related_locations_in_the_same_file() {
+	let uri = file_uri("oven.py");
+	let elsewhere = file_uri("mixer.py");
+	let line = |line| Range::new(Position::new(line, 4), Position::new(line, 9));
+	let related = |uri: &Uri| DiagnosticRelatedInformation {
+		location: Location::new(uri.clone(), line(2)),
+		message: String::new(),
+	};
+	let mut document = Document::new(Rope::from_str("a\nb\nc    heat\nd    bake\n"));
+	document.diagnostics_cache = vec![Diagnostic {
+		range: line(3),
+		related_information: Some(vec![related(&uri), related(&elsewhere)]),
+		..Default::default()
+	}];
+
+	document.apply_content_changes(&uri, &[content_change(Position::new(0, 0), Position::new(0, 0), "\n")]);
+
+	let [diagnostic] = &document.diagnostics_cache[..] else {
+		panic!("the cache lost its diagnostic")
+	};
+	assert_eq!(diagnostic.range, line(4));
+	let related = diagnostic.related_information.as_deref().unwrap();
+	assert_eq!(related[0].location.range, line(3));
+	assert_eq!(related[1].location.range, line(2));
 }
 
 /// Regression: request handlers run in parallel, so a `did_change` holding a document's
@@ -374,7 +476,7 @@ class Foo(models.Model):
 "#;
 	let mut index = Index::default();
 	index_models_with_properties(&mut index, Some(py), None, None);
-	let entry = index.models.populate_properties(_I("test.model").into(), &[]).unwrap();
+	let entry = index.models.populate_properties(_I("test.model").into(), None).unwrap();
 	let methods = entry.methods.as_ref().unwrap();
 
 	let arity = |name: &str| methods.get(&_I(name)).unwrap().arguments.as_deref().map(<[_]>::len);
@@ -422,4 +524,143 @@ class Foo(models.Model):
 	};
 	assert_eq!(insert_text("no_args").as_deref(), Some("no_args()$0"));
 	assert_eq!(insert_text("with_args").as_deref(), Some("with_args(${1:})$0"));
+}
+
+#[test]
+fn reparses_every_edit_of_an_accepted_completion() {
+	let before = "from odoo import models\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typin\n";
+	let deltas = [
+		content_change(
+			Position { line: 7, character: 15 },
+			Position { line: 7, character: 20 },
+			"typing",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import typing\n",
+		),
+	];
+	let typed = before.find("typin\n").unwrap();
+	let second_line = before.find("\n").unwrap() + 1;
+
+	let edits = input_edits(Rope::from_str(before), &deltas).unwrap();
+
+	assert_eq!(
+		edits,
+		vec![
+			InputEdit {
+				start_byte: typed,
+				old_end_byte: typed + "typin".len(),
+				new_end_byte: typed + "typing".len(),
+				start_position: Point { row: 7, column: 15 },
+				old_end_position: Point { row: 7, column: 20 },
+				new_end_position: Point { row: 7, column: 21 },
+			},
+			InputEdit {
+				start_byte: second_line,
+				old_end_byte: second_line,
+				new_end_byte: second_line + "import typing\n".len(),
+				start_position: Point { row: 1, column: 0 },
+				old_end_position: Point { row: 1, column: 0 },
+				new_end_position: Point { row: 2, column: 0 },
+			},
+		]
+	);
+}
+
+#[test]
+fn reparses_an_import_extended_in_place() {
+	let before = "from collections import OrderedDict\nfrom odoo import models\n\n\nclass Shelf(models.Model):\n    _name = 'bakery.shelf'\n\n    def stock(self):\n        return OrderedDict(), defaultdi\n";
+	let after = "from collections import OrderedDict, defaultdict\nfrom odoo import models\n\n\nclass Shelf(models.Model):\n    _name = 'bakery.shelf'\n\n    def stock(self):\n        return OrderedDict(), defaultdict()\n";
+	let deltas = [
+		content_change(
+			Position { line: 8, character: 30 },
+			Position { line: 8, character: 39 },
+			"defaultdict()",
+		),
+		content_change(
+			Position { line: 0, character: 35 },
+			Position { line: 0, character: 35 },
+			", defaultdict",
+		),
+	];
+
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
+	let mut ast = parser.parse(before, None).unwrap();
+	for edit in input_edits(Rope::from_str(before), &deltas).unwrap() {
+		ast.edit(&edit);
+	}
+
+	let reparsed = parser.parse(after, Some(&ast)).unwrap();
+	let fresh = parser.parse(after, None).unwrap();
+	assert_eq!(reparsed.root_node().to_sexp(), fresh.root_node().to_sexp());
+}
+
+#[test]
+fn damages_the_zone_of_a_completion_that_adds_an_import() {
+	let before = "from odoo import models\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typin\n";
+	let after = "from odoo import models\nimport typing\n\n\nclass Oven(models.Model):\n    _name = 'bakery.oven'\n\n    def heat(self):\n        return typing\n";
+	let changes = [
+		content_change(
+			Position { line: 7, character: 15 },
+			Position { line: 7, character: 20 },
+			"typing",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import typing\n",
+		),
+	];
+
+	let damage = damage_after(before, Damage::Clean, &changes);
+
+	let end = after.trim_end_matches('\n').len();
+	assert_eq!(damage, zone(after.find("import typing").unwrap()..end));
+}
+
+fn content_change(start: Position, end: Position, text: &str) -> TextDocumentContentChangeEvent {
+	TextDocumentContentChangeEvent {
+		range: Some(Range { start, end }),
+		range_length: None,
+		text: text.to_string(),
+	}
+}
+
+#[test]
+fn applies_each_change_against_the_text_before_it() {
+	let before = "from odoo import models\n\n\nclass IrHttp(models.AbstractModel):\n    _inherit = 'ir.http'\n\n    def session_info(self):\n        json.\n        result = super().session_info()\n";
+	let after = "from odoo import models\nimport json\n\n\nclass IrHttp(models.AbstractModel):\n    _inherit = 'ir.http'\n\n    def session_info(self):\n        json.dumps()\n        result = super().session_info()\n";
+	let changes = [
+		content_change(
+			Position { line: 7, character: 13 },
+			Position { line: 7, character: 13 },
+			"dumps()",
+		),
+		content_change(
+			Position { line: 1, character: 0 },
+			Position { line: 1, character: 0 },
+			"import json\n",
+		),
+	];
+
+	let mut document = Document::new(Rope::from_str(before));
+	document.apply_content_changes(&file_uri("oven.py"), &changes);
+	assert_eq!(document.rope.to_string(), after);
+}
+
+#[test]
+fn applies_a_change_without_a_range_as_the_whole_text() {
+	let mut document = Document::new(Rope::from_str("stale"));
+	document.apply_content_changes(
+		&file_uri("oven.py"),
+		&[TextDocumentContentChangeEvent {
+			range: None,
+			range_length: Some(5),
+			text: "fresh".to_string(),
+		}],
+	);
+	assert_eq!(document.rope.to_string(), "fresh");
 }

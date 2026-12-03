@@ -114,13 +114,14 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
+          cp crates/python-stubs/LICENSE-typeshed .
           if [ "${{ matrix.runs-on }}" = "windows-latest" ]; then
             mv ./target/${{ matrix.target }}/release-lto/odoo-lsp.exe .
             mv ./target/${{ matrix.target }}/release-lto/*.pdb .
-            7z a -tzip odoo-lsp-${{ matrix.target }}.zip ./odoo-lsp.exe *.pdb
+            7z a -tzip odoo-lsp-${{ matrix.target }}.zip ./odoo-lsp.exe *.pdb LICENSE LICENSE-typeshed
           else
             mv ./target/${{ matrix.target }}/release-lto/odoo-lsp* .
-            tar -czvf odoo-lsp-${{ matrix.target }}.tgz odoo-lsp *.dSYM *.dwp
+            tar -czvf odoo-lsp-${{ matrix.target }}.tgz odoo-lsp *.dSYM *.dwp LICENSE LICENSE-typeshed
           fi
 
       - name: Upload artifacts

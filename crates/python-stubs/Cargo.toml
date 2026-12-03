@@ -1,0 +1,22 @@
+[package]
+name = "python-stubs"
+version = "0.1.0"
+edition = "2024"
+description = "Python interpreter probing and typeshed stub resolution"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/Desdaemon/odoo-lsp"
+documentation = "https://docs.rs/python-stubs"
+readme = "README.md"
+keywords = ["python", "typeshed", "stubs", "language-server"]
+categories = ["development-tools", "parser-implementations"]
+exclude = ["examples/"]
+
+[dependencies]
+dashmap = "6.2.1"
+rayon = "1.12.0"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
+serde.workspace = true
+serde_json.workspace = true
+tar = { version = "0.4.46", default-features = false }
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true

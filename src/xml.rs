@@ -21,7 +21,7 @@ use crate::python::PyCompletions;
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
 use crate::{ImStr, errloc, format_loc, some, utils::*};
-use crate::{backend::Backend, backend::Text};
+use crate::{backend::BackendInner, backend::Text};
 
 #[cfg(test)]
 mod tests;
@@ -142,7 +142,7 @@ enum Tag<'a> {
 }
 
 /// XML extensions.
-impl Backend {
+impl BackendInner {
 	pub fn update_xml(
 		&self,
 		root: Spur,
@@ -891,7 +891,7 @@ impl Index {
 		relative_offset: usize,
 		reader: &mut Tokenizer<'read>,
 	) -> Result<Option<CompletionResponse>, anyhow::Error> {
-		let current_module = self.find_module_of(path).expect("must be in a module");
+		let current_module = self.find_module_of(path);
 
 		let mut items = MaxVec::new(completions_limit);
 		let XmlRefs {
@@ -922,7 +922,7 @@ impl Index {
 				let model_key = some!(model_filters.first());
 				let model = some!(_G(model_key));
 				let relation = {
-					let fields = some!(self.models.populate_properties(model.into(), &[])).downgrade();
+					let fields = some!(self.models.populate_properties(model.into(), None));
 					let fields = some!(fields.fields.as_ref());
 					let relation = some!(_G(relation));
 					let Some(Field {
@@ -1001,11 +1001,12 @@ impl Index {
 				let mut parser = Parser::new();
 				parser.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
 				let ast = some!(parser.parse(value, None));
-				let Some((object, field, range)) = Backend::attribute_node_at_offset(py_offset, ast.root_node(), value)
+				let Some((object, field, range)) =
+					BackendInner::attribute_node_at_offset(py_offset, ast.root_node(), value)
 				else {
 					// Suggest items in the current scope
-					items.extend(scope.iter().map(|(ident, model)| {
-						let Some(model) = self.try_resolve_model(model, &scope) else {
+					items.extend(scope.iter().map(|(ident, tid)| {
+						let Some(model) = self.try_resolve_model(type_cache().resolve(tid), &scope) else {
 							return CompletionItem {
 								label: ident.to_string(),
 								kind: Some(CompletionItemKind::VARIABLE),
@@ -1284,7 +1285,8 @@ impl Index {
 				}
 				Ok(Token::Attribute { local, value, .. })
 					if matches!(tag, Some(Tag::Record | Tag::Template | Tag::Menuitem))
-						&& local == "id" && value.range().contains_end(offset_at_cursor) =>
+						&& local == "id"
+						&& value.range().contains_end(offset_at_cursor) =>
 				{
 					ref_at_cursor = Some((value.as_str(), value.range()));
 					ref_kind = Some(RefKind::Id);
@@ -1422,14 +1424,14 @@ impl Index {
 						ref_at_cursor = Some((text.as_str(), text.range()));
 						let py_offset = offset_at_cursor.saturating_sub(text.range().start);
 						ref_kind = Some(RefKind::PyExpr(py_offset));
-						scope.insert("env".to_string(), Type::Env);
+						scope.insert("env".to_string(), type_cache().get_or_intern(Type::Env));
 						if let Some(model) = (server_action_model.as_ref())
 							.and_then(|xmlid| self.model_of_ir_model_xmlid(xmlid.as_str()))
 						{
-							let type_ = Type::Model(_R(model).into());
-							scope.insert("model".to_string(), type_.clone());
-							scope.insert("record".to_string(), type_.clone());
-							scope.insert("records".to_string(), type_);
+							let tid = type_cache().get_or_intern(Type::Model(_R(model).into()));
+							scope.insert("model".to_string(), tid);
+							scope.insert("record".to_string(), tid);
+							scope.insert("records".to_string(), tid);
 						}
 					}
 				}
@@ -1488,7 +1490,10 @@ impl Index {
 					else {
 						continue;
 					};
-					scope.insert(identifier.trim().to_string(), Type::Model(model.trim().into()));
+					scope.insert(
+						identifier.trim().to_string(),
+						type_cache().get_or_intern(Type::Model(model.trim().into())),
+					);
 				}
 				// HACK: The lexer can't deal with naked attributes, so we try to parse them manually.
 				Err(Error::InvalidAttribute(StreamError::InvalidChar(_, b'=', mut expected_eq_pos), start_pos)) => {
@@ -1581,7 +1586,7 @@ impl Index {
 		if as_iteratee && let Some(iter_tid) = self.type_of_iterable(tid) {
 			tid = iter_tid;
 		}
-		scope.insert(identifier.to_string(), type_cache().resolve(tid).clone());
+		scope.insert(identifier.to_string(), tid);
 		Ok(())
 	}
 	/// Resolves an `ir.model` xmlid, e.g. `base.model_res_partner`, to the model it refers to.

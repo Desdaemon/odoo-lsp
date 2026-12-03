@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dashmap::try_result::TryResult;
 use ropey::RopeSlice;
 use tower_lsp_server::ls_types::*;
 use tracing::warn;
@@ -401,7 +400,7 @@ pub trait Erase {
 	fn erase(&self) -> core::ops::Range<usize>;
 	fn intersects(&self, other: core::ops::Range<usize>) -> bool {
 		let this = self.erase();
-		this.end >= other.start || this.start < other.end
+		this.start < other.end && this.end > other.start
 	}
 }
 
@@ -514,23 +513,6 @@ impl<T> std::ops::Deref for MaxVec<T> {
 	#[inline]
 	fn deref(&self) -> &Self::Target {
 		&self.0
-	}
-}
-
-pub trait TryResultExt {
-	type Result: Sized;
-	/// Panics if this is [`TryResult::Locked`].
-	fn expect(self, msg: &str) -> Option<Self::Result>;
-}
-
-impl<T: Sized> TryResultExt for TryResult<T> {
-	type Result = T;
-	fn expect(self, msg: &str) -> Option<Self::Result> {
-		match self {
-			TryResult::Present(item) => Some(item),
-			TryResult::Absent => None,
-			TryResult::Locked => panic!("{msg}"),
-		}
 	}
 }
 
@@ -845,6 +827,15 @@ impl NodeExt for Node<'_> {
 
 		None
 	}
+}
+
+pub fn with_entry_mut<K, Q, V, R>(map: &dashmap::DashMap<K, V>, key: &Q, change: impl FnOnce(&mut V) -> R) -> Option<R>
+where
+	K: core::hash::Hash + Eq + Clone + core::borrow::Borrow<Q>,
+	Q: core::hash::Hash + Eq + ?Sized,
+{
+	let mut entry = map.get_mut(key)?;
+	Some(change(&mut entry))
 }
 
 #[cfg(test)]

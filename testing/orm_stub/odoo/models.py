@@ -1,6 +1,10 @@
 class BaseModel(metaclass=MetaModel):
     __slots__ = ['env', '_ids', '_prefetch_ids']
 
+    @property
+    def ids(self):
+        return list(origin_ids(self._ids))
+
     def browse(self, ids=()) -> Self:
         return self._browse(self.env, ids, ids)
 

@@ -7,13 +7,10 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
-use dashmap::mapref::one::RefMut;
-use dashmap::try_result::TryResult;
+use dashmap::mapref::one::Ref;
 use derive_more::{Deref, DerefMut};
-use mini_moka::sync::Cache;
 use qp_trie::Trie;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use smart_default::SmartDefault;
@@ -22,7 +19,7 @@ use ts_macros::query;
 use crate::analyze::TypeId;
 use crate::prelude::*;
 
-use crate::analyze::{FunctionParam, function_parameters};
+use crate::analyze::{FunctionParam, has_bare_decorator, method_parameters};
 use crate::{ImStr, errloc, format_loc, test_utils};
 
 pub const BASE_MODEL: &str = "base";
@@ -36,8 +33,28 @@ pub struct Model {
 
 #[derive(Clone, Debug)]
 pub enum ModelType {
-	Base { name: ImStr, ancestors: Vec<ImStr> },
+	Base {
+		name: ImStr,
+		ancestors: Vec<ImStr>,
+		storage: Storage,
+	},
 	Inherit(Vec<ImStr>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Storage {
+	#[default]
+	Table,
+	Abstract,
+}
+
+impl Storage {
+	pub fn relies_on_inheritors(self) -> bool {
+		match self {
+			Storage::Table => false,
+			Storage::Abstract => true,
+		}
+	}
 }
 
 impl ModelType {
@@ -46,7 +63,7 @@ impl ModelType {
 	#[cfg(test)]
 	pub fn splay(&self) -> (Option<&str>, &[&str]) {
 		match self {
-			Self::Base { name, ancestors } => (
+			Self::Base { name, ancestors, .. } => (
 				Some(name.as_str()),
 				Box::leak(ancestors.iter().map(|a| a.as_str()).collect::<Box<[_]>>()),
 			),
@@ -72,11 +89,14 @@ pub struct ModelEntry {
 	pub base: Option<ModelLocation>,
 	pub descendants: Vec<ModelLocation>,
 	pub ancestors: Vec<ModelName>,
+	pub storage: Storage,
 	pub fields: Option<HashMap<Symbol<Field>, Arc<Field>>>,
 	pub methods: Option<HashMap<Symbol<Method>, Arc<Method>>>,
+	pub class_attributes: Option<HashMap<Spur, TrackedMinLoc>>,
 	pub properties_by_prefix: qp_trie::Trie<&'static [u8], PropertyKind>,
 	pub docstring: Option<ImStr>,
 	pub deleted: bool,
+	pub properties_outdated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,12 +111,41 @@ pub enum FieldKind {
 pub enum PropertyKind {
 	Field,
 	Method,
+	Property,
+	ClassAttribute,
 }
 
 /// Twin of [PropertyKind] where field contains field type info
 pub enum PropertyInfo {
 	Field(Spur),
 	Method,
+	Property,
+	ClassAttribute,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum MethodKind {
+	#[default]
+	Method,
+	Property,
+}
+
+impl MethodKind {
+	fn merge(self, incoming: Self) -> Self {
+		match (self, incoming) {
+			(MethodKind::Method, MethodKind::Method) => MethodKind::Method,
+			(MethodKind::Property, _) | (_, MethodKind::Property) => MethodKind::Property,
+		}
+	}
+}
+
+impl From<MethodKind> for PropertyKind {
+	fn from(kind: MethodKind) -> Self {
+		match kind {
+			MethodKind::Method => PropertyKind::Method,
+			MethodKind::Property => PropertyKind::Property,
+		}
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -109,22 +158,50 @@ pub struct Field {
 
 #[derive(Debug, SmartDefault)]
 pub struct Method {
+	pub kind: MethodKind,
 	pub locations: Vec<TrackedMinLoc>,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
-	pub pending_eval: AtomicBool,
-	#[default(_code = "Cache::new(8)")]
-	pub eval_cache: Cache<Vec<TypeId>, TypeId>,
+	pub eval_cache: EvalCache,
+}
+
+const EVALUATIONS_KEPT: usize = 8;
+
+#[derive(Debug, Default)]
+pub struct EvalCache(RwLock<Vec<(Box<[TypeId]>, Evaluated)>>);
+
+/// What a past evaluation of a method concluded for one set of argument types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evaluated {
+	Returns(TypeId),
+	/// The method declares and infers no return type.
+	Nothing,
+}
+
+impl EvalCache {
+	pub fn get(&self, arguments: &[TypeId]) -> Option<Evaluated> {
+		let evaluated = self.0.read().unwrap();
+		(evaluated.iter())
+			.find(|(key, _)| &**key == arguments)
+			.map(|(_, returns)| *returns)
+	}
+	pub fn insert(&self, arguments: Box<[TypeId]>, returns: Evaluated) {
+		let mut evaluated = self.0.write().unwrap();
+		if evaluated.len() >= EVALUATIONS_KEPT {
+			evaluated.remove(0);
+		}
+		evaluated.push((arguments, returns));
+	}
 }
 
 impl Clone for Method {
 	fn clone(&self) -> Self {
 		Self {
+			kind: self.kind,
 			locations: self.locations.clone(),
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
-			pending_eval: AtomicBool::new(false),
-			eval_cache: Cache::new(8),
+			eval_cache: EvalCache::default(),
 		}
 	}
 }
@@ -203,6 +280,7 @@ impl Method {
 	}
 	pub fn merge(self: &mut Arc<Self>, other: &Self) {
 		let self_ = Arc::make_mut(self);
+		self_.kind = self_.kind.merge(other.kind);
 		if other.docstring.is_some() {
 			self_.docstring = other.docstring.clone();
 		}
@@ -309,6 +387,12 @@ impl Method {
 #[derive(Clone)]
 pub struct ModelLocation(pub MinLoc, pub ByteRange);
 
+#[derive(Clone, Copy)]
+pub struct SavedFile<'text> {
+	pub path: PathSymbol,
+	pub text: &'text str,
+}
+
 impl Display for ModelLocation {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(
@@ -331,7 +415,7 @@ impl Deref for ModelIndex {
 
 #[rustfmt::skip]
 query! {
-	ModelProperties(Field, Type, Relation, Arg, Value, Method, MethodBody);
+	ModelProperties(Field, Type, Relation, Arg, Value, Method, MethodBody, ClassAttribute);
 ((class_definition
   (block
     (expression_statement
@@ -340,7 +424,7 @@ query! {
         (call [
           (identifier) @TYPE
           (attribute (identifier) @_fields (identifier) @TYPE) ]
-          (argument_list . ((comment)* . (string) @RELATION)?
+          (argument_list . [((comment)+ . (string) @RELATION) ((string) @RELATION)]?
             ((keyword_argument (identifier) @ARG (_) @VALUE) ","?)*))))))
   (#eq? @_fields "fields")
   (#match? @TYPE "^[A-Z]"))
@@ -350,6 +434,21 @@ query! {
     (function_definition (identifier) @METHOD) @METHOD_BODY
     (decorated_definition
       (function_definition (identifier) @METHOD) @METHOD_BODY) ]))
+
+// TODO: tuple targets and every name but the first of a chained assignment
+(class_definition
+  (block
+    (expression_statement
+      (assignment left: (identifier) @CLASS_ATTRIBUTE right: (_)))))
+}
+
+struct MethodDeclaration {
+	name: Spur,
+	kind: MethodKind,
+	parameters: Option<Box<[FunctionParam]>>,
+	top_level_scope: Option<Range>,
+	calls_super: bool,
+	location: MinLoc,
 }
 
 #[derive(Debug)]
@@ -375,11 +474,17 @@ impl ModelIndex {
 			.expect(format_loc!("unable to acquire write lock now"));
 		for item in items {
 			match &item.type_ {
-				ModelType::Base { name: base, ancestors } => {
+				ModelType::Base {
+					name: base,
+					ancestors,
+					storage,
+				} => {
 					let name = _I(base).into();
 					by_prefix.insert(base.clone(), name);
 					let mut entry = self.entry(name).or_default();
+					entry.properties_outdated = true;
 					if entry.base.is_none() || replace {
+						entry.storage = *storage;
 						entry.base = Some(ModelLocation(
 							MinLoc {
 								path,
@@ -412,14 +517,16 @@ impl ModelIndex {
 					if replace {
 						for inherit in inherits {
 							let Some(inherit) = _G(inherit) else { continue };
-							if let Some(mut entry) = self.try_get_mut(&inherit).expect(format_loc!("deadlock")) {
+							with_entry_mut(self, &inherit, |entry| {
+								entry.properties_outdated = true;
 								entry.descendants.retain(|loc| loc.0.path != path)
-							}
+							});
 						}
 					}
 					if let Some((primary, ancestors)) = inherits.split_first() {
 						let inherit = _I(primary).into();
 						let mut entry = self.entry(inherit).or_default();
+						entry.properties_outdated = true;
 						entry.descendants.push(ModelLocation(
 							MinLoc {
 								path,
@@ -435,29 +542,43 @@ impl ModelIndex {
 			}
 		}
 	}
+	/// Reads the model's docstring off disk, away from its shard.
+	pub fn resolve_details<'model>(&'model self, model: ModelName) -> Option<Ref<'model, ModelName, ModelEntry>> {
+		let Some(location) = self.get(&model)?.undocumented_base().cloned() else {
+			return self.get(&model);
+		};
+		match docstring_at(&location) {
+			Ok(docstring) => _ = with_entry_mut(self, &model, |entry| entry.docstring = Some(docstring)),
+			Err(err) => error!("resolving details: {err}"),
+		}
+		self.get(&model)
+	}
 	/// Recursively traverses this model's definitions and populates all of its properties, including fields and methods.
-	///
-	/// `locations_filter` can be set to an empty slice to search all definitions, or a list of specific paths to search.
 	///
 	/// Deadlocks if an entry in [`ModelIndex`] is being held with the key `model`.
 	pub fn populate_properties<'model>(
 		&'model self,
 		model: ModelName,
-		locations_filter: &[PathSymbol],
-	) -> Option<RefMut<'model, ModelName, ModelEntry>> {
-		let mut entry = match self.try_get_mut(&model) {
-			TryResult::Present(entry) => entry,
-			TryResult::Absent => {
-				return None;
-			}
-			TryResult::Locked => {
-				cold_path();
-				panic!("{} deadlock on model {}", loc!(), _R(model));
-			}
-		};
-		if likely(entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
-			return Some(entry);
+		saved: Option<SavedFile<'_>>,
+	) -> Option<Ref<'model, ModelName, ModelEntry>> {
+		let mut entry = self.get_mut(&model)?;
+		let outdated = core::mem::take(&mut entry.properties_outdated);
+		let saved_here = saved.is_some_and(|saved| {
+			(entry.base.iter().chain(&entry.descendants)).any(|ModelLocation(location, _)| location.path == saved.path)
+		});
+		if likely(
+			!outdated
+				&& entry.fields.is_some()
+				&& entry.methods.is_some()
+				&& entry.class_attributes.is_some()
+				&& !saved_here,
+		) {
+			return Some(entry.downgrade());
 		}
+		let narrowed_to = match outdated {
+			true => None,
+			false => saved.map(|saved| saved.path),
+		};
 		let t0 = std::time::Instant::now();
 		let locations = entry.base.iter().chain(&entry.descendants).cloned().collect::<Vec<_>>();
 
@@ -465,21 +586,31 @@ impl ModelIndex {
 		let iter = locations
 			.into_par_iter()
 			.filter_map(|ModelLocation(location, byte_range)| {
-				if !locations_filter.is_empty() && !locations_filter.contains(&location.path) {
+				if narrowed_to.is_some_and(|path| path != location.path) {
 					return None;
 				}
 				let mut fields = vec![];
 				let mut methods = vec![];
-				let fpath = location.path.to_path();
-				let contents = test_utils::fs::read_to_string(&fpath)
-					.map_err(|err| error!("Failed to read {}:\n{err}", fpath.display()))
-					.ok()?;
+				let mut class_attributes = vec![];
+				let contents = match saved {
+					Some(saved) if saved.path == location.path => Cow::Borrowed(saved.text),
+					_ => {
+						let fpath = location.path.to_path();
+						let contents = test_utils::fs::read_to_string(&fpath)
+							.map_err(|err| error!("Failed to read {}:\n{err}", fpath.display()))
+							.ok()?;
+						Cow::Owned(contents)
+					}
+				};
+				let contents = contents.as_ref();
 				let mut parser = Parser::new();
 				parser
 					.set_language(&tree_sitter_python::LANGUAGE.into())
 					.expect(format_loc!("Failed to set language"));
-				let ast = parser.parse(&contents, None)?;
+				let ast = parser.parse(contents, None)?;
 				let byte_range = byte_range.erase();
+				let class_start = byte_range.start;
+				// TODO: drop field and method captures from nested classes, as class attributes do
 				let mut cursor = QueryCursor::new();
 				cursor.set_byte_range(byte_range);
 
@@ -531,7 +662,7 @@ impl ModelIndex {
 								}
 								Some(Kwargs::Help) => {
 									if matches!(capture.node.kind(), "string" | "concatenated_string") {
-										help = Some(parse_help(&capture.node, &contents));
+										help = Some(parse_help(&capture.node, contents));
 									}
 								}
 								Some(Kwargs::Related) => {
@@ -546,6 +677,18 @@ impl ModelIndex {
 							}
 							Some(ModelProperties::MethodBody) => {
 								method_body = Some(capture.node);
+							}
+							Some(ModelProperties::ClassAttribute) => {
+								let name = &contents[capture.node.byte_range()];
+								if !name.starts_with('_') && enclosing_class_start(capture.node) == Some(class_start) {
+									class_attributes.push((
+										_I(name),
+										MinLoc {
+											path: location.path,
+											range: span_conv(capture.node.range()),
+										},
+									));
+								}
 							}
 							None => {}
 						}
@@ -589,40 +732,45 @@ impl ModelIndex {
 					if let Some(method) = method_name
 						&& let Some(body) = method_body
 					{
-						let method_str = &contents[method.byte_range()];
 						let calls_super = contents[body.byte_range()].contains("super(");
-						let method = _I(method_str);
 						let range = span_conv(body.range());
 						let top_level_scope = ast
 							.root_node()
 							.child_with_descendant(body)
 							.map(|scope| span_conv(scope.range()));
-						methods.push((
-							method,
-							function_parameters(body, &contents),
+						methods.push(MethodDeclaration {
+							name: _I(&contents[method.byte_range()]),
+							kind: match has_bare_decorator(body, contents, "property") {
+								true => MethodKind::Property,
+								false => MethodKind::Method,
+							},
+							parameters: method_parameters(body, contents),
 							top_level_scope,
 							calls_super,
-							MinLoc {
+							location: MinLoc {
 								path: location.path,
 								range,
 							},
-						))
+						})
 					}
 				}
-				Some((fields, methods))
+				Some((fields, (methods, class_attributes)))
 			});
 
 		let ancestors = entry.ancestors.to_vec();
-		let mut out_fields = entry.fields.take().unwrap_or_default();
-		let mut out_methods = entry.methods.take().unwrap_or_default();
-		let mut properties_set = core::mem::take(&mut entry.properties_by_prefix);
+		let (mut out_fields, mut out_methods, mut out_class_attributes, mut properties_set) = match outdated {
+			true => Default::default(),
+			false => (
+				entry.fields.clone().unwrap_or_default(),
+				entry.methods.clone().unwrap_or_default(),
+				entry.class_attributes.clone().unwrap_or_default(),
+				entry.properties_by_prefix.clone(),
+			),
+		};
 
-		if !locations_filter.is_empty() {
+		if let Some(path) = narrowed_to {
 			// fields and methods might have been deleted
-			let locations_filter = locations_filter
-				.iter()
-				.map(|filter| filter.to_path())
-				.collect::<Vec<_>>();
+			let locations_filter = [path.to_path()];
 
 			for field in out_fields.values_mut() {
 				if locations_filter
@@ -642,7 +790,17 @@ impl ModelIndex {
 					{
 						loc.active = false;
 						method.arguments = None;
+						method.kind = MethodKind::Method;
 					}
+				}
+			}
+
+			for location in out_class_attributes.values_mut() {
+				if locations_filter
+					.iter()
+					.any(|filter| location.path.to_path().starts_with(filter))
+				{
+					location.active = false;
 				}
 			}
 		}
@@ -652,7 +810,10 @@ impl ModelIndex {
 
 		// recursively get or populate ancestors' properties
 		for ancestor in ancestors {
-			if let Some(entry) = self.populate_properties(ancestor, locations_filter) {
+			if let Some(entry) = self.populate_properties(ancestor, saved) {
+				for (name, location) in entry.class_attributes.iter().flatten() {
+					out_class_attributes.entry(*name).or_insert_with(|| location.clone());
+				}
 				if let Some(fields) = entry.fields.as_ref() {
 					for (name, field) in fields {
 						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Field);
@@ -668,7 +829,7 @@ impl ModelIndex {
 				}
 				if let Some(methods) = entry.methods.as_ref() {
 					for (name, method) in methods {
-						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Method);
+						properties_set.insert(_R(*name).as_bytes(), method.kind.into());
 						match out_methods.entry(*name) {
 							Entry::Occupied(mut old_method) => {
 								old_method.get_mut().merge(method);
@@ -682,7 +843,11 @@ impl ModelIndex {
 			}
 		}
 
-		let (fields, methods): (Vec<_>, Vec<_>) = iter.collect();
+		let (fields, (methods, class_attributes)): (Vec<_>, (Vec<_>, Vec<_>)) = iter.collect();
+
+		for (name, location) in class_attributes.into_iter().flatten() {
+			out_class_attributes.insert(name, location.into());
+		}
 
 		for (key, field) in fields.into_iter().flatten() {
 			match out_fields.entry(key.into()) {
@@ -696,19 +861,30 @@ impl ModelIndex {
 			properties_set.insert(_R(key).as_bytes(), PropertyKind::Field);
 		}
 
-		for (key, parameters, top_level_scope, calls_super, method_location) in methods.into_iter().flatten() {
-			match out_methods.entry(key.into()) {
+		for MethodDeclaration {
+			name,
+			kind,
+			parameters,
+			top_level_scope,
+			calls_super,
+			location,
+		} in methods.into_iter().flatten()
+		{
+			match out_methods.entry(name.into()) {
 				Entry::Occupied(mut old_method) => {
 					let method = old_method.get_mut();
-					method.add_override(method_location, top_level_scope, !calls_super);
+					method.add_override(location, top_level_scope, !calls_super);
+					let method = Arc::make_mut(method);
+					method.kind = method.kind.merge(kind);
 					if parameters.is_some() && (!calls_super || method.arguments.is_none()) {
-						Arc::make_mut(method).arguments = parameters;
+						method.arguments = parameters;
 					}
 				}
 				Entry::Vacant(empty) => {
 					empty.insert(
 						Method {
-							locations: vec![method_location.into()],
+							kind,
+							locations: vec![location.into()],
 							arguments: parameters,
 							..Default::default()
 						}
@@ -716,10 +892,10 @@ impl ModelIndex {
 					);
 				}
 			}
-			properties_set.insert(_R(key).as_bytes(), PropertyKind::Method);
+			properties_set.insert(_R(name).as_bytes(), kind.into());
 		}
 
-		if !locations_filter.is_empty() {
+		if narrowed_to.is_some() {
 			// updating done, let's delete dead locations
 			out_fields.retain(|_, field| field.location.active);
 			out_methods.retain(|_, method| {
@@ -727,20 +903,33 @@ impl ModelIndex {
 				method.locations.retain(|loc| loc.active);
 				!method.locations.is_empty()
 			});
+			out_class_attributes.retain(|_, location| location.active);
+		}
+
+		out_class_attributes.retain(|name, _| {
+			!out_fields.contains_key(&Symbol::from(*name)) && !out_methods.contains_key(&Symbol::from(*name))
+		});
+		for name in out_class_attributes.keys() {
+			let name = _R(*name).as_bytes();
+			if properties_set.get(name).is_none() {
+				properties_set.insert(name, PropertyKind::ClassAttribute);
+			}
 		}
 
 		let model_name = _R(model);
 		info!(
-			"{model_name}: {} fields, {} methods, {}ms",
+			"{model_name}: {} fields, {} methods, {} class attributes, {}ms",
 			out_fields.len(),
 			out_methods.len(),
+			out_class_attributes.len(),
 			t0.elapsed().as_millis(),
 		);
-		let mut entry = self.try_get_mut(&model).expect(format_loc!("deadlock")).unwrap();
+		let mut entry = self.get_mut(&model).unwrap();
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
+		entry.class_attributes = Some(out_class_attributes);
 		entry.properties_by_prefix = properties_set;
-		Some(entry)
+		Some(entry.downgrade())
 	}
 	/// Splits a mapped access expression, e.g. `foo.bar.baz`, and traverses until the expression is exhausted.
 	///
@@ -750,7 +939,7 @@ impl ModelIndex {
 	/// - `range` spans the entire range of `foo.bar.baz`
 	///
 	/// Returns an error if resolution fails before `needle` is exhausted.
-	#[instrument(skip_all, err, ret)]
+	#[instrument(skip_all, err, ret(level = "debug"))]
 	pub fn resolve_mapped(
 		&self,
 		model: &mut Spur,
@@ -766,7 +955,7 @@ impl ModelIndex {
 			// lhs: foo
 			// rhs: ba
 			if resolved.is_none() {
-				let Some(model_entry) = self.populate_properties((*model).into(), &[]) else {
+				let Some(model_entry) = self.populate_properties((*model).into(), None) else {
 					debug!("tried to resolve before fields are populated for `{}`", _R(*model));
 					return Ok(());
 				};
@@ -813,7 +1002,7 @@ impl ModelIndex {
 		// accessed. So we need to populate the fields of the model we're currently on.
 		// It's a no-op if the fields are already populated.
 		// If a stack overflow occurs, check populate_properties.
-		let entry = self.populate_properties(model.into(), &[])?;
+		let entry = self.populate_properties(model.into(), None)?;
 		let field_entry = entry.fields.as_ref()?.get(&field)?;
 		let mut kind = field_entry.kind.clone();
 		let mut field_model = model;
@@ -832,7 +1021,7 @@ impl ModelIndex {
 				let field_model = self.resolve_related_field(related_key.into(), field_model)?;
 
 				kind = FieldKind::Relational(field_model);
-				let mut model_entry = self.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+				let mut model_entry = self.get_mut(&model)?;
 				let Some(field) = Arc::get_mut(model_entry.fields.as_mut()?.get_mut(&field)?) else {
 					// Field is already used elsewhere, don't modify it.
 					return Some(field_model);
@@ -861,41 +1050,49 @@ query! {
         ((string_start) . (string_content) @DOCSTRING)))))
 }
 
-impl ModelEntry {
-	pub fn resolve_details(&mut self) -> anyhow::Result<()> {
-		let Some(ModelLocation(loc, byte_range)) = &self.base else {
-			return Ok(());
-		};
-		if self.docstring.is_none() {
-			let contents = std::fs::read(loc.path.to_path())?;
-			let mut parser = Parser::new();
-			parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
-			let ast = parser.parse(&contents, None).ok_or_else(|| errloc!("AST not parsed"))?;
-			let query = ModelHelp::query();
-			let mut cursor = QueryCursor::new();
-			cursor.set_byte_range(byte_range.erase());
-			let mut matches = cursor.matches(query, ast.root_node(), &contents[..]);
-			while let Some(match_) = matches.next() {
-				if let Some(docstring) = match_.nodes_for_capture_index(0).next() {
-					let contents = String::from_utf8_lossy(&contents[docstring.byte_range()]);
-					self.docstring = Some(ImStr::from(contents.trim()));
-					return Ok(());
-				}
-			}
-			self.docstring = Some("".into());
+fn docstring_at(ModelLocation(loc, byte_range): &ModelLocation) -> anyhow::Result<ImStr> {
+	let contents = test_utils::fs::read_to_string(loc.path.to_path())?;
+	let mut parser = Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
+	let ast = parser.parse(&contents, None).ok_or_else(|| errloc!("AST not parsed"))?;
+	let mut cursor = QueryCursor::new();
+	cursor.set_byte_range(byte_range.erase());
+	let mut matches = cursor.matches(ModelHelp::query(), ast.root_node(), contents.as_bytes());
+	while let Some(match_) = matches.next() {
+		if let Some(docstring) = match_.nodes_for_capture_index(0).next() {
+			return Ok(ImStr::from(contents[docstring.byte_range()].trim()));
 		}
+	}
+	Ok(ImStr::from(""))
+}
 
-		Ok(())
+impl ModelEntry {
+	fn undocumented_base(&self) -> Option<&ModelLocation> {
+		self.docstring.is_none().then(|| self.base.as_ref()).flatten()
 	}
 	pub fn prop_kind(&self, prop: Spur) -> Option<PropertyInfo> {
 		if let Some(field) = self.fields.as_ref().and_then(|fields| fields.get(&prop)) {
-			Some(PropertyInfo::Field(field.type_))
-		} else if self.methods.as_ref().is_some_and(|methods| methods.contains_key(&prop)) {
-			Some(PropertyInfo::Method)
-		} else {
-			None
+			return Some(PropertyInfo::Field(field.type_));
 		}
+		if let Some(method) = self.methods.as_ref().and_then(|methods| methods.get(&prop)) {
+			return Some(match method.kind {
+				MethodKind::Method => PropertyInfo::Method,
+				MethodKind::Property => PropertyInfo::Property,
+			});
+		}
+		self.class_attributes
+			.as_ref()?
+			.contains_key(&prop)
+			.then_some(PropertyInfo::ClassAttribute)
 	}
+}
+
+fn enclosing_class_start(node: Node) -> Option<usize> {
+	let mut ancestor = node.parent()?;
+	while ancestor.kind() != "class_definition" {
+		ancestor = ancestor.parent()?;
+	}
+	Some(ancestor.start_byte())
 }
 
 /// `node` must be `[(string) (concatenated_string)]`
@@ -936,8 +1133,12 @@ mod tests {
 	use std::collections::HashSet;
 	use tree_sitter::{Parser, QueryCursor, StreamingIterator, StreamingIteratorMut};
 
+	use std::path::Path;
+
 	use crate::{
-		index::{_I, _R, ModelQuery},
+		index::{_I, _R, ModelQuery, PathSymbol},
+		model::ModelIndex,
+		test_utils,
 		test_utils::cases::foo::{FOO_PY, prepare_foo_index},
 		utils::acc_vec,
 	};
@@ -998,7 +1199,7 @@ mod tests {
 	fn test_populate_properties() {
 		let index = prepare_foo_index();
 
-		let foo = index.populate_properties(_I("foo").into(), &[]).unwrap();
+		let foo = index.populate_properties(_I("foo").into(), None).unwrap();
 
 		assert_eq!(
 			foo.fields.as_ref().unwrap().keys().next().map(|sym| _R(*sym)),
@@ -1006,7 +1207,7 @@ mod tests {
 		);
 		drop(foo);
 
-		let bar = index.populate_properties(_I("bar").into(), &[]).unwrap();
+		let bar = index.populate_properties(_I("bar").into(), None).unwrap();
 
 		let bar_fields = bar
 			.fields
@@ -1018,5 +1219,26 @@ mod tests {
 		assert_eq!(bar_fields.len(), 2);
 		assert!(bar_fields.contains("baz"));
 		assert!(bar_fields.contains("bar"));
+	}
+
+	#[test]
+	fn resolves_a_docstring_off_the_base() {
+		const PATH: &str = "/addons/crumb.py";
+		const CRUMB_PY: &str = r#"
+class Crumb(Model):
+	"""A crumb of bread."""
+	_name = 'crumb'
+"#;
+		test_utils::fs::TEST_FS
+			.write()
+			.unwrap()
+			.insert(PATH.into(), CRUMB_PY.as_bytes());
+
+		let index = ModelIndex::default();
+		let path = PathSymbol::strip_root(_I("/addons"), Path::new(PATH));
+		index.append(path, false, &crate::index::index_models(CRUMB_PY).unwrap()[..]);
+
+		let entry = index.resolve_details(_I("crumb").into()).unwrap();
+		assert_eq!(entry.docstring.as_deref(), Some("A crumb of bread."));
 	}
 }
